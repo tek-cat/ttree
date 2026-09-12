@@ -22,5 +22,6 @@ pub mod persist;
 pub mod render;
 pub mod sidebar;
 pub mod terms;
+pub mod tmux_layout;
 pub mod tmux_tile;
 pub mod tree;

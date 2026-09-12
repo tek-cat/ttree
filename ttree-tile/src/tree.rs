@@ -30,6 +30,8 @@ use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 use slotmap::{new_key_type, SecondaryMap, SlotMap};
 
+use crate::tmux_layout::{self, Cell};
+
 new_key_type! {
     /// Arena key for a node. Generational, so a stale id from a closed pane can
     /// never silently address whatever took its slot.
@@ -289,6 +291,11 @@ impl Tree {
 
     /// Node count, including containers. Test-only: nothing in the running
     /// program cares how many nodes there are, but the pruning tests do.
+    #[cfg(test)]
+    pub fn get_node_for_test(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(id)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -994,6 +1001,72 @@ impl Tree {
         self.fix_weights(container);
         self.mark_dirty(container);
         true
+    }
+
+    /// Replace a leaf with the split structure a tmux layout describes.
+    ///
+    /// This is the tree half of unpacking a tmux window that holds several
+    /// panes: once each pane has a window of its own, the leaf that stood for
+    /// the whole window becomes containers over one leaf per pane, nested and
+    /// proportioned the way tmux had them. The structure takes the leaf's slot
+    /// and its share of the parent, so nothing else on screen moves.
+    ///
+    /// `leaf_for` builds the leaf for each pane id. Returns the new leaves in
+    /// layout order, or `None` if `target` is not a leaf or `cell` is a single
+    /// pane with nothing to unpack.
+    pub fn graft(
+        &mut self,
+        target: NodeId,
+        cell: &Cell,
+        leaf_for: &mut dyn FnMut(&str) -> Leaf,
+    ) -> Option<Vec<NodeId>> {
+        if !self.is_leaf(target) || !cell.is_split() {
+            return None;
+        }
+        let parent = self.parent(target)?;
+        let mut leaves = Vec::new();
+        let built = self.build_cell(cell, leaf_for, &mut leaves);
+        self.replace_child(target, built)?;
+        self.nodes.remove(target);
+        // A leaf that was the workspace's only pane leaves the root holding one
+        // container, which the root absorbs rather than keeping a wrapper.
+        self.prune(parent);
+        if let Some(first) = leaves.first().copied() {
+            self.focus(first);
+        }
+        Some(leaves)
+    }
+
+    fn build_cell(
+        &mut self,
+        cell: &Cell,
+        leaf_for: &mut dyn FnMut(&str) -> Leaf,
+        leaves: &mut Vec<NodeId>,
+    ) -> NodeId {
+        match cell {
+            Cell::Pane { pane, .. } => {
+                let id = self.nodes.insert(Node::Leaf(leaf_for(pane)));
+                leaves.push(id);
+                id
+            }
+            Cell::Split { horizontal, children, .. } => {
+                let layout = if *horizontal { Layout::SplitH } else { Layout::SplitV };
+                let id = self.nodes.insert(Node::Container(Container {
+                    layout,
+                    parent: None,
+                    children: Vec::new(),
+                    weights: Vec::new(),
+                    focus_order: Vec::new(),
+                    rect: Rect::default(),
+                }));
+                for (index, child) in children.iter().enumerate() {
+                    let built = self.build_cell(child, leaf_for, leaves);
+                    self.attach(id, built, index, None);
+                }
+                self.set_weights(id, &tmux_layout::weights(*horizontal, children));
+                id
+            }
+        }
     }
 
     /// Move an existing node (not a new leaf) to sit beside `target`, splitting
@@ -1748,6 +1821,83 @@ mod tests {
         // Below it, and for a hidden tab, there is no content area at all.
         assert_eq!(content_rect(Rect::new(7, 7, 2, 9)).width, 0);
         assert_eq!(content_rect(Rect::new(7, 7, 0, 0)).height, 0);
+    }
+
+    fn pane_leaf(pane: &str) -> Leaf {
+        let n = pane.trim_start_matches('%');
+        Leaf::new(format!("@w{n}"), pane).with_title(pane)
+    }
+
+    #[test]
+    fn a_tmux_layout_grafts_in_with_its_shape_and_proportions() {
+        // a | b, then b turns out to be a tmux window split four ways:
+        // (%0 over %3) beside (%1 over %2), 30 against 89 columns.
+        let (mut t, a, b) = tree2();
+        let cell = crate::tmux_layout::parse(
+            "5571,120x40,0,0{30x40,0,0[30x20,0,0,0,30x19,0,21,3],89x40,31,0[89x20,31,0,1,89x19,31,21,2]}",
+        )
+        .unwrap();
+        let before = t.container(t.root).unwrap().weights.clone();
+        let leaves = t.graft(b, &cell, &mut |pane| pane_leaf(pane)).unwrap();
+
+        // One leaf per pane, in layout order, and the old leaf is gone.
+        let panes: Vec<String> =
+            leaves.iter().map(|id| t.leaf(*id).unwrap().pane.clone()).collect();
+        assert_eq!(panes, vec!["%0", "%3", "%1", "%2"]);
+        assert!(t.get_node_for_test(b).is_none(), "the leaf that stood for the window is gone");
+
+        // It took b's slot and exactly b's share: a did not move.
+        assert_eq!(t.children(t.root)[0], a);
+        assert_eq!(t.container(t.root).unwrap().weights, before);
+
+        // The shape is tmux's.
+        let outer = t.children(t.root)[1];
+        assert_eq!(t.container(outer).unwrap().layout, Layout::SplitH);
+        let halves = t.children(outer).to_vec();
+        assert!(halves.iter().all(|h| t.container(*h).map(|c| c.layout) == Some(Layout::SplitV)));
+        let w = &t.container(outer).unwrap().weights;
+        assert!((w[0] - 30.0 / 119.0).abs() < 1e-4, "the proportions came across: {w:?}");
+
+        assert_eq!(t.focused_leaf(), Some(leaves[0]));
+        assert_eq!(t.leaves().len(), 5);
+    }
+
+    #[test]
+    fn grafting_the_only_pane_makes_the_workspace_that_split() {
+        let (mut t, a) = Tree::with_leaf(Leaf::new("@1", "%0"));
+        let cell = crate::tmux_layout::parse("f91d,120x40,0,0{60x40,0,0,0,59x40,61,0,1}").unwrap();
+        let leaves = t.graft(a, &cell, &mut |pane| pane_leaf(pane)).unwrap();
+        // No pointless wrapper between the root and the split.
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::SplitH);
+        assert_eq!(t.children(t.root), leaves.as_slice());
+    }
+
+    #[test]
+    fn a_single_pane_or_a_container_is_not_grafted() {
+        let (mut t, a, _b) = tree2();
+        let one = crate::tmux_layout::parse("aafd,120x40,0,0,0").unwrap();
+        assert!(t.graft(a, &one, &mut |pane| pane_leaf(pane)).is_none());
+        let split = crate::tmux_layout::parse("f91d,120x40,0,0{60x40,0,0,0,59x40,61,0,1}").unwrap();
+        assert!(t.graft(t.root, &split, &mut |pane| pane_leaf(pane)).is_none());
+        assert_eq!(t.leaves().len(), 2, "a refused graft changes nothing");
+    }
+
+    #[test]
+    fn a_grafted_tree_is_as_mutable_as_any_other() {
+        let (mut t, a) = Tree::with_leaf(Leaf::new("@1", "%0"));
+        let cell = crate::tmux_layout::parse(
+            "95e4,120x40,0,0{60x40,0,0,0,59x40,61,0[59x20,61,0,1,59x19,61,21,2]}",
+        )
+        .unwrap();
+        let leaves = t.graft(a, &cell, &mut |pane| pane_leaf(pane)).unwrap();
+        t.focus(leaves[2]);
+        assert!(t.focus_dir(Direction::Up));
+        assert_eq!(t.focused_leaf(), Some(leaves[1]));
+        assert!(t.focus_dir(Direction::Left));
+        assert_eq!(t.focused_leaf(), Some(leaves[0]));
+        assert!(t.move_node(leaves[0], Direction::Right));
+        assert_eq!(t.close(leaves[1]).len(), 1);
+        assert_eq!(t.leaves().len(), 2);
     }
 
     #[test]

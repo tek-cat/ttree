@@ -159,6 +159,7 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('s') => Command::Do(Action::Retype(Layout::Stacked)),
         KeyCode::Char('e') => Command::ToggleSplit,
         KeyCode::Char('x') => Command::Close,
+        KeyCode::Char('u') => Command::Do(Action::Unpack),
         KeyCode::Char('r') => Command::EnterResize,
         KeyCode::Char('i') => Command::PromptImport,
         KeyCode::Char('t') => Command::ToggleSidebar,
@@ -240,6 +241,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("w / s / e", "tabbed / stacked / toggle split orientation"),
     ("r", "resize mode (h/j/k/l, Shift to shrink, Esc to leave)"),
     ("x", "close the pane (asks first)"),
+    ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
     ("q / C-c", "quit (panes keep running in tmux)"),
@@ -297,6 +299,7 @@ mod tests {
         assert_eq!(resolve(Mode::Normal, &plain('e')), Command::ToggleSplit);
         assert_eq!(resolve(Mode::Normal, &plain('r')), Command::EnterResize);
         assert_eq!(resolve(Mode::Normal, &plain('i')), Command::PromptImport);
+        assert_eq!(resolve(Mode::Normal, &plain('u')), Command::Do(Action::Unpack));
         assert_eq!(resolve(Mode::Normal, &plain('t')), Command::ToggleSidebar);
         assert_eq!(
             resolve(Mode::Normal, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
@@ -344,7 +347,7 @@ mod tests {
     fn normal_mode_types_nothing_into_a_pane() {
         // Unbound keys do nothing, rather than leaking into the focused pane
         // the way they would in interactive mode.
-        for c in ['z', 'a', '1', 'u'] {
+        for c in ['z', 'a', '1', 'y'] {
             assert_eq!(resolve(Mode::Normal, &plain(c)), Command::Ignore, "{c}");
         }
         assert_eq!(resolve(Mode::Normal, &key('z', KeyModifiers::CONTROL)), Command::Ignore);

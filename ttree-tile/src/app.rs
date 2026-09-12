@@ -68,6 +68,13 @@ pub struct Cli {
     /// startup, preserving what is running in them.
     #[arg(long = "import", value_name = "WINDOW")]
     imports: Vec<String>,
+
+    /// Turn every window that holds several tmux panes into tiles, one per
+    /// pane, keeping tmux's split layout. With `--session <existing>` this
+    /// converts a session laid out with plain tmux into a tiled workspace;
+    /// processes are untouched, only which window each pane lives in changes.
+    #[arg(long)]
+    unpack: bool,
 }
 
 /// Parse the command line and run, as either the authority or a follower.
@@ -1064,6 +1071,9 @@ async fn run_server(
     ui.place(term_area);
     for window in &cli.imports {
         ws.pending.push(Action::Import(window.clone()));
+    }
+    if cli.unpack {
+        ws.pending.push(Action::UnpackAll);
     }
 
     let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<crate::ipc::ClientRequest>();

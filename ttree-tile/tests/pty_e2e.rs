@@ -877,3 +877,82 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
     assert!(got, "a mouse click never reached the program in the pane:\n{}", tile.contents());
     tile.quit();
 }
+
+/// A session laid out with plain tmux: one window split into `cat` beside
+/// `cat`. Returns each pane's id and process id.
+fn split_session(tmux: &TestTmux, name: &str) -> Vec<String> {
+    tmux.tmux(&["new-session", "-d", "-s", name, "-x", "100", "-y", "30", "cat"]);
+    tmux.tmux(&["split-window", "-h", "-t", &format!("{name}:"), "cat"]);
+    let mut panes: Vec<String> = tmux
+        .tmux(&["list-panes", "-s", "-t", name, "-F", "#{pane_id}=#{pane_pid}"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    panes.sort();
+    panes
+}
+
+fn panes_now(tmux: &TestTmux, name: &str) -> Vec<String> {
+    let mut panes: Vec<String> = tmux
+        .tmux(&["list-panes", "-s", "-t", name, "-F", "#{pane_id}=#{pane_pid}"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    panes.sort();
+    panes
+}
+
+#[test]
+fn converting_an_existing_session_with_unpack_keeps_its_processes() {
+    let tmux = TestTmux::new("convert");
+    let before = split_session(&tmux, "work");
+    let windows_before = tmux.tmux(&["list-windows", "-t", "work", "-F", "#{window_id}"]);
+    assert_eq!(windows_before.lines().count(), 1);
+
+    let mut tile = TileProcess::spawn(&tmux, "work", 110, 30, &["--fresh", "--unpack"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "both tmux panes should have become tiles:\n{}",
+        tile.contents()
+    );
+    // The same processes, each now in a window of its own.
+    assert_eq!(panes_now(&tmux, "work"), before, "a process was restarted");
+    let windows = tmux.tmux(&["list-windows", "-t", "work", "-F", "#{window_id} #{window_panes}"]);
+    assert_eq!(windows.lines().count(), 2, "{windows}");
+    assert!(windows.lines().all(|l| l.ends_with(" 1")), "one pane per window: {windows}");
+    // tmux's side-by-side layout became a horizontal split in the sidebar.
+    assert!(tile.contents().contains("splith (2)"), "{}", tile.contents());
+
+    // They are live tiles: typing into one reaches its `cat`.
+    tile.type_in_pane(b"CONVERTED-OK");
+    assert!(tile.wait_for("CONVERTED-OK", Duration::from_secs(15)), "{}", tile.contents());
+    tile.quit();
+    // Quitting leaves the converted session running, processes and all.
+    assert_eq!(panes_now(&tmux, "work"), before);
+}
+
+#[test]
+fn u_unpacks_the_focused_window_and_the_title_says_it_can() {
+    let tmux = TestTmux::new("ukey");
+    let before = split_session(&tmux, "work");
+    let mut tile = TileProcess::spawn(&tmux, "work", 110, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    // One tile standing for a two-pane window, and it says how to fix that.
+    assert!(
+        tile.wait_for("2 tmux panes, u unpacks", Duration::from_secs(10)),
+        "{}",
+        tile.contents()
+    );
+
+    tile.send(b"u");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "u should have unpacked the window:\n{}",
+        tile.contents()
+    );
+    assert!(!tile.contents().contains("tmux panes, u unpacks"), "{}", tile.contents());
+    assert_eq!(panes_now(&tmux, "work"), before, "a process was restarted");
+    tile.quit();
+}

@@ -70,6 +70,12 @@ pub enum Action {
     },
     /// Pull an existing window from elsewhere on the same tmux server in.
     Import(String),
+    /// Turn the focused leaf's tmux panes into tiles of their own, keeping the
+    /// split structure tmux had.
+    Unpack,
+    /// The same for every leaf in the workspace: converting a session that was
+    /// laid out with plain tmux panes into a tiled one.
+    UnpackAll,
     /// Bytes for the focused leaf's pane.
     Input(Vec<u8>),
     /// Bytes for a specific leaf, so a click-to-focus and the keystroke that
@@ -379,6 +385,25 @@ impl Engine {
                 }
                 self.layout_unsaved = Some(Instant::now());
             }
+            Action::Unpack => {
+                let Some(focused) = self.tree.focused_leaf() else { return Ok(()) };
+                match self.unpack(focused).await? {
+                    0 => self.note("this pane is a single tmux pane; nothing to unpack".into()),
+                    n => self.note(format!("unpacked {n} tmux panes into tiles")),
+                }
+            }
+            Action::UnpackAll => {
+                let mut total = 0;
+                for id in self.tree.leaves() {
+                    let multi = self.tree.leaf(id).map(|l| l.panes > 1).unwrap_or(false);
+                    if multi {
+                        total += self.unpack(id).await?;
+                    }
+                }
+                if total > 0 {
+                    self.note(format!("unpacked {total} tmux panes into tiles"));
+                }
+            }
             Action::Input(bytes) => {
                 if let Some(focused) = self.tree.focused_leaf() {
                     self.send_input(focused, &bytes);
@@ -387,6 +412,77 @@ impl Engine {
             Action::InputTo { node, bytes } => self.send_input(node, &bytes),
         }
         Ok(())
+    }
+
+    /// Unpack one leaf's tmux window: every pane but the first moves into a
+    /// window of its own, and the leaf becomes the split structure tmux had.
+    ///
+    /// Nothing is killed or restarted. `break-pane` moves a pane to a new
+    /// window with its process, scrollback and pane id intact, so the programs
+    /// running there never notice. The structure comes from the window's own
+    /// `#{window_layout}`, read before anything moves. Returns how many panes
+    /// the window held, or 0 when it was a single pane already.
+    pub async fn unpack(&mut self, id: NodeId) -> Result<usize> {
+        let Some(window) = self.tree.leaf(id).map(|l| l.window.clone()) else { return Ok(0) };
+        if window.is_empty() {
+            return Ok(0);
+        }
+        let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+        let reply = ctl
+            .command(format!(
+                "display-message -p -t {} '#{{window_layout}}'",
+                tmux_tile::quote(&window)
+            ))
+            .await?;
+        if reply.error {
+            anyhow::bail!("reading the layout of {window}: {}", reply.text());
+        }
+        let cell = crate::tmux_layout::parse(&reply.first_line())?;
+        if !cell.is_split() {
+            return Ok(0);
+        }
+        let panes = cell.panes();
+        // The first pane stays where it is; each of the others moves out, one
+        // at a time, so a failure part way leaves every pane somewhere real.
+        for pane in panes.iter().skip(1) {
+            let moved = ctl.command(format!("break-pane -d -s {}", tmux_tile::quote(pane))).await?;
+            if moved.error {
+                self.windows_stale = true;
+                anyhow::bail!("could not move {pane} to its own window: {}", moved.text());
+            }
+        }
+        // Each pane now heads a window of its own; list them to learn which.
+        let live = tmux_tile::list_windows(ctl, &self.session.id).await?;
+        let mut missing = Vec::new();
+        let leaves = self
+            .tree
+            .graft(id, &cell, &mut |pane| match live.iter().find(|w| w.pane == pane) {
+                Some(info) => {
+                    let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());
+                    leaf.title = info.name.clone();
+                    leaf
+                }
+                None => {
+                    missing.push(pane.to_string());
+                    Leaf::new(String::new(), pane)
+                }
+            })
+            .unwrap_or_default();
+        for leaf in &leaves {
+            let Some(l) = self.tree.leaf(*leaf) else { continue };
+            let pane = l.pane.clone();
+            if let Some(info) = live.iter().find(|w| w.pane == pane) {
+                self.terms.ensure(&pane, info.height.max(1), info.width.max(1));
+                self.terms.resize(&pane, info.height.max(1), info.width.max(1));
+            }
+        }
+        // Anything not found is reconciled by the next window refresh rather
+        // than guessed at here.
+        if !missing.is_empty() {
+            self.windows_stale = true;
+        }
+        self.layout_unsaved = Some(Instant::now());
+        Ok(panes.len())
     }
 
     fn close_node(&mut self, id: NodeId) {

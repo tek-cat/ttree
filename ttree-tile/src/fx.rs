@@ -284,11 +284,14 @@ mod tests {
     #[test]
     fn effects_actually_change_the_buffer() {
         let mut fx = Animations::new();
-        let area = Rect::new(0, 0, 20, 4);
+        // Sampled well past the start of a 140 ms ease-in over 400 cells: the
+        // dissolve is randomized, and a sample only a few percent in could
+        // legitimately have changed nothing, which made this flaky under load.
+        let area = Rect::new(0, 0, 40, 10);
         let before = filled(area, "x");
         let mut buf = before.clone();
         fx.closed(area);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(std::time::Duration::from_millis(100));
         fx.process(&mut buf, area);
         assert_ne!(
             buf.content, before.content,

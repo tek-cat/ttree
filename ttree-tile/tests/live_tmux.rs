@@ -493,8 +493,15 @@ async fn a_program_asking_for_the_mouse_is_heard_through_control_mode() {
     let tmux = TestTmux::new("mousemode");
     let area = Rect::new(0, 0, 100, 30);
     let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    // A plain `sh` to type into rather than the user's own interactive shell,
+    // which under load can still be starting up (and discarding typed-ahead
+    // input) when the test's keystrokes arrive.
+    engine
+        .apply(Action::Split { layout: Layout::SplitH, command: Some("sh".into()) })
+        .await
+        .unwrap();
     engine.relayout(area);
-    let leaf = first_leaf(&engine);
+    let leaf = engine.tree.focused_leaf().unwrap();
     let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
 
     // No program has asked for the mouse yet.
@@ -536,7 +543,13 @@ async fn a_pane_whose_process_exits_closes_on_its_own() {
     let tmux = TestTmux::new("exit");
     let area = Rect::new(0, 0, 100, 30);
     let (mut engine, terms) = start(&tmux, "tile", area, false).await;
-    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    // The pane that quits runs plain `sh`: the user's interactive shell can
+    // drop input typed while it is still starting, which made this flaky under
+    // load without saying anything about ttree-tile.
+    engine
+        .apply(Action::Split { layout: Layout::SplitH, command: Some("sh".into()) })
+        .await
+        .unwrap();
     engine.relayout(area);
     let leaves = engine.tree.leaves();
     let (keep, quits) = (leaves[0], leaves[1]);
@@ -743,4 +756,118 @@ async fn adopting_an_existing_session_and_leaving_restores_it_exactly() {
         after.iter().all(|l| !tiled.contains(l)),
         "every window, not just the visible one, should be re-fitted: {after:?}"
     );
+}
+
+/// Every pane in a session, with the process running in it and the window it
+/// is in.
+async fn pane_map(tmux: &TestTmux, session: &str) -> Vec<(String, String, String)> {
+    let mut rows: Vec<(String, String, String)> = tmux
+        .run(&["list-panes", "-s", "-t", session, "-F", "#{pane_id} #{pane_pid} #{window_id}"])
+        .await
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split(' ');
+            Some((it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string()))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn unpacking_a_split_window_keeps_every_process_and_tmuxs_layout() {
+    // A session laid out with plain tmux: one window, `cat` beside a stack of
+    // two more `cat`s.
+    let tmux = TestTmux::new("unpack");
+    tmux.run(&["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "cat"]).await;
+    tmux.run(&["split-window", "-h", "-t", "work:", "cat"]).await;
+    tmux.run(&["split-window", "-v", "-t", "work:", "cat"]).await;
+    let before = pane_map(&tmux, "work").await;
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|(_, _, w)| *w == before[0].2), "all three share one window");
+
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, terms) = start(&tmux, "work", area, false).await;
+    assert_eq!(engine.tree.leaves().len(), 1, "adopted as one leaf holding three panes");
+    assert_eq!(engine.tree.leaf(first_leaf(&engine)).unwrap().panes, 3);
+
+    engine.apply(Action::Unpack).await.unwrap();
+
+    // Same panes, same processes, now one window each.
+    let after = pane_map(&tmux, "work").await;
+    let ids_pids = |rows: &[(String, String, String)]| -> Vec<(String, String)> {
+        rows.iter().map(|(p, pid, _)| (p.clone(), pid.clone())).collect()
+    };
+    assert_eq!(ids_pids(&after), ids_pids(&before), "unpacking must not touch a process");
+    let windows: std::collections::HashSet<&String> = after.iter().map(|(_, _, w)| w).collect();
+    assert_eq!(windows.len(), 3, "each pane should head its own window: {after:?}");
+
+    // The tree is tmux's layout: a pane beside a vertical stack of two.
+    assert_eq!(engine.tree.leaves().len(), 3);
+    assert_eq!(
+        describe(&engine).replace(|c: char| c.is_ascii_digit() || c == '.', ""),
+        "(splith :L :(splitv :L :L))"
+    );
+    for id in engine.tree.leaves() {
+        let leaf = engine.tree.leaf(id).unwrap();
+        assert_eq!(leaf.panes, 1);
+        assert!(
+            after.iter().any(|(p, _, w)| *p == leaf.pane && *w == leaf.window),
+            "leaf {} / {} does not match tmux",
+            leaf.window,
+            leaf.pane
+        );
+    }
+
+    // And every one of them is live: each `cat` echoes what it is sent.
+    engine.relayout(area);
+    for (n, id) in engine.tree.leaves().into_iter().enumerate() {
+        let pane = engine.tree.leaf(id).unwrap().pane.clone();
+        let marker = format!("UNPACKED-{n}");
+        engine.send_input(id, format!("{marker}\n").as_bytes());
+        let seen = eventually(&mut engine, Duration::from_secs(6), |_| {
+            screen_of(&terms, &pane).contains(&marker)
+        })
+        .await;
+        assert!(seen, "{pane} is not live after unpacking: {:?}", screen_of(&terms, &pane));
+    }
+
+    // Unpacking a single pane is a no-op, not an error.
+    engine.apply(Action::Unpack).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 3);
+    assert_eq!(pane_map(&tmux, "work").await.len(), 3);
+}
+
+#[tokio::test]
+async fn unpack_all_converts_every_split_window_in_a_session() {
+    let tmux = TestTmux::new("unpackall");
+    tmux.run(&["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "cat"]).await;
+    tmux.run(&["split-window", "-h", "-t", "work:", "cat"]).await;
+    tmux.run(&["new-window", "-d", "-t", "work:", "cat"]).await;
+    // The second window, split top and bottom.
+    let second = tmux.run(&["list-windows", "-t", "work", "-F", "#{window_id}"]).await;
+    let second = second.lines().last().unwrap().to_string();
+    tmux.run(&["split-window", "-v", "-d", "-t", &second, "cat"]).await;
+    tmux.run(&["new-window", "-d", "-t", "work:", "cat"]).await; // and a plain one
+    let before = pane_map(&tmux, "work").await;
+    assert_eq!(before.len(), 5);
+
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, _terms) = start(&tmux, "work", area, false).await;
+    assert_eq!(engine.tree.leaves().len(), 3, "three windows adopted");
+    engine.apply(Action::UnpackAll).await.unwrap();
+
+    assert_eq!(engine.tree.leaves().len(), 5, "one tile per pane");
+    let after = pane_map(&tmux, "work").await;
+    assert_eq!(
+        after.iter().map(|(p, pid, _)| (p, pid)).collect::<Vec<_>>(),
+        before.iter().map(|(p, pid, _)| (p, pid)).collect::<Vec<_>>(),
+        "no process restarted"
+    );
+    let windows: std::collections::HashSet<&String> = after.iter().map(|(_, _, w)| w).collect();
+    assert_eq!(windows.len(), 5);
+    // Both split shapes came through: a horizontal and a vertical container.
+    let shape = describe(&engine);
+    assert!(shape.contains("(splith") && shape.contains("(splitv"), "{shape}");
+    assert!(engine.tree.leaves().iter().all(|id| engine.tree.leaf(*id).unwrap().panes == 1));
 }

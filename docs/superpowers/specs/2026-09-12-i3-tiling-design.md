@@ -412,6 +412,15 @@ is moved onto another session unless `detach-on-destroy` is on, and
 `resize-window` silently sets `window-size manual`, so restoring on exit has to
 re-fit windows before putting options back.
 
+Converting an existing tmux session, which the spec only touched through
+`move-window` import, also landed. Adopting a session in place already worked;
+the gap was windows split into several tmux panes, which a leaf can only show
+one of. `--unpack` (or `u` on a tile) reads the window's `#{window_layout}`,
+moves every pane but the first into its own window with `break-pane` (no
+process restarts; pane ids survive), and grafts the parsed layout into the tree
+with tmux's proportions as weights. The one layout detail worth recording: the
+number after a cell's position is the numeric pane id, not the pane index.
+
 ### Testing
 
 Three layers, described in `CLAUDE.md`: pure unit tests for the tree, layout,

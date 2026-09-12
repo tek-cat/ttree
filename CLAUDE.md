@@ -80,6 +80,9 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`keymap.rs`** - two modes mirroring ttree's tree and preview: normal mode
   (the default, plain keys are commands) and interactive mode (`Enter` in,
   `prefix d` out, keys go to the pane). One command table serves both.
+- **`tmux_layout.rs`** - parses tmux's `#{window_layout}` string (`{}` side by
+  side, `[]` stacked, trailing number = numeric pane id, not index), which
+  `Tree::graft` turns into containers when a split window is unpacked.
 - **`sidebar.rs`** - the left pane's two views (workspace container tree, and
   the server's sessions for importing), as pure row builders.
 - **`app.rs`** - terminal setup and the event loop, with input handling written
@@ -146,6 +149,11 @@ directly by tests.
   `detach-on-destroy on` is set on the session because otherwise tmux moves a
   client whose session died onto another session, which would have been one of
   the user's own.
+- **Unpacking reads the layout before moving anything.** `u` / `--unpack` read
+  a window's `#{window_layout}`, then `break-pane -d` every pane but the first
+  into its own window (pane ids, processes and scrollback survive), list the
+  windows to learn where each pane went, and graft the parsed layout into the
+  leaf's slot with tmux's proportions as weights.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.

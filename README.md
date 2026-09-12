@@ -65,6 +65,13 @@ ttree-tile --import @4            # pull an existing window in, still running
   added to the session is picked up.
 - Start it a second time in another terminal and it follows the first, rendering
   the same tree at its own size rather than fighting over window sizes.
+- **Convert an existing session** with `ttree-tile --session <name> --unpack`.
+  Every window is adopted in place, and any window you split into tmux panes is
+  unpacked: each pane moves into a window of its own with `break-pane`, keeping
+  its process and scrollback, and tmux's split layout becomes the tile layout,
+  proportions included. `u` does the same for the focused tile. When ttree-tile
+  exits, the session keeps running with its original option values and tmux
+  re-fitting every window.
 
 It runs on your normal tmux server (so `move-window` can import work that is
 already running) but keeps to one dedicated session, which is the only session

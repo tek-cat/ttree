@@ -222,7 +222,8 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         title.push_str(&leaf.title);
     }
     if leaf.panes > 1 {
-        title.push_str(&format!(" [{} tmux panes]", leaf.panes));
+        // Only the active pane is drawn, so say so, and say how to fix it.
+        title.push_str(&format!(" [{} tmux panes, u unpacks]", leaf.panes));
     }
     if ctx
         .terms
