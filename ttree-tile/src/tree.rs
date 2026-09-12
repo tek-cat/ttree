@@ -442,6 +442,12 @@ impl Tree {
 
     /// Insert `child` into `parent` at `index`. `weight` of `None` means "an
     /// equal share", which is what a brand new sibling gets.
+    ///
+    /// This is the equalization rule for the whole tree: the newcomer gets the
+    /// average of its siblings' weights and everything is renormalized, so the
+    /// existing children all shrink by the same factor. Panes that were never
+    /// resized stay even with each other and the newcomer; panes that were
+    /// resized keep their ratios to each other.
     fn attach(&mut self, parent: NodeId, child: NodeId, index: usize, weight: Option<f32>) {
         if let Some(node) = self.nodes.get_mut(child) {
             node.set_parent(Some(parent));
@@ -568,7 +574,7 @@ impl Tree {
     /// Split `target` and put `leaf` beside it.
     ///
     /// When `target`'s parent already runs along the requested layout, this is
-    /// a plain insert that halves `target`'s share; otherwise `target` is
+    /// a plain insert with an equal share (see [`Tree::attach`]); otherwise `target` is
     /// wrapped in a new container of that layout, inheriting its weight so the
     /// rest of the screen does not move.
     pub fn split(&mut self, target: NodeId, layout: Layout, leaf: Leaf) -> Option<NodeId> {
@@ -602,15 +608,11 @@ impl Tree {
         }
 
         if parent_layout == layout {
-            let own = self.container(parent)?.weights.get(index).copied().unwrap_or(0.5);
-            let half = (own / 2.0).max(MIN_WEIGHT);
-            if let Some(c) = self.container_mut(parent) {
-                if let Some(w) = c.weights.get_mut(index) {
-                    *w = half;
-                }
-            }
+            // An equal share, not half of the target's: repeated splits in one
+            // direction come out even, and siblings that were resized keep
+            // their proportions to each other while making room.
             let id = self.nodes.insert(Node::Leaf(leaf));
-            self.attach(parent, id, index + 1, Some(half));
+            self.attach(parent, id, index + 1, None);
             self.focus(id);
             return Some(id);
         }
@@ -748,18 +750,24 @@ impl Tree {
             }
             if n == 1 {
                 let only = c.children[0];
-                if let Some((parent_id, index, weight)) = self.detach(id) {
-                    // Reparent the lone child into the grandparent, keeping the
-                    // slot and the space the wrapper occupied.
-                    let child_only = self.children(id).first().copied().unwrap_or(only);
-                    self.detach(child_only);
-                    self.attach(parent_id, child_only, index, Some(weight));
+                let Some(grandparent) = parent else { break };
+                // Swap the wrapper for its lone child in place, keeping the
+                // wrapper's exact slot and share. Detaching the wrapper and
+                // re-attaching the child instead renormalizes the grandparent's
+                // weights in between, quietly leaving the child smaller than
+                // the space the wrapper held.
+                if let Some(wrapper) = self.container_mut(id) {
+                    wrapper.children.clear();
+                    wrapper.weights.clear();
+                    wrapper.focus_order.clear();
+                }
+                if self.replace_child(id, only).is_some() {
                     self.nodes.remove(id);
                     if self.focused == id {
-                        let focus = self.descend_focus(child_only).unwrap_or(child_only);
+                        let focus = self.descend_focus(only).unwrap_or(only);
                         self.focus(focus);
                     }
-                    cur = Some(parent_id);
+                    cur = Some(grandparent);
                     continue;
                 }
             }
@@ -1111,15 +1119,9 @@ impl Tree {
                 Some(i) => i,
                 None => return false,
             };
-            let own = self.container(parent).and_then(|c| c.weights.get(index).copied());
-            let half = (own.unwrap_or(0.5) / 2.0).max(MIN_WEIGHT);
-            if let Some(c) = self.container_mut(parent) {
-                if let Some(w) = c.weights.get_mut(index) {
-                    *w = half;
-                }
-            }
+            // Same rule as a split: the dropped pane takes an equal share.
             let insert = if after { index + 1 } else { index };
-            self.attach(parent, id, insert, Some(half));
+            self.attach(parent, id, insert, None);
         } else {
             let wrapper = self.nodes.insert(Node::Container(Container {
                 layout,
@@ -1382,7 +1384,7 @@ mod tests {
         let (t, a, b) = tree2();
         assert_eq!(t.children(t.root), &[a, b]);
         assert_eq!(t.focused_leaf(), Some(b));
-        // Weights stay normalized and the new pane took half of a's share.
+        // Weights stay normalized and the two panes share evenly.
         let w = &t.container(t.root).unwrap().weights;
         assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert!((w[0] - 0.5).abs() < 1e-5, "weights were {w:?}");
@@ -1428,6 +1430,102 @@ mod tests {
         assert!(t.move_node(a, Direction::Up));
         let w = t.container(t.root).unwrap().weights.clone();
         assert!((w[0] - 0.5).abs() < 1e-5, "grow_root gave {w:?}");
+    }
+
+    #[test]
+    fn repeated_splits_in_one_direction_come_out_even() {
+        // Splitting the newest pane again and again, the way `%` repeats, used
+        // to halve it each time (1/2, 1/4, 1/8...). Every pane now gets the same
+        // share.
+        let (mut t, a) = Tree::with_leaf(leaf("0"));
+        let mut cur = a;
+        for n in 1..6 {
+            cur = t.split(cur, Layout::SplitH, leaf(&n.to_string())).unwrap();
+            let w = root_weights(&t);
+            let even = 1.0 / (n + 1) as f32;
+            assert!(w.iter().all(|x| (x - even).abs() < 1e-4), "after {} panes: {w:?}", n + 1);
+        }
+        // Splitting an older pane is no different.
+        let first = t.children(t.root)[0];
+        t.split(first, Layout::SplitH, leaf("x")).unwrap();
+        assert!(root_weights(&t).iter().all(|x| (x - 1.0 / 7.0).abs() < 1e-4));
+        // And the cells follow: seven panes over 140 columns are 20 each.
+        let rects = t.layout(Rect::new(0, 0, 140, 20));
+        assert!(t.leaves().iter().all(|id| rects[*id].width == 20));
+    }
+
+    #[test]
+    fn resized_panes_keep_their_ratios_when_another_is_added() {
+        // Three panes, the first resized to twice the others: 2:1:1. A new
+        // pane gets the average share, and the three keep 2:1:1 among
+        // themselves rather than snapping back to even.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        t.set_weights(t.root, &[0.5, 0.25, 0.25]);
+        let d = t.split(c, Layout::SplitH, leaf("d")).unwrap();
+        let w = root_weights(&t);
+        assert_eq!(t.children(t.root), &[a, b, c, d]);
+        assert!((w[0] / w[1] - 2.0).abs() < 1e-3, "2:1 kept: {w:?}");
+        assert!((w[1] / w[2] - 1.0).abs() < 1e-3, "1:1 kept: {w:?}");
+        let mean_before = (0.5 + 0.25 + 0.25) / 3.0;
+        assert!((w[3] / w[0] - mean_before / 0.5).abs() < 1e-3, "newcomer gets the mean: {w:?}");
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn closing_a_pane_keeps_the_others_ratios() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        let _d = t.split(c, Layout::SplitH, leaf("d")).unwrap();
+        t.set_weights(t.root, &[0.4, 0.2, 0.2, 0.2]);
+        t.close(c);
+        let w = root_weights(&t);
+        assert!((w[0] / w[1] - 2.0).abs() < 1e-3, "{w:?}");
+        assert!((w[1] / w[2] - 1.0).abs() < 1e-3, "{w:?}");
+    }
+
+    #[test]
+    fn a_pane_dropped_beside_others_takes_an_equal_share_too() {
+        // a | b | c, then d (from elsewhere) dropped to the right of b.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let _c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        let d = t.split(a, Layout::SplitV, leaf("d")).unwrap();
+        assert!(t.reparent_beside(d, b, Layout::SplitH, true));
+        let w = root_weights(&t);
+        assert_eq!(w.len(), 4);
+        assert!(w.iter().all(|x| (x - 0.25).abs() < 1e-4), "{w:?}");
+    }
+
+    #[test]
+    fn a_pane_left_alone_in_a_wrapper_keeps_the_wrappers_whole_share() {
+        // a | (b over c), each side half. Closing c prunes the wrapper, and b
+        // must take over its half exactly, not whatever renormalizing a
+        // detach-then-attach leaves over (it used to come out at a third).
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        assert!(root_weights(&t).iter().all(|w| (w - 0.5).abs() < 1e-5));
+        t.close(c);
+        assert_eq!(t.children(t.root), &[a, b]);
+        let w = root_weights(&t);
+        assert!(w.iter().all(|x| (x - 0.5).abs() < 1e-5), "b should keep the whole half: {w:?}");
+
+        // With three across and an uneven split, the survivor keeps its
+        // share to the digit and its neighbors are untouched.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        t.set_weights(t.root, &[0.2, 0.5, 0.3]);
+        let d = t.split(b, Layout::SplitV, leaf("d")).unwrap();
+        t.close(d);
+        assert_eq!(t.children(t.root), &[a, b, c]);
+        let w = root_weights(&t);
+        for (got, want) in w.iter().zip([0.2, 0.5, 0.3]) {
+            assert!((got - want).abs() < 1e-5, "{w:?}");
+        }
     }
 
     #[test]

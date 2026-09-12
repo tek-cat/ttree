@@ -45,7 +45,10 @@ ttree-tile --import @4            # pull an existing window in, still running
 - It starts in **normal mode**, like ttree's tree: plain keys arrange panes.
   `h`/`j`/`k`/`l` focus, `H`/`J`/`K`/`L` move, `%`/`"` split beside/below,
   `w`/`s` make a container tabbed or stacked, `e` flips the split, `r` is resize
-  mode, `x` closes a pane (asking first), `q` quits, `?` lists the rest.
+  mode (`h`/`j`/`k`/`l` move the pane's border that way, as tmux's
+  `resize-pane` does), `x` closes a pane (asking first), `q` quits, `?` lists
+  the rest. Repeated splits come out even; panes you have resized keep their
+  proportions when another is added.
 - **`Enter` goes into the focused pane**, where every key reaches the program
   running there. Your tmux prefix is reserved exactly as it is in ttree's
   preview: `prefix d` comes back out, `prefix <key>` runs a command, and

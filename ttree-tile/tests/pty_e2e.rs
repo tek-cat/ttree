@@ -1021,3 +1021,32 @@ fn resize_mode_moves_the_shared_border_the_way_the_key_points() {
     assert!(tile.wait_for("NORMAL", Duration::from_secs(10)), "{}", tile.contents());
     tile.quit();
 }
+
+#[test]
+fn repeated_splits_give_every_pane_the_same_width() {
+    // `%` three times: four panes, each a quarter of the area right of the
+    // sidebar, rather than each split halving the one before it.
+    let tmux = TestTmux::new("evensplit");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 128, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    for n in 2..=4 {
+        tile.send(b"%");
+        assert!(
+            tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == n),
+            "expected {n} panes:\n{}",
+            tile.contents()
+        );
+    }
+    // 128 - 28 sidebar = 100 columns, so 25 per pane and 23 inside the frame.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sizes = loop {
+        let now: Vec<u16> = widths(&tmux, "e2e").into_iter().map(|(_, w)| w).collect();
+        if now.len() == 4 && now.iter().all(|w| *w == 23) || Instant::now() > deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    assert_eq!(sizes, vec![23, 23, 23, 23], "every pane should be the same width");
+    tile.quit();
+}

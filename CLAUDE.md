@@ -126,6 +126,11 @@ directly by tests.
 - **Weights, not rects.** Weights are the state; rects are recomputed from them
   top-down every pass, and the equality guard on each leaf's cached rect is what
   keeps tmux calls proportional to real change rather than to frames.
+- **One equalization rule.** A pane added to a split (by splitting, dropping
+  or moving) gets the average of its siblings' weights, and everything is
+  renormalized: untouched panes stay even, resized ones keep their ratios.
+  Swapping a wrapper for its lone child uses `replace_child`, never detach then
+  attach, because the renormalization in between silently shrinks the child.
 - **Chrome geometry lives in one function.** `tree::content_rect` is what both
   the engine (sizing tmux windows) and the renderer (drawing content) use; if
   they disagreed, every pane's content would be offset from its own frame.
