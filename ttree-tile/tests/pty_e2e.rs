@@ -956,3 +956,65 @@ fn u_unpacks_the_focused_window_and_the_title_says_it_can() {
     assert_eq!(panes_now(&tmux, "work"), before, "a process was restarted");
     tile.quit();
 }
+
+#[test]
+fn resize_mode_shrinks_and_grows_the_left_pane_and_the_right_one() {
+    // The reported bug: in resize mode a pane at the edge of its split could
+    // grow but not shrink. h/l now shrink/grow width on any pane.
+    let (tmux, mut tile) = two_panes("resizekeys");
+    let width_of = |tmux: &TestTmux, index: usize| widths(tmux, "e2e")[index].1;
+    let settle = |tmux: &TestTmux, before: u16, index: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = width_of(tmux, index);
+            if now != before || Instant::now() > deadline {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    };
+
+    // Focus the left pane and shrink it.
+    tile.send(b"h");
+    std::thread::sleep(Duration::from_millis(200));
+    let start = width_of(&tmux, 0);
+    tile.send(b"r");
+    assert!(tile.wait_for("RESIZE", Duration::from_secs(10)), "{}", tile.contents());
+    for _ in 0..3 {
+        tile.send(b"h");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let shrunk = settle(&tmux, start, 0);
+    assert!(shrunk < start, "h should shrink the left pane: {start} -> {shrunk}");
+
+    // And grow it back past where it started.
+    for _ in 0..6 {
+        tile.send(b"l");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let grown = settle(&tmux, shrunk, 0);
+    assert!(grown > start, "l should grow the left pane: {shrunk} -> {grown}");
+
+    // The right pane, the other edge, shrinks with the same key.
+    tile.send(b"\x1b");
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(b"l");
+    std::thread::sleep(Duration::from_millis(200));
+    let right_start = width_of(&tmux, 1);
+    tile.send(b"r");
+    assert!(tile.wait_for("RESIZE", Duration::from_secs(10)));
+    for _ in 0..3 {
+        tile.send(b"h");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let right_shrunk = settle(&tmux, right_start, 1);
+    assert!(
+        right_shrunk < right_start,
+        "h should shrink the right pane too: {right_start} -> {right_shrunk}"
+    );
+    // Wait for Esc to land before quitting: an Esc followed at once by the
+    // prefix reads as a single Alt+C-b chord to the terminal parser.
+    tile.send(b"\x1b");
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(10)), "{}", tile.contents());
+    tile.quit();
+}

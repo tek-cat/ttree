@@ -26,7 +26,7 @@ use crate::persist;
 use crate::sidebar;
 use crate::terms::{Terms, Wake};
 use crate::tmux_tile::{self, Session};
-use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
+use crate::tree::{content_rect, Axis, Direction, Layout, Leaf, NodeId, Tree};
 
 /// Every way the workspace can change.
 ///
@@ -46,8 +46,10 @@ pub enum Action {
     Retype(Layout),
     Close,
     CloseNode(NodeId),
+    /// Grow (`frac` > 0) or shrink (`frac` < 0) the focused pane along an
+    /// axis, by that share of its split.
     Resize {
-        dir: Direction,
+        axis: Axis,
         frac: f32,
     },
     /// Put the border between two children of a container at an absolute
@@ -346,9 +348,9 @@ impl Engine {
                 }
             }
             Action::CloseNode(id) => self.close_node(id),
-            Action::Resize { dir, frac } => {
+            Action::Resize { axis, frac } => {
                 if let Some(focused) = self.tree.focused_leaf() {
-                    self.tree.resize(focused, dir, frac);
+                    self.tree.resize(focused, axis, frac);
                     self.layout_unsaved = Some(Instant::now());
                 }
             }

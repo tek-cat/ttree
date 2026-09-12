@@ -53,7 +53,8 @@ pub enum Layout {
 /// Tabbed counts as horizontal and stacked as vertical, which is what makes
 /// left/right step through tabs and up/down step through a stack, exactly as
 /// i3 behaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Axis {
     Horizontal,
     Vertical,
@@ -951,32 +952,44 @@ impl Tree {
         true
     }
 
-    /// Grow or shrink `id` along `dir` by `frac` of its parent, taking the
-    /// difference from the neighbor on that side.
-    pub fn resize(&mut self, id: NodeId, dir: Direction, frac: f32) -> bool {
+    /// Grow (`frac` > 0) or shrink (`frac` < 0) `id` along an axis, the way
+    /// i3's resize mode does.
+    ///
+    /// The space comes from, or goes to, the sibling after `id`, or the one
+    /// before it when `id` is the last. Choosing the neighbor this way is what
+    /// makes both directions work for every pane: an earlier version moved
+    /// only the border on the pressed side, so a pane at the edge of its split
+    /// had no neighbor there and silently could not shrink (or grow) at all.
+    ///
+    /// When `id`'s own parent does not run along the axis (or is a tab or stack
+    /// group, which has no borders), the nearest ancestor that does is resized
+    /// instead, with the subtree `id` sits in as the thing that grows.
+    pub fn resize(&mut self, id: NodeId, axis: Axis, frac: f32) -> bool {
         let mut cur = id;
         while let Some(parent) = self.parent(cur) {
             let Some(c) = self.container(parent) else { return false };
-            if c.layout.axis() == dir.axis() && !c.layout.is_group() {
-                let index = match c.children.iter().position(|x| *x == cur) {
-                    Some(i) => i,
-                    None => return false,
+            if c.layout.axis() == axis && !c.layout.is_group() && c.children.len() > 1 {
+                let Some(index) = c.children.iter().position(|x| *x == cur) else {
+                    return false;
                 };
-                let neighbor =
-                    if dir.forward() { index.checked_add(1) } else { index.checked_sub(1) };
-                if let Some(n) = neighbor {
-                    if n < c.children.len() {
-                        let (a, b) = (c.weights[index], c.weights[n]);
-                        let delta = frac.clamp(-(a - MIN_WEIGHT), b - MIN_WEIGHT);
-                        if let Some(c) = self.container_mut(parent) {
-                            c.weights[index] = a + delta;
-                            c.weights[n] = b - delta;
-                        }
-                        self.fix_weights(parent);
-                        self.mark_dirty(parent);
-                        return true;
-                    }
+                let neighbor = if index + 1 < c.children.len() { index + 1 } else { index - 1 };
+                let (mine, theirs) = (c.weights[index], c.weights[neighbor]);
+                // Bounds kept in order even when floating-point error leaves a
+                // weight a hair under the minimum: `clamp` panics otherwise.
+                let lowest = (MIN_WEIGHT - mine).min(0.0);
+                let highest = (theirs - MIN_WEIGHT).max(0.0);
+                let delta = frac.clamp(lowest, highest);
+                if delta == 0.0 {
+                    // Already as small, or as large, as it can get.
+                    return false;
                 }
+                if let Some(c) = self.container_mut(parent) {
+                    c.weights[index] = mine + delta;
+                    c.weights[neighbor] = theirs - delta;
+                }
+                self.fix_weights(parent);
+                self.mark_dirty(parent);
+                return true;
             }
             cur = parent;
         }
@@ -1608,7 +1621,7 @@ mod tests {
         let (mut t, a, b) = tree2();
         let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
         let before: Vec<f32> = t.container(t.root).unwrap().weights.clone();
-        assert!(t.resize(b, Direction::Right, 0.1));
+        assert!(t.resize(b, Axis::Horizontal, 0.1));
         let after: Vec<f32> = t.container(t.root).unwrap().weights.clone();
         assert!((after[0] - before[0]).abs() < 1e-5, "a must not move");
         assert!(after[1] > before[1]);
@@ -1621,7 +1634,7 @@ mod tests {
     fn resize_never_collapses_a_pane_to_nothing() {
         let (mut t, _a, b) = tree2();
         for _ in 0..50 {
-            t.resize(b, Direction::Left, 0.5);
+            t.resize(b, Axis::Horizontal, -0.5);
         }
         let w = &t.container(t.root).unwrap().weights;
         assert!(w.iter().all(|x| *x >= MIN_WEIGHT * 0.9), "weights were {w:?}");
@@ -1636,10 +1649,70 @@ mod tests {
         let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
         t.retype(c, Layout::Tabbed);
         let wrapper = t.parent(c).unwrap();
-        assert!(t.resize(c, Direction::Left, 0.1));
+        assert!(t.resize(c, Axis::Horizontal, 0.1));
         let w = &t.container(t.root).unwrap().weights;
         assert!(w[1] > w[0], "the tabbed container should have grown: {w:?}");
         assert_eq!(t.container(wrapper).unwrap().layout, Layout::Tabbed);
+    }
+
+    #[test]
+    fn every_pane_can_both_grow_and_shrink_whichever_edge_it_is_at() {
+        // The reported bug: the left pane could grow but not shrink, because
+        // shrinking looked for a neighbor on its left, where there is none.
+        let (mut t, a, b) = tree2();
+        for id in [a, b] {
+            let share = |t: &Tree| {
+                let i = t.index_in_parent(id).unwrap();
+                t.container(t.root).unwrap().weights[i]
+            };
+            t.set_split(t.root, 0, 0.5);
+            assert!(t.resize(id, Axis::Horizontal, 0.1), "grow failed");
+            assert!(share(&t) > 0.55, "grow did not grow: {}", share(&t));
+            t.set_split(t.root, 0, 0.5);
+            assert!(t.resize(id, Axis::Horizontal, -0.1), "shrink failed");
+            assert!(share(&t) < 0.45, "shrink did not shrink: {}", share(&t));
+        }
+    }
+
+    #[test]
+    fn a_middle_pane_trades_with_the_pane_after_it() {
+        let (mut t, _a, b) = tree2();
+        let _c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        let before = t.container(t.root).unwrap().weights.clone();
+        assert!(t.resize(b, Axis::Horizontal, -0.05));
+        let after = t.container(t.root).unwrap().weights.clone();
+        assert!((after[0] - before[0]).abs() < 1e-5, "the first pane must not move");
+        assert!(after[1] < before[1] && after[2] > before[2], "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn resizing_height_inside_a_row_resizes_the_row_it_sits_in() {
+        // (a over (b | c)): resizing c's height has no vertical split of its
+        // own, so the row it is in grows and a shrinks.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        let row = t.parent(c).unwrap();
+        assert_ne!(row, t.root);
+        assert!(t.resize(c, Axis::Vertical, 0.1));
+        let w = t.container(t.root).unwrap().weights.clone();
+        assert!(w[1] > w[0], "the row holding c should have grown: {w:?}");
+        // Shrinking it back works from the same pane.
+        assert!(t.resize(c, Axis::Vertical, -0.2));
+        let w = t.container(t.root).unwrap().weights.clone();
+        assert!(w[1] < w[0], "{w:?}");
+    }
+
+    #[test]
+    fn resizing_past_the_minimum_stops_and_says_so() {
+        let (mut t, a, _b) = tree2();
+        while t.resize(a, Axis::Horizontal, -0.2) {}
+        let w = t.container(t.root).unwrap().weights.clone();
+        assert!(w[0] >= MIN_WEIGHT * 0.9 && w[0] < 0.05, "{w:?}");
+        assert!(!t.resize(a, Axis::Horizontal, -0.2), "nothing left to give");
+        assert!(t.resize(a, Axis::Horizontal, 0.2), "and it can still grow back");
+        // With nothing along the axis at all, there is nothing to resize.
+        assert!(!t.resize(a, Axis::Vertical, 0.1));
     }
 
     #[test]

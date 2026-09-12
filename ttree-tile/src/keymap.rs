@@ -25,7 +25,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::Action;
-use crate::tree::{Direction, Layout};
+use crate::tree::{Axis, Direction, Layout};
 
 /// Which input mode the view is in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,12 +170,18 @@ fn command_for(key: &KeyEvent) -> Command {
     }
 }
 
+/// i3's resize mode: right and down grow the focused pane's width and height,
+/// left and up shrink them. The keys name what happens to the pane, not which
+/// border moves, so every key works on every pane wherever it sits.
 fn resolve_resize(key: &KeyEvent) -> Command {
     if let Some(dir) = direction(key.code) {
-        let shrink = key.modifiers.contains(KeyModifiers::SHIFT)
-            || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
-        let frac = if shrink { -RESIZE_STEP } else { RESIZE_STEP };
-        return Command::Do(Action::Resize { dir, frac });
+        let (axis, frac) = match dir {
+            Direction::Right => (Axis::Horizontal, RESIZE_STEP),
+            Direction::Left => (Axis::Horizontal, -RESIZE_STEP),
+            Direction::Down => (Axis::Vertical, RESIZE_STEP),
+            Direction::Up => (Axis::Vertical, -RESIZE_STEP),
+        };
+        return Command::Do(Action::Resize { axis, frac });
     }
     match key.code {
         KeyCode::Esc | KeyCode::Enter | KeyCode::Char('r') => Command::LeaveMode,
@@ -239,7 +245,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Enter", "type into the focused pane"),
     ("% / \"", "new pane beside / below (also b / v)"),
     ("w / s / e", "tabbed / stacked / toggle split orientation"),
-    ("r", "resize mode (h/j/k/l, Shift to shrink, Esc to leave)"),
+    ("r", "resize mode: l/h grow/shrink width, j/k height, Esc to leave"),
     ("x", "close the pane (asks first)"),
     ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
@@ -404,13 +410,28 @@ mod tests {
 
     #[test]
     fn resize_mode_grows_and_shrinks_then_leaves() {
+        // The keys name what happens to the pane: l/j grow width/height and
+        // h/k shrink them, on any pane, as in i3.
+        let resize = |c: char| resolve(Mode::Resize, &plain(c));
         assert_eq!(
-            resolve(Mode::Resize, &plain('l')),
-            Command::Do(Action::Resize { dir: Direction::Right, frac: RESIZE_STEP })
+            resize('l'),
+            Command::Do(Action::Resize { axis: Axis::Horizontal, frac: RESIZE_STEP })
         );
         assert_eq!(
-            resolve(Mode::Resize, &key('L', KeyModifiers::SHIFT)),
-            Command::Do(Action::Resize { dir: Direction::Right, frac: -RESIZE_STEP })
+            resize('h'),
+            Command::Do(Action::Resize { axis: Axis::Horizontal, frac: -RESIZE_STEP })
+        );
+        assert_eq!(
+            resize('j'),
+            Command::Do(Action::Resize { axis: Axis::Vertical, frac: RESIZE_STEP })
+        );
+        assert_eq!(
+            resize('k'),
+            Command::Do(Action::Resize { axis: Axis::Vertical, frac: -RESIZE_STEP })
+        );
+        assert_eq!(
+            resolve(Mode::Resize, &KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            Command::Do(Action::Resize { axis: Axis::Horizontal, frac: -RESIZE_STEP })
         );
         for code in [KeyCode::Esc, KeyCode::Enter] {
             assert_eq!(
