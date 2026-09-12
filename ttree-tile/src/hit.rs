@@ -76,6 +76,25 @@ impl Zone {
     }
 }
 
+/// A drag in progress.
+///
+/// Border drags change weights live and only reach tmux on release: a pane
+/// reflowing on every frame of a drag would be both slow and unreadable, which
+/// is why the spec calls for animating chrome and resizing once at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drag {
+    Border {
+        container: NodeId,
+        index: usize,
+        axis: Axis,
+    },
+    /// A pane being re-parented. `over` is the live drop preview.
+    Pane {
+        id: NodeId,
+        over: Option<(NodeId, Zone)>,
+    },
+}
+
 /// How close to a boundary counts as grabbing it. One cell either side, which
 /// is the two adjacent border columns two neighbors draw.
 const GRAB: u16 = 1;

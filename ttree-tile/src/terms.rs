@@ -15,6 +15,35 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use ttree_core::control_mode::OutputSink;
+use ttree_core::input::Osc52Relay;
+
+/// The one thing the render loop waits on.
+///
+/// Pane output, tmux notifications and follower requests all arrive on other
+/// tasks and all mean the same thing to the loop: there is something to do.
+/// Collapsing them into a single wake-up is what lets the loop block outright
+/// when nothing is happening, instead of polling on a timer, which is the
+/// spec's "zero work on an idle tick" taken literally.
+#[derive(Default)]
+pub struct Wake {
+    notify: tokio::sync::Notify,
+}
+
+impl Wake {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Wake::default())
+    }
+
+    /// Cheap and coalescing: a permit is stored, so a hundred thousand writes
+    /// a second still wake the loop once.
+    pub fn notify(&self) {
+        self.notify.notify_one();
+    }
+
+    pub async fn wait(&self) {
+        self.notify.notified().await;
+    }
+}
 
 /// One leaf's screen.
 pub struct LeafTerm {
@@ -58,6 +87,12 @@ pub struct Terms {
     writes: AtomicU64,
     /// Panes tmux paused for flow control, for the engine to resume.
     paused: Mutex<Vec<String>>,
+    /// Clipboard escapes seen in pane output are re-emitted to the terminal
+    /// ttree-tile is running in, so copying inside a tiled pane reaches the
+    /// user's real clipboard. vt100 drops OSC 52, so it has to be scanned for
+    /// before the bytes go into the parser, exactly as ttree's preview does.
+    clipboard: Mutex<Osc52Relay>,
+    wake: Mutex<Option<Arc<Wake>>>,
 }
 
 impl Default for Terms {
@@ -66,6 +101,8 @@ impl Default for Terms {
             terms: RwLock::new(HashMap::new()),
             writes: AtomicU64::new(0),
             paused: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(Osc52Relay::default()),
+            wake: Mutex::new(None),
         }
     }
 }
@@ -73,6 +110,13 @@ impl Default for Terms {
 impl Terms {
     pub fn new() -> Arc<Self> {
         Arc::new(Terms::default())
+    }
+
+    /// Wake this loop when output arrives.
+    pub fn set_wake(&self, wake: Arc<Wake>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(wake);
+        }
     }
 
     /// Get or create the screen for a pane.
@@ -130,12 +174,20 @@ impl OutputSink for Terms {
         // A pane with no leaf (a window someone else added to the session) is
         // dropped rather than buffered: it has nowhere to be drawn.
         if let Some(term) = self.get(pane) {
+            if let Ok(mut clipboard) = self.clipboard.lock() {
+                clipboard.feed(data);
+            }
             if let Ok(mut term) = term.lock() {
                 term.parser.process(data);
                 term.generation += 1;
                 term.paused = false;
             }
             self.writes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            if let Ok(wake) = self.wake.lock() {
+                if let Some(wake) = wake.as_ref() {
+                    wake.notify();
+                }
+            }
         }
     }
 
@@ -207,6 +259,21 @@ mod tests {
         // Output clears the paused flag, because it means tmux resumed us.
         terms.output("%1", b"x");
         assert!(!terms.get("%1").unwrap().lock().unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn output_wakes_a_waiting_loop() {
+        let terms = Terms::new();
+        let wake = Wake::new();
+        terms.set_wake(wake.clone());
+        terms.ensure("%1", 5, 10);
+        // The permit is stored, so a wait started after the write still
+        // returns immediately: the loop can never sleep through output it has
+        // not drained yet.
+        terms.output("%1", b"x");
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake.wait())
+            .await
+            .expect("output should have woken the loop");
     }
 
     #[test]

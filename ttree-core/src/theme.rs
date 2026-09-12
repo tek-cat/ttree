@@ -3,7 +3,7 @@
 //! [`Theme::from_tmux`]); every field falls back to ttree's historical default
 //! when the option is unset or unparseable, so an unthemed tmux looks unchanged.
 
-use crate::tmux_client::Tmux;
+use crate::tmux_socket::{self, TmuxSocket};
 use ratatui::style::Color;
 
 #[derive(Debug, Clone)]
@@ -45,9 +45,18 @@ impl Theme {
     /// Build a theme from the running tmux server's global options. Never fails:
     /// missing or unparseable options leave the corresponding default in place.
     pub async fn from_tmux() -> Self {
+        Theme::from_socket(&TmuxSocket::Ambient).await
+    }
+
+    /// The same, against a specific tmux server.
+    ///
+    /// ttree-tile can be pointed at another socket with `-L`/`-S`, and reading
+    /// its theme from the default server instead would both report the wrong
+    /// colors and start a tmux server the user did not ask for.
+    pub async fn from_socket(socket: &TmuxSocket) -> Self {
         let mut t = Theme::default();
 
-        if let Some(s) = Tmux::show_option_global("status-style").await {
+        if let Some(s) = show_option(socket, "status-style").await {
             let (fg, bg) = parse_style(&s);
             if let Some(fg) = fg {
                 t.bar_fg = fg;
@@ -57,7 +66,7 @@ impl Theme {
             }
         }
 
-        if let Some(s) = Tmux::show_option_global("window-status-current-style").await {
+        if let Some(s) = show_option(socket, "window-status-current-style").await {
             let (fg, bg) = parse_style(&s);
             if let Some(fg) = fg {
                 t.pill_fg = fg;
@@ -67,13 +76,13 @@ impl Theme {
             }
         }
 
-        if let Some(s) = Tmux::show_option_global("status-left").await {
+        if let Some(s) = show_option(socket, "status-left").await {
             if let Some(c) = first_fg_in_format(&s) {
                 t.icon = c;
             }
         }
 
-        if let Some(s) = Tmux::show_option_global("status-right").await {
+        if let Some(s) = show_option(socket, "status-right").await {
             if let Some(c) = first_fg_in_format(&s) {
                 t.active = c;
             }
@@ -81,6 +90,22 @@ impl Theme {
 
         t
     }
+}
+
+/// Read one global tmux option from a specific server, falling back to window
+/// scope for the options older tmux exposes only there. Mirrors
+/// [`crate::tmux_client::Tmux::show_option_global`], which is still what
+/// ttree's own ambient-socket callers use.
+async fn show_option(socket: &TmuxSocket, name: &str) -> Option<String> {
+    for scope in ["-gv", "-gwv"] {
+        if let Ok(val) = tmux_socket::run(socket, &["show-options", scope, name]).await {
+            let val = val.trim().to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// Split a tmux style value like `bg=#191724,fg=#e0def4,bold` into `(fg, bg)`.

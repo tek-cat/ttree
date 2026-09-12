@@ -169,6 +169,8 @@ impl Leaf {
         }
     }
 
+    /// Test-only convenience: live leaves take their title from tmux.
+    #[cfg(test)]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
@@ -236,8 +238,11 @@ impl Tree {
         Tree { nodes, root, focused: root, dirty: vec![root] }
     }
 
-    /// A workspace holding one leaf, which is what a fresh `ttree-tile` starts
-    /// from.
+    /// A workspace holding one leaf.
+    ///
+    /// Test-only: the real startup path builds the root, then fills it from the
+    /// saved layout and the live window list.
+    #[cfg(test)]
     pub fn with_leaf(leaf: Leaf) -> (Self, NodeId) {
         let mut tree = Tree::new(Layout::SplitH);
         let id = tree.push_leaf(tree.root, leaf);
@@ -246,10 +251,6 @@ impl Tree {
     }
 
     // ---- read-only access -------------------------------------------------
-
-    pub fn get(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(id)
-    }
 
     pub fn container(&self, id: NodeId) -> Option<&Container> {
         match self.nodes.get(id) {
@@ -294,6 +295,9 @@ impl Tree {
         }
     }
 
+    /// Node count, including containers. Test-only: nothing in the running
+    /// program cares how many nodes there are, but the pruning tests do.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -342,6 +346,7 @@ impl Tree {
             .map(|(id, _)| id)
     }
 
+    #[cfg(test)]
     pub fn leaf_by_pane(&self, pane: &str) -> Option<NodeId> {
         self.nodes
             .iter()
@@ -1117,6 +1122,9 @@ impl Tree {
         self.place(self.root, area, out);
     }
 
+    /// Allocating form of [`Tree::layout_into`]. The render loop uses the
+    /// reusing one; this is for tests and one-off computations.
+    #[cfg(test)]
     pub fn layout(&self, area: Rect) -> SecondaryMap<NodeId, Rect> {
         let mut out = SecondaryMap::new();
         self.layout_into(area, &mut out);
@@ -1194,13 +1202,13 @@ impl Tree {
         for (id, rect) in rects.iter() {
             match self.nodes.get_mut(id) {
                 Some(Node::Container(c)) => c.rect = *rect,
-                Some(Node::Leaf(l)) => {
-                    if l.rect != *rect {
-                        l.rect = *rect;
-                        changed.push(id);
-                    }
+                Some(Node::Leaf(l)) if l.rect != *rect => {
+                    l.rect = *rect;
+                    changed.push(id);
                 }
-                None => {}
+                // A leaf already at this rect is the case that matters: it is
+                // the guard that keeps tmux calls proportional to real change.
+                Some(Node::Leaf(_)) | None => {}
             }
         }
         changed
@@ -1247,8 +1255,7 @@ pub fn split_sizes(weights: &[f32], total: u16) -> Vec<u16> {
     }
     // Nobody gets zero while there is a cell to spare: take from the largest.
     if total as usize >= n {
-        loop {
-            let Some(zero) = sizes.iter().position(|s| *s == 0) else { break };
+        while let Some(zero) = sizes.iter().position(|s| *s == 0) {
             let (big, _) = sizes
                 .iter()
                 .enumerate()

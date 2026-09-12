@@ -1,12 +1,10 @@
-//! ttree-tile: an i3-style tiling manager for live tmux windows.
+//! ttree-tile's entry point. Everything lives in the library so the engine can
+//! be driven directly by the integration tests, which need a real tmux server
+//! and a real PTY.
 
-mod engine;
-mod hit;
-mod persist;
-mod terms;
-mod tmux_tile;
-mod tree;
+use anyhow::Result;
 
-fn main() {
-    println!("ttree-tile");
+#[tokio::main]
+async fn main() -> Result<()> {
+    ttree_tile::app::run().await
 }

@@ -9,6 +9,14 @@ homepage = "https://ttree.tek.cat"
 keywords = ["tmux", "tui", "tiling", "ratatui", "i3"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "ttree_tile"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ttree-tile"
+path = "src/main.rs"
+
 [dependencies]
 ratatui        = { workspace = true }
 crossterm      = { workspace = true }

@@ -14,16 +14,16 @@ use anyhow::Result;
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 use ttree_core::control_mode::{ControlClient, Notification};
 use ttree_core::tmux_socket::TmuxSocket;
 
 use crate::persist;
-use crate::terms::Terms;
+use crate::terms::{Terms, Wake};
 use crate::tmux_tile::{self, Session};
 use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
 
@@ -31,7 +31,7 @@ use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
 ///
 /// Serializable because a second instance sends these over the socket rather
 /// than mutating anything itself.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     /// Focus a specific node (a mouse click, or a client's request).
     FocusNode(NodeId),
@@ -80,6 +80,41 @@ pub enum Action {
     },
 }
 
+/// tmux notifications, queued for the render loop.
+///
+/// The control client delivers them on its own task; parking them here and
+/// waking the loop through the same [`Wake`] pane output uses means the loop
+/// waits on exactly one thing, and a pane dying while the screen is idle still
+/// shows up immediately.
+#[derive(Default)]
+pub struct Notifications {
+    queue: Mutex<VecDeque<Notification>>,
+    wake: Mutex<Option<Arc<Wake>>>,
+}
+
+impl Notifications {
+    pub fn set_wake(&self, wake: Arc<Wake>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(wake);
+        }
+    }
+
+    fn push(&self, note: Notification) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(note);
+        }
+        if let Ok(wake) = self.wake.lock() {
+            if let Some(wake) = wake.as_ref() {
+                wake.notify();
+            }
+        }
+    }
+
+    fn drain(&self) -> Vec<Notification> {
+        self.queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Live,
@@ -96,8 +131,12 @@ pub struct Engine {
     pub terms: Arc<Terms>,
     pub session: Session,
     pub socket: TmuxSocket,
+    /// Where pane output goes. Held so a reconnect re-attaches the same sink:
+    /// for a lone instance this is just the terminal table, and for one with
+    /// followers it is the relay that also fans output out over the socket.
+    sink: Arc<dyn ttree_core::control_mode::OutputSink>,
     ctl: Option<ControlClient>,
-    notes: mpsc::UnboundedReceiver<Notification>,
+    pub notifications: Arc<Notifications>,
     /// The last computed layout, kept allocated across frames.
     pub rects: SecondaryMap<NodeId, Rect>,
     pub area: Rect,
@@ -121,12 +160,14 @@ impl Engine {
         session_name: &str,
         area: Rect,
         restore: bool,
+        terms: Arc<Terms>,
+        sink: Arc<dyn ttree_core::control_mode::OutputSink>,
     ) -> Result<Engine> {
         let content = content_rect(area);
         let session = Session::ensure(&socket, session_name, content.width, content.height).await?;
-        let terms = Terms::new();
-        let (ctl, notes) =
-            ControlClient::attach(&socket, &session.id, terms.clone() as Arc<_>).await?;
+        let (ctl, notes) = ControlClient::attach(&socket, &session.id, sink.clone()).await?;
+        let notifications = Arc::new(Notifications::default());
+        forward_notifications(notes, notifications.clone());
 
         let layout_file = persist::layout_path(session_name, &socket.slug());
         let saved = if restore {
@@ -147,8 +188,9 @@ impl Engine {
             terms,
             session,
             socket,
+            sink,
             ctl: Some(ctl),
-            notes,
+            notifications,
             rects: SecondaryMap::new(),
             area,
             status: Status::Live,
@@ -179,6 +221,11 @@ impl Engine {
             if let Some(first) = engine.tree.leaves().first().copied() {
                 engine.tree.focus(first);
             }
+        }
+        if engine.session.created {
+            engine.note(format!("created tmux session {session_name}"));
+        } else if saved.is_some() {
+            engine.note(format!("restored {} panes", engine.tree.leaves().len()));
         }
         Ok(engine)
     }
@@ -216,14 +263,46 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether we last saw this window alive. A leaf marked dead has its window
+    /// id cleared, so a non-empty id means tmux still had it at the last
+    /// refresh.
+    fn window_is_live(&self, window: &str) -> bool {
+        self.tree
+            .leaf_by_window(window)
+            .and_then(|id| self.tree.leaf(id))
+            .map(|l| !l.is_dead())
+            .unwrap_or(false)
+    }
+
     async fn new_window(&self, command: Option<&str>) -> Result<(String, String)> {
         let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
         tmux_tile::new_window(ctl, &self.session.id, command).await
     }
 
-    /// Bring a leaf whose window died back to life, reusing its saved command.
+    /// Bring a leaf whose process died back to life, reusing its saved command.
+    ///
+    /// Two cases, because tmux distinguishes them: the window may still exist
+    /// with a dead process in it (`remain-on-exit`), in which case respawning
+    /// in place keeps the window id and its position in the session; or the
+    /// window is gone entirely and a new one has to be created.
     pub async fn respawn(&mut self, id: NodeId) -> Result<()> {
         let command = self.tree.leaf(id).and_then(|l| l.command.clone());
+        let existing = self
+            .tree
+            .leaf(id)
+            .map(|l| l.window.clone())
+            .filter(|w| !w.is_empty() && self.window_is_live(w));
+        if let Some(window) = existing {
+            let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+            ctl.send(tmux_tile::respawn_cmd(&window, command.as_deref()))?;
+            if let Some(leaf) = self.tree.leaf_mut(id) {
+                leaf.dead = None;
+                leaf.rect = Rect::default();
+            }
+            self.windows_stale = true;
+            self.layout_unsaved = Some(Instant::now());
+            return Ok(());
+        }
         let (window, pane) = self.new_window(command.as_deref()).await?;
         let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
         if let Some(leaf) = self.tree.leaf_mut(id) {
@@ -361,10 +440,26 @@ impl Engine {
         }
     }
 
-    /// Recompute the layout and push only real changes to tmux.
-    pub async fn relayout(&mut self, area: Rect) {
+    /// Recompute every rect from the weights. Cheap arithmetic, run every
+    /// frame; it touches nothing outside this process.
+    pub fn compute_layout(&mut self, area: Rect) {
         self.area = area;
         self.tree.layout_into(area, &mut self.rects);
+    }
+
+    /// Recompute the layout and push the result to tmux.
+    pub fn relayout(&mut self, area: Rect) {
+        self.compute_layout(area);
+        self.push_sizes();
+    }
+
+    /// Tell tmux about the sizes it does not know yet.
+    ///
+    /// Deliberately separate from [`Engine::compute_layout`]: during a border
+    /// drag the new rects are drawn every frame from frozen content, and this
+    /// runs once when the drag ends. Coalescing falls out of the design, since
+    /// only the latest computed rect is ever compared against the cache.
+    pub fn push_sizes(&mut self) {
         let changed = self.tree.commit_layout(&self.rects);
         if changed.is_empty() {
             return;
@@ -391,9 +486,9 @@ impl Engine {
 
     /// Handle everything the control client has queued, without blocking.
     pub fn drain_notifications(&mut self) -> bool {
-        let mut saw_any = false;
-        while let Ok(note) = self.notes.try_recv() {
-            saw_any = true;
+        let notes = self.notifications.drain();
+        let saw_any = !notes.is_empty();
+        for note in notes {
             self.handle_notification(note);
         }
         // Flow control: tmux paused a pane because we fell behind. Resume it,
@@ -547,9 +642,7 @@ impl Engine {
                     .await
                     .ok()?;
             let (ctl, notes) =
-                ControlClient::attach(&self.socket, &session.id, self.terms.clone() as Arc<_>)
-                    .await
-                    .ok()?;
+                ControlClient::attach(&self.socket, &session.id, self.sink.clone()).await.ok()?;
             Some((session, ctl, notes))
         }
         .await;
@@ -558,7 +651,7 @@ impl Engine {
             Some((session, ctl, notes)) => {
                 self.session = session;
                 self.ctl = Some(ctl);
-                self.notes = notes;
+                forward_notifications(notes, self.notifications.clone());
                 self.status = Status::Live;
                 self.retry_at = None;
                 self.windows_stale = true;
@@ -622,13 +715,25 @@ impl Engine {
         }
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.ctl.as_ref().map(|c| c.is_alive()).unwrap_or(false)
-    }
-
     /// Put the session's `window-size` back and save the layout: the exit path.
     pub fn shutdown(&mut self) {
         self.save_layout_now();
         self.session.restore_blocking(&self.socket);
     }
+}
+
+/// Pump one control connection's notifications into the shared queue.
+fn forward_notifications(
+    mut notes: tokio::sync::mpsc::UnboundedReceiver<Notification>,
+    into: Arc<Notifications>,
+) {
+    tokio::spawn(async move {
+        while let Some(note) = notes.recv().await {
+            let last = matches!(note, Notification::Exit { .. });
+            into.push(note);
+            if last {
+                break;
+            }
+        }
+    });
 }
