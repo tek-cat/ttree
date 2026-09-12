@@ -334,6 +334,19 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         Command::Do(action) => {
             // A pane appearing or going away gets an animation, which needs
             // the rect it is happening at, before the tree changes.
+            // A dead pane's placeholder offers Alt+Enter to bring it back, so
+            // that key has to mean "respawn" while it is dead rather than
+            // "open another pane beside the corpse".
+            if matches!(action, Action::Split { .. }) {
+                if let Some(dead) = ws
+                    .tree()
+                    .focused_leaf()
+                    .filter(|id| ws.tree().leaf(*id).map(|l| l.is_dead()).unwrap_or(false))
+                {
+                    ws.request(Action::Respawn(dead));
+                    return;
+                }
+            }
             match &action {
                 Action::Split { .. } => {
                     if let Some(rect) = focused_rect(ws, ui) {
@@ -1071,12 +1084,14 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
     };
     let mut ui = UiState::new(theme, prefix, !cli.no_animations);
     let mut input = spawn_input_thread(wake.clone());
+    let mut farewell = false;
 
     loop {
         while let Ok(frame) = frames_rx.try_recv() {
             ui.dirty = true;
             if !apply_frame(&mut ws, &terms, frame) {
                 ui.quit = true;
+                farewell = true;
             }
         }
 
@@ -1117,6 +1132,15 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
 
     let _ = write_half.write_all(&crate::ipc::encode_json(&crate::ipc::ToServer::Bye)?).await;
     drop(guard);
+    if farewell {
+        // The authority holds the only tmux connection, so a follower cannot
+        // keep drawing once it goes. Say so on the way out, rather than just
+        // vanishing, and point at the fix.
+        println!(
+            "The ttree-tile holding this workspace exited. Run ttree-tile again to take it over; \
+             the panes are still running in tmux."
+        );
+    }
     Ok(())
 }
 
@@ -1518,6 +1542,22 @@ mod tests {
         on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(!ui.show_help);
         assert!(ws.asked.is_empty(), "the key that closed help must not also be typed");
+    }
+
+    #[test]
+    fn on_a_dead_pane_the_new_pane_key_brings_it_back_instead() {
+        // The placeholder tells the user Alt+Enter respawns the pane, so that
+        // key has to mean respawn while it is dead.
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ws.tree.leaf_mut(b).unwrap().dead = Some("the window closed".into());
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(ws.asked, vec![Action::Respawn(b)]);
+
+        // On a live pane it still opens a new one.
+        ws.asked.clear();
+        ws.tree.leaf_mut(b).unwrap().dead = None;
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(matches!(ws.asked.first(), Some(Action::Split { .. })));
     }
 
     #[test]

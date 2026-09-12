@@ -277,6 +277,8 @@ mod tests {
             name: name.into(),
             command: "zsh".into(),
             panes: 1,
+            width: 80,
+            height: 24,
         }
     }
 

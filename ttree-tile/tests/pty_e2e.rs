@@ -707,3 +707,65 @@ fn scrolling_and_clicking_reach_a_program_that_asked_for_the_mouse() {
     tile.send(ALT_SHIFT_Q);
     assert!(tile.wait_for_exit(Duration::from_secs(10)));
 }
+
+/// CPU time a process has used, in clock ticks, or `None` if it cannot be read.
+fn cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the (possibly parenthesized) command name: utime is 14th,
+    // stime 15th, counting from 1.
+    let tail = stat.rsplit_once(") ")?.1;
+    let mut fields = tail.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+#[test]
+fn an_idle_workspace_burns_no_cpu() {
+    // Performance is an explicit requirement of this feature, and the concrete
+    // rule is that an idle tiling view does no work: the loop blocks on a
+    // single wake-up rather than polling on a timer. A busy-looping version of
+    // this program would still pass every other test here, so this is the one
+    // that pins the property down.
+    let tmux = TestTmux::new("idle");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    // Replace the shell with something silent: an interactive prompt can
+    // redraw a clock on its own, which is output, which is work the loop is
+    // supposed to do.
+    tile.send(b"exec sleep 600\r");
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let pid = tile.child.process_id().expect("a pid for the child");
+    let Some(before) = cpu_ticks(pid) else {
+        // Not Linux, or no procfs: nothing to measure, and failing here would
+        // say nothing about the code.
+        return;
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    let after = cpu_ticks(pid).expect("still readable");
+
+    // Clock ticks are 10 ms each on Linux, so 3 seconds of genuine idling
+    // should cost single-digit ticks. A 60 fps redraw loop would spend
+    // hundreds.
+    let spent = after - before;
+    eprintln!("idle CPU over 3 seconds: {spent} ticks");
+    assert!(
+        spent <= 15,
+        // (measured near zero locally; the bound leaves room for a loaded CI box)
+        "an idle workspace used {spent} ticks of CPU over 3 seconds; it should use almost none"
+    );
+
+    // And it is still alive and responsive afterwards, not wedged.
+    tile.send(ALT_ENTER);
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "the idle loop did not wake up:\n{}",
+        tile.contents()
+    );
+
+    tile.send(ALT_SHIFT_Q);
+    assert!(tile.wait_for_exit(Duration::from_secs(10)));
+}

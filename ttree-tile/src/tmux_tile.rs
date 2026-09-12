@@ -26,6 +26,12 @@ pub struct WindowInfo {
     /// with plain tmux; only the active pane is composited, and the leaf's
     /// chrome says so.
     pub panes: usize,
+    /// The size tmux currently has this window at. Used when adopting a window
+    /// so its screen is parsed at the right width before the first layout pass
+    /// runs: output arriving in the meantime would otherwise be wrapped to
+    /// whatever placeholder size the parser started at.
+    pub width: u16,
+    pub height: u16,
 }
 
 /// Quote one argument for tmux's own command parser.
@@ -108,7 +114,7 @@ const FIELD: char = '\u{001f}';
 /// `ttree-core`'s snapshot query already uses.
 pub fn list_windows_cmd(session: &str) -> String {
     format!(
-        "list-windows -t {} -F '#{{window_id}}{FIELD}#{{pane_id}}{FIELD}#{{window_name}}{FIELD}#{{pane_current_command}}{FIELD}#{{window_panes}}'",
+        "list-windows -t {} -F '#{{window_id}}{FIELD}#{{pane_id}}{FIELD}#{{window_name}}{FIELD}#{{pane_current_command}}{FIELD}#{{window_panes}}{FIELD}#{{window_width}}{FIELD}#{{window_height}}'",
         quote(session)
     )
 }
@@ -128,6 +134,8 @@ pub fn parse_window_list(text: &str) -> Vec<WindowInfo> {
                 name: parts[2].to_string(),
                 command: parts[3].to_string(),
                 panes: parts[4].parse().unwrap_or(1),
+                width: parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
+                height: parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0),
             })
         })
         .collect()
@@ -325,7 +333,8 @@ mod tests {
 
     #[test]
     fn the_window_list_parses_into_leaf_facts() {
-        let text = "@0\u{1f}%0\u{1f}zsh\u{1f}zsh\u{1f}1\n@3\u{1f}%7\u{1f}my win\u{1f}htop\u{1f}2";
+        let text = "@0\u{1f}%0\u{1f}zsh\u{1f}zsh\u{1f}1\u{1f}80\u{1f}24\n\
+                    @3\u{1f}%7\u{1f}my win\u{1f}htop\u{1f}2\u{1f}40\u{1f}10";
         let got = parse_window_list(text);
         assert_eq!(
             got,
@@ -335,14 +344,18 @@ mod tests {
                     pane: "%0".into(),
                     name: "zsh".into(),
                     command: "zsh".into(),
-                    panes: 1
+                    panes: 1,
+                    width: 80,
+                    height: 24,
                 },
                 WindowInfo {
                     window: "@3".into(),
                     pane: "%7".into(),
                     name: "my win".into(),
                     command: "htop".into(),
-                    panes: 2
+                    panes: 2,
+                    width: 40,
+                    height: 10,
                 },
             ]
         );
@@ -354,6 +367,10 @@ mod tests {
         // window must not become a phantom leaf.
         assert!(parse_window_list("\n\nno separators here\n").is_empty());
         assert!(parse_window_list("").is_empty());
+        // An older tmux with fewer fields still parses, minus the sizes.
+        let short = parse_window_list("@1\u{1f}%1\u{1f}n\u{1f}sh\u{1f}1");
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].width, 0);
     }
 
     #[test]

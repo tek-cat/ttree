@@ -245,8 +245,11 @@ impl Engine {
             }
             leaf.dead = None;
         }
-        let rows = content.height.max(1);
-        let cols = content.width.max(1);
+        // Prefer the size tmux says the window has: this leaf may not have
+        // been laid out yet, and a parser at the wrong width would wrap
+        // whatever arrives before the first layout pass.
+        let rows = if info.height > 0 { info.height } else { content.height.max(1) };
+        let cols = if info.width > 0 { info.width } else { content.width.max(1) };
         self.terms.ensure(&info.pane, rows, cols);
         self.terms.resize(&info.pane, rows, cols);
     }
