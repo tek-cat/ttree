@@ -77,6 +77,11 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   the control client's reader task, plus the `Wake` the render loop waits on.
 - **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
   strips and stacks, and the shared geometry the mouse hit-tests against.
+- **`keymap.rs`** - two modes mirroring ttree's tree and preview: normal mode
+  (the default, plain keys are commands) and interactive mode (`Enter` in,
+  `prefix d` out, keys go to the pane). One command table serves both.
+- **`sidebar.rs`** - the left pane's two views (workspace container tree, and
+  the server's sessions for importing), as pure row builders.
 - **`app.rs`** - terminal setup and the event loop, with input handling written
   once for both roles.
 - **`ipc.rs`** - ttree-tile's own Unix socket: the first instance for a session
@@ -124,6 +129,15 @@ directly by tests.
 - **Deferred resize.** A border drag updates weights and draws frozen frames,
   and tmux hears one `resize-window` per pane on release. A frozen snapshot is
   discarded as soon as its pane writes, so it can never show stale output.
+- **Normal mode first, and no modifier required.** Compositors such as niri
+  claim `Alt` before the terminal sees it, so `Alt` bindings are only an alias.
+  Because commands are plain letters, the destructive one (`x`, close) asks
+  first, and the harmless one (`q`, quit) does not: quitting leaves every pane
+  running in tmux.
+- **tmux close notifications are hints, not facts.** Importing a window whose
+  session then dies produces `%unlinked-window-close` for a window that is
+  alive and now ours, so the engine re-reads the window list rather than
+  marking a leaf dead on the notification alone.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

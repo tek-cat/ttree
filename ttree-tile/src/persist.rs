@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::sidebar;
 use crate::tmux_tile::WindowInfo;
 use crate::tree::{Layout, Leaf, NodeId, Tree};
 
@@ -29,6 +30,11 @@ pub const VERSION: u32 = 1;
 pub struct SavedLayout {
     pub version: u32,
     pub session: String,
+    /// How the left pane was left: shown or hidden, how wide, which view.
+    /// Optional in the file, so a layout saved before the sidebar existed
+    /// still loads.
+    #[serde(default)]
+    pub sidebar: sidebar::Prefs,
     pub root: SavedNode,
 }
 
@@ -78,11 +84,12 @@ fn sanitize(s: &str) -> String {
 }
 
 /// Flatten a live tree into its saved form.
-pub fn to_saved(tree: &Tree, session: &str) -> SavedLayout {
+pub fn to_saved(tree: &Tree, session: &str, sidebar: sidebar::Prefs) -> SavedLayout {
     let focused = tree.focused_leaf();
     SavedLayout {
         version: VERSION,
         session: session.to_string(),
+        sidebar,
         root: save_node(tree, tree.root, focused),
     }
 }
@@ -296,7 +303,7 @@ mod tests {
     #[test]
     fn a_layout_round_trips_through_toml() {
         let tree = sample_tree();
-        let saved = to_saved(&tree, "ttree-tile");
+        let saved = to_saved(&tree, "ttree-tile", sidebar::Prefs::default());
         let text = toml::to_string_pretty(&saved).unwrap();
         let back: SavedLayout = toml::from_str(&text).unwrap();
         assert_eq!(back, saved);
@@ -326,11 +333,47 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_prefs_travel_with_the_layout() {
+        let prefs = sidebar::Prefs { visible: false, width: 41, view: sidebar::View::Sessions };
+        let saved = to_saved(&sample_tree(), "s", prefs);
+        let text = toml::to_string_pretty(&saved).unwrap();
+        let back: SavedLayout = toml::from_str(&text).unwrap();
+        assert_eq!(back.sidebar, prefs);
+    }
+
+    #[test]
+    fn a_layout_saved_before_the_sidebar_existed_still_loads() {
+        let saved = to_saved(&sample_tree(), "s", sidebar::Prefs::default());
+        let text = toml::to_string_pretty(&saved).unwrap();
+        // Strip the [sidebar] table the way an older build would have written
+        // the file.
+        let old: String = text
+            .lines()
+            .scan(false, |in_sidebar, line| {
+                if line.starts_with("[sidebar]") {
+                    *in_sidebar = true;
+                    return Some(None);
+                }
+                if line.starts_with('[') {
+                    *in_sidebar = false;
+                }
+                Some(if *in_sidebar { None } else { Some(line) })
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old.contains("sidebar"), "{old}");
+        let back: SavedLayout = toml::from_str(&old).unwrap();
+        assert_eq!(back.sidebar, sidebar::Prefs::default());
+        assert_eq!(from_saved(&back).leaves().len(), 3);
+    }
+
+    #[test]
     fn a_restored_layout_is_still_fully_mutable() {
         // A tree rebuilt from disk must behave exactly like one built live:
         // this is what catches a restore that leaves parents or focus order
         // inconsistent.
-        let saved = to_saved(&sample_tree(), "s");
+        let saved = to_saved(&sample_tree(), "s", sidebar::Prefs::default());
         let mut t = from_saved(&saved);
         let leaves = t.leaves();
         assert!(t.focus_dir(Direction::Left));
@@ -347,13 +390,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ttree-tile-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tile-layout-x.toml");
-        let saved = to_saved(&sample_tree(), "x");
+        let saved = to_saved(&sample_tree(), "x", sidebar::Prefs::default());
         save(&path, &saved).unwrap();
         assert_eq!(load(&path).unwrap(), Some(saved));
         // No file is a fresh start, not an error.
         assert_eq!(load(&dir.join("missing.toml")).unwrap(), None);
         // A future version is ignored rather than misread.
-        let mut future = to_saved(&sample_tree(), "x");
+        let mut future = to_saved(&sample_tree(), "x", sidebar::Prefs::default());
         future.version = VERSION + 9;
         save(&path, &future).unwrap();
         assert_eq!(load(&path).unwrap(), None);
@@ -365,7 +408,7 @@ mod tests {
 
     #[test]
     fn reconcile_adopts_windows_that_are_still_alive() {
-        let mut t = from_saved(&to_saved(&sample_tree(), "s"));
+        let mut t = from_saved(&to_saved(&sample_tree(), "s", sidebar::Prefs::default()));
         let live = vec![info("@1", "%11", "a"), info("@2", "%22", "b"), info("@3", "%33", "c")];
         let r = reconcile(&mut t, &live);
         assert_eq!(r.respawn, vec![]);
@@ -380,7 +423,7 @@ mod tests {
 
     #[test]
     fn reconcile_marks_missing_windows_for_respawn() {
-        let mut t = from_saved(&to_saved(&sample_tree(), "s"));
+        let mut t = from_saved(&to_saved(&sample_tree(), "s", sidebar::Prefs::default()));
         let live = vec![info("@1", "%11", "a")];
         let r = reconcile(&mut t, &live);
         assert_eq!(r.adopted.len(), 1);
@@ -397,7 +440,7 @@ mod tests {
 
     #[test]
     fn reconcile_appends_windows_the_layout_never_saw() {
-        let mut t = from_saved(&to_saved(&sample_tree(), "s"));
+        let mut t = from_saved(&to_saved(&sample_tree(), "s", sidebar::Prefs::default()));
         let live = vec![
             info("@1", "%11", "a"),
             info("@2", "%22", "b"),

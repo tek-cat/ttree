@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod keymap;
 pub mod persist;
 pub mod render;
+pub mod sidebar;
 pub mod terms;
 pub mod tmux_tile;
 pub mod tree;

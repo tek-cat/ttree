@@ -382,6 +382,24 @@ server.
 - **An application's mouse-mode request does reach a control client**, live,
   which is what makes forwarding clicks to the program in a pane work at all.
 
+### Changed after first use
+
+The spec left the keymap to the implementation, which first used `Alt` as the
+tiling modifier, i3-style. In practice a Wayland compositor (niri) claims `Alt`
+before the terminal ever sees it, so the modes were reworked to mirror ttree's
+own tree and preview instead: ttree-tile starts in a normal mode where plain
+keys are commands, `Enter` goes into the focused pane, and the tmux prefix
+(`prefix d`) comes back out. `Alt` survives only as an alias. Because commands
+became single letters, closing a pane now asks for confirmation.
+
+ttree's left tree pane was also carried over, as a sidebar with two views
+swapped by `Tab`: the workspace's container tree (its highlight is pane focus)
+and the tmux server's sessions and windows (where `Enter` imports one). It is
+shown by default, and its visibility, width and view persist in the layout file.
+The sessions view is the only thing in ttree-tile that polls, every few seconds
+and only while it is on screen, so the idle-CPU guarantee for the default view
+is unchanged.
+
 ### Testing
 
 Three layers, described in `CLAUDE.md`: pure unit tests for the tree, layout,

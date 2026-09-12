@@ -120,6 +120,37 @@ impl TileProcess {
         self.screen.read().map(|s| s.screen().contents()).unwrap_or_default()
     }
 
+    /// The screen to the right of the sidebar, where the panes are.
+    fn panes(&self) -> String {
+        self.contents()
+            .lines()
+            .map(|l| l.chars().skip(SIDEBAR as usize).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Go into the focused pane, type a line, and come back out.
+    fn type_in_pane(&mut self, line: &[u8]) {
+        self.send(ENTER);
+        assert!(self.wait_for("INTERACT", Duration::from_secs(10)), "{}", self.contents());
+        self.send(line);
+        self.send(b"\r");
+    }
+
+    /// Back to normal mode with the tmux prefix (C-b on the test server).
+    fn leave_pane(&mut self) {
+        self.send(PREFIX_D);
+        assert!(self.wait_for("NORMAL", Duration::from_secs(10)), "{}", self.contents());
+    }
+
+    /// Quit from whatever mode it is in.
+    fn quit(&mut self) {
+        self.send(PREFIX_D);
+        std::thread::sleep(Duration::from_millis(100));
+        self.send(b"q");
+        assert!(self.wait_for_exit(Duration::from_secs(10)), "ttree-tile did not exit");
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("writing to the pty");
         self.writer.flush().expect("flushing the pty");
@@ -166,39 +197,65 @@ fn pane_count(contents: &str) -> usize {
     contents.matches('┌').count()
 }
 
-const ALT_ENTER: &[u8] = b"\x1b\r";
-const ALT_V: &[u8] = b"\x1bv";
-const ALT_W: &[u8] = b"\x1bw";
-const ALT_Q: &[u8] = b"\x1bq";
-const ALT_SHIFT_Q: &[u8] = b"\x1bQ";
-const ALT_HELP: &[u8] = b"\x1b?";
-const ALT_LEFT: &[u8] = b"\x1bh";
+/// Default sidebar width, so pane coordinates can be computed from it.
+const SIDEBAR: u16 = 28;
+
+const ENTER: &[u8] = b"\r";
+const TAB: &[u8] = b"\t";
+/// The tmux prefix (C-b on a server with no config of its own) then `d`.
+const PREFIX_D: &[u8] = b"\x02d";
+
+#[test]
+fn it_starts_in_normal_mode_and_enter_types_into_the_pane() {
+    let tmux = TestTmux::new("modes");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    // The sidebar is there from the start, on the workspace view.
+    assert!(tile.contents().starts_with(" Workspace"), "{}", tile.contents());
+
+    // In normal mode, typing does not reach the pane. Digits are unbound, so
+    // they would show up in the shell if they leaked.
+    tile.send(b"8675309");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!tile.contents().contains("8675309"), "normal mode typed into the pane");
+
+    // Enter goes into the pane, where the same keys do reach it.
+    tile.type_in_pane(b"printf 'IN-THE-PANE\\n'");
+    assert!(tile.wait_for("IN-THE-PANE", Duration::from_secs(20)), "{}", tile.contents());
+
+    // The prefix brings it back out, as in ttree's preview.
+    tile.leave_pane();
+    tile.quit();
+}
 
 #[test]
 fn the_binary_composites_panes_and_carries_input_both_ways() {
     let tmux = TestTmux::new("compose");
     let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-
-    // The workspace comes up with its command bar and one framed pane.
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "no command bar:\n{}", tile.contents());
+    assert!(
+        tile.wait_for("NORMAL", Duration::from_secs(20)),
+        "no command bar:\n{}",
+        tile.contents()
+    );
     assert!(
         tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1),
-        "expected one pane:\n{}",
+        "{}",
         tile.contents()
     );
 
     // A keystroke reaches the shell in the pane, and its output comes back
     // through tmux control mode and onto the composited screen.
-    tile.send(b"printf 'HELLO-FROM-TILE\\n'\r");
+    tile.type_in_pane(b"printf 'HELLO-FROM-TILE\\n'");
     assert!(
         tile.wait_for("HELLO-FROM-TILE", Duration::from_secs(20)),
         "the pane never echoed our command:\n{}",
         tile.contents()
     );
+    tile.leave_pane();
 
-    // Alt+Enter opens a second pane beside the first: two frames, two windows
-    // in tmux.
-    tile.send(ALT_ENTER);
+    // `%` opens a second pane beside the first: two frames, two windows in tmux.
+    tile.send(b"%");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "expected two panes:\n{}",
@@ -206,32 +263,33 @@ fn the_binary_composites_panes_and_carries_input_both_ways() {
     );
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id} #{window_width}"]);
     assert_eq!(windows.lines().count(), 2, "tmux should hold two windows: {windows}");
-
-    // The two windows have different widths, because each pane is sized to its
-    // own rect rather than to the terminal.
-    let widths: Vec<&str> = windows.lines().filter_map(|l| l.split(' ').nth(1)).collect();
-    assert!(
-        widths.iter().all(|w| w.parse::<u16>().unwrap_or(0) < 100),
-        "panes should be narrower than the terminal: {windows}"
-    );
+    // Each pane is sized to its own rect, not to the terminal or even to the
+    // area right of the sidebar.
+    let widths: Vec<u16> =
+        windows.lines().filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
+    assert!(widths.iter().all(|w| *w < 100 - SIDEBAR), "panes too wide: {windows}");
 
     // Typing goes to the new pane, which is the focused one.
-    tile.send(b"printf 'SECOND-PANE\\n'\r");
-    assert!(
-        tile.wait_for("SECOND-PANE", Duration::from_secs(20)),
-        "the new pane is not taking input:\n{}",
-        tile.contents()
-    );
-    // And the first pane's output is still on screen: this is compositing, not
-    // switching.
-    assert!(
-        tile.contents().contains("HELLO-FROM-TILE"),
-        "the first pane stopped being drawn:\n{}",
-        tile.contents()
-    );
+    tile.type_in_pane(b"printf 'SECOND-PANE\\n'");
+    assert!(tile.wait_for("SECOND-PANE", Duration::from_secs(20)), "{}", tile.contents());
+    // And the first pane is still drawn: this is compositing, not switching.
+    assert!(tile.contents().contains("HELLO-FROM-TILE"), "{}", tile.contents());
+    tile.leave_pane();
 
-    // Alt+q closes the focused pane and tmux loses its window.
-    tile.send(ALT_Q);
+    // `x` closes the focused pane, but asks first, and `n` keeps it.
+    tile.send(b"x");
+    assert!(
+        tile.wait_for("[y/N]", Duration::from_secs(10)),
+        "no confirmation:\n{}",
+        tile.contents()
+    );
+    tile.send(b"n");
+    assert!(tile.wait_until(Duration::from_secs(10), |s| !s.contains("[y/N]")));
+    assert_eq!(pane_count(&tile.contents()), 2, "a cancelled close closed something");
+
+    tile.send(b"x");
+    assert!(tile.wait_for("[y/N]", Duration::from_secs(10)));
+    tile.send(b"y");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 1),
         "the pane did not close:\n{}",
@@ -241,10 +299,9 @@ fn the_binary_composites_panes_and_carries_input_both_ways() {
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
     assert_eq!(windows.lines().count(), 1, "closing a pane should kill its window: {windows}");
 
-    // Alt+Shift+Q quits, and the pane that is left keeps running in tmux:
-    // ttree-tile is a view, not the terminal itself.
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)), "ttree-tile did not exit");
+    // `q` quits, and the pane that is left keeps running in tmux: ttree-tile is
+    // a view, not the terminal itself.
+    tile.quit();
     let survivors = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
     assert_eq!(survivors.lines().count(), 1, "quitting must not kill the panes: {survivors}");
 }
@@ -252,12 +309,12 @@ fn the_binary_composites_panes_and_carries_input_both_ways() {
 #[test]
 fn the_layout_keys_and_help_work_through_a_terminal() {
     let tmux = TestTmux::new("keys");
-    let mut tile = TileProcess::spawn(&tmux, "e2e", 110, 32, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 120, 32, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
 
-    // Alt+v splits below rather than beside.
-    tile.send(ALT_V);
+    // `v` splits below rather than beside.
+    tile.send(b"v");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "{}",
@@ -266,65 +323,99 @@ fn the_layout_keys_and_help_work_through_a_terminal() {
     let heights = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_height}"]);
     let heights: Vec<u16> = heights.lines().filter_map(|h| h.parse().ok()).collect();
     assert_eq!(heights.len(), 2);
-    assert!(
-        heights.iter().all(|h| *h < 30),
-        "a vertical split should have made both panes short: {heights:?}"
-    );
+    assert!(heights.iter().all(|h| *h < 30), "both panes should be short: {heights:?}");
 
-    // Alt+w turns the container into tabs: one pane's frame plus a tab strip.
-    tile.send(ALT_W);
+    // `w` turns the container into tabs: one pane frame under a tab strip.
+    tile.send(b"w");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 1),
         "a tabbed container should show one pane at a time:\n{}",
         tile.contents()
     );
-    // Both panes are still there, listed in the strip on the top row. The
-    // labels are whatever tmux calls the windows, which is the same thing any
-    // other tmux client shows, so the assertion is on the strip's shape rather
-    // than on particular names.
-    let top = tile.contents().lines().next().unwrap_or_default().to_string();
-    assert!(
-        !top.contains('┌') && !top.contains('│'),
-        "the top row should be a tab strip, not a pane frame: {top:?}"
-    );
-    assert!(
-        top.split_whitespace().count() >= 2,
-        "the tab strip should carry a label per pane, got {top:?}"
-    );
+    let top = tile.panes().lines().next().unwrap_or_default().to_string();
+    assert!(!top.contains('┌'), "the top row should be a tab strip: {top:?}");
+    assert!(top.split_whitespace().count() >= 2, "a label per pane: {top:?}");
+    // And the sidebar shows the container as tabbed.
+    assert!(tile.contents().contains("tabbed (2)"), "{}", tile.contents());
 
-    // Focus moves between tabs with the direction keys.
-    tile.send(ALT_LEFT);
+    tile.send(b"h");
     std::thread::sleep(Duration::from_millis(300));
 
     // Help lists the bindings and any key dismisses it.
-    tile.send(ALT_HELP);
-    assert!(
-        tile.wait_for("focus left", Duration::from_secs(10)),
-        "help did not open:\n{}",
-        tile.contents()
-    );
-    tile.send(b"x");
+    tile.send(b"?");
+    assert!(tile.wait_for("focus left", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(b"z");
     assert!(
         tile.wait_until(Duration::from_secs(10), |s| !s.contains("focus left")),
         "help did not close:\n{}",
         tile.contents()
     );
 
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
+    tile.quit();
+}
+
+#[test]
+fn tab_shows_the_server_and_enter_imports_a_window_from_it() {
+    let tmux = TestTmux::new("sessions");
+    // Work already running elsewhere on the same server.
+    tmux.tmux(&["new-session", "-d", "-s", "elsewhere", "-n", "busywork", "cat"]);
+    let window = tmux.tmux(&["list-windows", "-t", "elsewhere", "-F", "#{window_id}"]);
+    let window = window.trim().to_string();
+
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 110, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    tile.send(TAB);
+    assert!(tile.wait_for(" Sessions", Duration::from_secs(10)), "{}", tile.contents());
+    assert!(
+        tile.wait_for("busywork", Duration::from_secs(10)),
+        "the other session's window should be listed:\n{}",
+        tile.contents()
+    );
+    // The workspace's own session is listed first, with its window marked as
+    // already tiled.
+    assert!(tile.contents().contains("●"), "{}", tile.contents());
+
+    // Rows: e2e, its window, elsewhere, busywork. Walk down to busywork.
+    for _ in 0..4 {
+        tile.send(b"j");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    tile.send(ENTER);
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "importing should add a pane:\n{}",
+        tile.contents()
+    );
+    // It moved into the workspace session rather than being copied.
+    let ids = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
+    assert!(ids.lines().any(|l| l == window), "{window} should now be in e2e: {ids}");
+    // And the sessions view marks it tiled now.
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.contains("busywork ●")),
+        "{}",
+        tile.contents()
+    );
+
+    // Tab goes back to the workspace view.
+    tile.send(TAB);
+    assert!(tile.wait_for(" Workspace", Duration::from_secs(10)), "{}", tile.contents());
+    tile.quit();
 }
 
 #[test]
 fn a_second_instance_follows_the_first_at_its_own_size() {
     let tmux = TestTmux::new("follow");
     let mut first = TileProcess::spawn(&tmux, "shared", 120, 34, &["--fresh"]);
-    assert!(first.wait_for("TILE", Duration::from_secs(20)), "{}", first.contents());
+    assert!(first.wait_for("NORMAL", Duration::from_secs(20)), "{}", first.contents());
     assert!(first.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
 
     // Two panes, with something recognizable in the first.
-    first.send(b"printf 'PANE-ONE-MARKER\\n'\r");
+    first.type_in_pane(b"printf 'PANE-ONE-MARKER\\n'");
     assert!(first.wait_for("PANE-ONE-MARKER", Duration::from_secs(20)), "{}", first.contents());
-    first.send(ALT_ENTER);
+    first.leave_pane();
+    first.send(b"%");
     assert!(
         first.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "{}",
@@ -333,20 +424,19 @@ fn a_second_instance_follows_the_first_at_its_own_size() {
 
     // A second instance, on a deliberately different terminal size, joins as a
     // follower rather than starting its own control connection.
-    let mut second = TileProcess::spawn(&tmux, "shared", 80, 24, &[]);
-    assert!(second.wait_for("TILE", Duration::from_secs(20)), "{}", second.contents());
+    let mut second = TileProcess::spawn(&tmux, "shared", 100, 24, &[]);
+    assert!(second.wait_for("NORMAL", Duration::from_secs(20)), "{}", second.contents());
     assert!(
         second.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "the follower should render the same two panes:\n{}",
         second.contents()
     );
-    // It renders at its own size: the frames fit an 80-column terminal.
     assert!(
-        second.contents().lines().all(|l| l.chars().count() <= 80),
+        second.contents().lines().all(|l| l.chars().count() <= 100),
         "the follower drew wider than its own terminal"
     );
-    // And it was repainted with what the panes already held, not just what
-    // they do next.
+    // It was repainted with what the panes already held, not just what they do
+    // next.
     assert!(
         second.wait_for("PANE-ONE-MARKER", Duration::from_secs(15)),
         "the follower never got a repaint of existing content:\n{}",
@@ -355,28 +445,20 @@ fn a_second_instance_follows_the_first_at_its_own_size() {
 
     // Still exactly one control client: the follower did not open its own.
     let clients = tmux.tmux(&["list-clients", "-t", "shared", "-F", "#{client_tty}"]);
-    assert_eq!(
-        clients.lines().count(),
-        1,
-        "there must be exactly one tmux client for the session: {clients:?}"
-    );
+    assert_eq!(clients.lines().count(), 1, "exactly one tmux client: {clients:?}");
 
-    // Typing into the follower reaches the pane, and the authority shows it
-    // too: one workspace, two views.
-    second.send(b"printf 'FROM-THE-FOLLOWER\\n'\r");
-    assert!(
-        second.wait_for("FROM-THE-FOLLOWER", Duration::from_secs(20)),
-        "the follower's input never reached the pane:\n{}",
-        second.contents()
-    );
+    // Typing into the follower reaches the pane, and the authority shows it.
+    second.type_in_pane(b"printf 'FROM-THE-FOLLOWER\\n'");
+    assert!(second.wait_for("FROM-THE-FOLLOWER", Duration::from_secs(20)), "{}", second.contents());
     assert!(
         first.wait_for("FROM-THE-FOLLOWER", Duration::from_secs(20)),
         "the authority did not see the follower's input:\n{}",
         first.contents()
     );
+    second.leave_pane();
 
     // A structural change made in the follower shows up in both.
-    second.send(ALT_V);
+    second.send(b"v");
     assert!(
         second.wait_until(Duration::from_secs(15), |s| pane_count(s) == 3),
         "the follower's split did not apply:\n{}",
@@ -389,323 +471,101 @@ fn a_second_instance_follows_the_first_at_its_own_size() {
     );
 
     // The follower leaving does not disturb the authority.
-    second.send(ALT_SHIFT_Q);
-    assert!(second.wait_for_exit(Duration::from_secs(10)));
+    second.quit();
     assert!(
         first.wait_until(Duration::from_secs(10), |s| pane_count(s) == 3),
-        "the authority broke when the follower left:\n{}",
+        "{}",
         first.contents()
     );
-
-    first.send(ALT_SHIFT_Q);
-    assert!(first.wait_for_exit(Duration::from_secs(10)));
+    first.quit();
 }
 
 #[test]
-fn a_layout_survives_quitting_and_starting_again() {
+fn a_layout_and_the_sidebar_survive_quitting_and_starting_again() {
     let tmux = TestTmux::new("restore");
     let mut tile = TileProcess::spawn(&tmux, "keep", 110, 32, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
-    tile.send(ALT_ENTER);
+    tile.send(b"%");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "{}",
         tile.contents()
     );
-    tile.send(b"printf 'BEFORE-RESTART\\n'\r");
+    tile.type_in_pane(b"printf 'BEFORE-RESTART\\n'");
     assert!(tile.wait_for("BEFORE-RESTART", Duration::from_secs(20)), "{}", tile.contents());
+    tile.leave_pane();
 
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
+    // Hide the sidebar before quitting.
+    tile.send(b"t");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| !s.contains(" Workspace")),
+        "{}",
+        tile.contents()
+    );
+    tile.quit();
     drop(tile);
 
-    // Starting again, without --fresh, comes back to the same two panes with
-    // their processes still running.
+    // Starting again, without --fresh, comes back to the same two panes, with
+    // their processes still running and the sidebar still hidden.
     let mut again = TileProcess::spawn(&tmux, "keep", 110, 32, &[]);
-    assert!(again.wait_for("TILE", Duration::from_secs(20)), "{}", again.contents());
+    assert!(again.wait_for("NORMAL", Duration::from_secs(20)), "{}", again.contents());
     assert!(
         again.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "the saved layout did not come back:\n{}",
         again.contents()
     );
-    // The pane is the same one: its shell still has the scrollback we made,
-    // which a respawn would have lost.
-    again.send(b"printf 'AFTER-RESTART\\n'\r");
-    assert!(
-        again.wait_for("AFTER-RESTART", Duration::from_secs(20)),
-        "a restored pane is not accepting input:\n{}",
-        again.contents()
-    );
+    assert!(!again.contents().contains(" Workspace"), "the sidebar should have stayed hidden");
+    again.type_in_pane(b"printf 'AFTER-RESTART\\n'");
+    assert!(again.wait_for("AFTER-RESTART", Duration::from_secs(20)), "{}", again.contents());
     let windows = tmux.tmux(&["list-windows", "-t", "keep", "-F", "#{window_id}"]);
     assert_eq!(windows.lines().count(), 2, "restoring should not have spawned extra windows");
 
-    again.send(ALT_SHIFT_Q);
-    assert!(again.wait_for_exit(Duration::from_secs(10)));
+    // And showing it again is remembered the other way too.
+    again.leave_pane();
+    again.send(b"t");
+    assert!(again.wait_for(" Workspace", Duration::from_secs(10)), "{}", again.contents());
+    again.quit();
 }
 
 #[test]
-fn a_pane_killed_underneath_shows_a_dead_placeholder() {
+fn a_pane_killed_underneath_shows_a_dead_placeholder_and_enter_respawns_it() {
     let tmux = TestTmux::new("dead");
     let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
-    tile.send(ALT_ENTER);
+    tile.send(b"%");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "{}",
         tile.contents()
     );
 
-    // Kill one window with plain tmux, the way another client would.
+    // Kill the focused (second) window with plain tmux, as another client would.
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
-    let victim = windows.lines().next().expect("a window").to_string();
+    let victim = windows.lines().last().expect("a window").to_string();
     tmux.tmux(&["kill-window", "-t", &victim]);
 
     assert!(
-        tile.wait_for("dead", Duration::from_secs(15)),
+        tile.wait_for("[dead]", Duration::from_secs(15)),
         "a pane whose window vanished should say so:\n{}",
         tile.contents()
     );
-    // The pane keeps its place in the layout and offers a way out.
-    assert_eq!(pane_count(&tile.contents()), 2, "the dead pane should still hold its slot");
-    assert!(tile.contents().contains("respawns"), "{}", tile.contents());
+    assert_eq!(pane_count(&tile.contents()), 2, "the dead pane should keep its slot");
+    assert!(tile.contents().contains("Enter respawns"), "{}", tile.contents());
 
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
-}
-
-// ---------------------------------------------------------------------------
-// Mouse
-// ---------------------------------------------------------------------------
-//
-// ttree-tile turns on mouse reporting, so the test plays the part of the
-// terminal and writes the SGR sequences a real one would. Coordinates in SGR
-// are 1-based.
-
-fn sgr(button: u16, col: u16, row: u16, press: bool) -> Vec<u8> {
-    format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' }).into_bytes()
-}
-
-/// Left button down.
-fn press(col: u16, row: u16) -> Vec<u8> {
-    sgr(0, col, row, true)
-}
-
-/// Left button held and moved.
-fn drag(col: u16, row: u16) -> Vec<u8> {
-    sgr(32, col, row, true)
-}
-
-/// Left button up.
-fn release(col: u16, row: u16) -> Vec<u8> {
-    sgr(0, col, row, false)
-}
-
-/// Each window's width, by window id, as tmux currently has it.
-fn widths(tmux: &TestTmux, session: &str) -> Vec<(String, u16)> {
-    let mut out: Vec<(String, u16)> = tmux
-        .tmux(&["list-windows", "-t", session, "-F", "#{window_id} #{window_width}"])
-        .lines()
-        .filter_map(|l| {
-            let (id, w) = l.split_once(' ')?;
-            Some((id.to_string(), w.parse().ok()?))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-#[test]
-fn clicking_a_pane_focuses_it() {
-    let tmux = TestTmux::new("click");
-    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
-    tile.send(ALT_ENTER);
+    // Enter on it brings it back, rather than trying to type into nothing.
+    tile.send(ENTER);
     assert!(
-        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
-        "{}",
+        tile.wait_until(Duration::from_secs(15), |s| !s.contains("[dead]")),
+        "the pane did not respawn:\n{}",
         tile.contents()
     );
-
-    // Mark the panes so we can tell which one has the keyboard.
-    tile.send(b"printf 'RIGHT-PANE\\n'\r");
-    assert!(tile.wait_for("RIGHT-PANE", Duration::from_secs(20)), "{}", tile.contents());
-
-    // Click into the left pane, then type: the text must land on the left.
-    tile.send(&press(10, 10));
-    tile.send(&release(10, 10));
-    std::thread::sleep(Duration::from_millis(250));
-    tile.send(b"printf 'CLICKED-LEFT\\n'\r");
-    assert!(
-        tile.wait_for("CLICKED-LEFT", Duration::from_secs(20)),
-        "typing after a click did not reach a pane:\n{}",
-        tile.contents()
-    );
-    // It went to the left-hand pane, which is the one we clicked: the marker
-    // sits in the left half of the screen.
-    let line = tile
-        .contents()
-        .lines()
-        .find(|l| l.contains("CLICKED-LEFT"))
-        .map(str::to_string)
-        .unwrap_or_default();
-    let column = line.find("CLICKED-LEFT").unwrap_or(999);
-    assert!(column < 50, "the click focused the wrong pane: {line:?}");
-
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
-}
-
-#[test]
-fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
-    let tmux = TestTmux::new("bdrag");
-    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
-    tile.send(ALT_ENTER);
-    assert!(
-        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
-        "{}",
-        tile.contents()
-    );
-    std::thread::sleep(Duration::from_millis(400));
-
-    let before = widths(&tmux, "e2e");
-    assert_eq!(before.len(), 2);
-    // An even split of 100 columns: 50 each, 48 of content inside the chrome.
-    assert!(
-        before.iter().all(|(_, w)| (46..=50).contains(w)),
-        "expected an even split to start with: {before:?}"
-    );
-
-    // Grab the boundary and drag it left, without letting go yet.
-    tile.send(&press(50, 12));
-    for col in [45u16, 40, 35, 30] {
-        tile.send(&drag(col, 12));
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    // Mid-drag, tmux has heard nothing: the panes on screen are frozen frames,
-    // which is the spec's rule about not resizing a live PTY per frame.
-    let during = widths(&tmux, "e2e");
-    assert_eq!(
-        during, before,
-        "tmux was resized during the drag; it should only hear about it on release"
-    );
-
-    // Let go: now the real resize goes out.
-    tile.send(&release(30, 12));
-    let resized = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let now = widths(&tmux, "e2e");
-            if now != before {
-                break now;
-            }
-            if Instant::now() > deadline {
-                break now;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    };
-    assert_ne!(resized, before, "releasing the drag did not resize the panes: {resized:?}");
-    // The left pane got narrower and the right one wider, and together they
-    // still fill the terminal.
-    let left = resized[0].1;
-    let right = resized[1].1;
-    assert!(left < before[0].1, "the left pane should have shrunk: {resized:?}");
-    assert!(right > before[1].1, "the right pane should have grown: {resized:?}");
-    assert_eq!(left + right + 4, 100, "the two panes should still tile the width: {resized:?}");
-
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
-}
-
-#[test]
-fn dragging_a_pane_onto_another_re_parents_it() {
-    let tmux = TestTmux::new("pdrag");
-    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
-    tile.send(ALT_ENTER);
-    assert!(
-        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
-        "{}",
-        tile.contents()
-    );
-    std::thread::sleep(Duration::from_millis(300));
-
-    // Grab the right pane by its chrome (its top border) and drag it onto the
-    // middle of the left pane, which means "join as a tab".
-    tile.send(&press(75, 0));
-    tile.send(&drag(60, 8));
-    std::thread::sleep(Duration::from_millis(120));
-    tile.send(&drag(25, 15));
-    // The drop preview says what is about to happen, before it happens.
-    assert!(
-        tile.wait_for("join as tab", Duration::from_secs(5)),
-        "no drop preview while dragging a pane:\n{}",
-        tile.contents()
-    );
-    tile.send(&release(25, 15));
-
-    // The two panes are now one tabbed group: a single frame under a strip.
-    assert!(
-        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 1),
-        "the drop did not create a tab group:\n{}",
-        tile.contents()
-    );
-    let top = tile.contents().lines().next().unwrap_or_default().to_string();
-    assert!(!top.contains('┌'), "the top row should be the tab strip after the drop: {top:?}");
-    // Both windows are still alive in tmux: re-parenting moves a pane, it does
-    // not close one.
+    assert!(tile.contents().contains("NORMAL"), "respawning is not entering the pane");
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
-    assert_eq!(windows.lines().count(), 2, "a re-parent must not kill a window: {windows}");
+    assert_eq!(windows.lines().count(), 2, "the respawn should have made a new window");
 
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
-}
-
-#[test]
-fn scrolling_and_clicking_reach_a_program_that_asked_for_the_mouse() {
-    let tmux = TestTmux::new("mousefwd");
-    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
-    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
-
-    // A program that turns on mouse reporting and prints what it receives.
-    // `cat -v` shows the escape sequences as text, so the assertion can see
-    // them arrive with pane-local coordinates.
-    // Both run inside one `sh -c`, not as two commands typed at the user's
-    // shell: an interactive shell restores terminal modes between commands,
-    // and fish in particular turns mouse reporting straight back off when it
-    // redraws its prompt.
-    tile.send(b"sh -c 'printf \"\\033[?1000h\"; cat -v'\r");
-    std::thread::sleep(Duration::from_millis(600));
-
-    // A click near the top-left of the content area: the pane should be told
-    // about it in its own coordinates, not the terminal's.
-    //
-    // Clicked repeatedly rather than once, because a click that arrives before
-    // the program's own mouse request has come back through tmux is correctly
-    // dropped, and there is no way from out here to know when that has
-    // happened.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut got = false;
-    while Instant::now() < deadline {
-        tile.send(&press(3, 3));
-        tile.send(&release(3, 3));
-        if tile.wait_until(Duration::from_millis(400), |s| s.contains("[<0;3;3M")) {
-            got = true;
-            break;
-        }
-    }
-    // Turn the program off before asserting, so a failure does not leave the
-    // shell in mouse mode.
-    tile.send(&[0x03]);
-    tile.send(b"printf '\\033[?1000l'\r");
-    assert!(got, "a mouse click never reached the program in the pane:\n{}", tile.contents());
-
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
+    tile.quit();
 }
 
 /// CPU time a process has used, in clock ticks, or `None` if it cannot be read.
@@ -726,17 +586,20 @@ fn an_idle_workspace_burns_no_cpu() {
     // rule is that an idle tiling view does no work: the loop blocks on a
     // single wake-up rather than polling on a timer. A busy-looping version of
     // this program would still pass every other test here, so this is the one
-    // that pins the property down.
+    // that pins the property down. The sidebar is on, in its default workspace
+    // view, since that is what an idle screen normally looks like.
     let tmux = TestTmux::new("idle");
     let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
-    assert!(tile.wait_for("TILE", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
 
     // Replace the shell with something silent: an interactive prompt can
     // redraw a clock on its own, which is output, which is work the loop is
     // supposed to do.
-    tile.send(b"exec sleep 600\r");
-    std::thread::sleep(Duration::from_millis(1500));
+    tile.type_in_pane(b"exec sleep 600");
+    std::thread::sleep(Duration::from_millis(600));
+    tile.leave_pane();
+    std::thread::sleep(Duration::from_millis(1000));
 
     let pid = tile.child.process_id().expect("a pid for the child");
     let Some(before) = cpu_ticks(pid) else {
@@ -748,24 +611,229 @@ fn an_idle_workspace_burns_no_cpu() {
     let after = cpu_ticks(pid).expect("still readable");
 
     // Clock ticks are 10 ms each on Linux, so 3 seconds of genuine idling
-    // should cost single-digit ticks. A 60 fps redraw loop would spend
-    // hundreds.
+    // should cost single-digit ticks. A 60 fps redraw loop would spend hundreds.
     let spent = after - before;
     eprintln!("idle CPU over 3 seconds: {spent} ticks");
-    assert!(
-        spent <= 15,
-        // (measured near zero locally; the bound leaves room for a loaded CI box)
-        "an idle workspace used {spent} ticks of CPU over 3 seconds; it should use almost none"
-    );
+    assert!(spent <= 15, "an idle workspace used {spent} ticks over 3 seconds");
 
     // And it is still alive and responsive afterwards, not wedged.
-    tile.send(ALT_ENTER);
+    tile.send(b"%");
     assert!(
         tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "the idle loop did not wake up:\n{}",
         tile.contents()
     );
+    tile.quit();
+}
 
-    tile.send(ALT_SHIFT_Q);
-    assert!(tile.wait_for_exit(Duration::from_secs(10)));
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
+//
+// ttree-tile turns on mouse reporting, so the test plays the part of the
+// terminal and writes the SGR sequences a real one would. Coordinates in SGR
+// are 1-based. With the sidebar at its default width the panes start at column
+// SIDEBAR, and two side-by-side panes in a 100-column terminal split the
+// remaining 72 columns evenly: 28..64 and 64..100.
+
+fn sgr(button: u16, col: u16, row: u16, press: bool) -> Vec<u8> {
+    format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' }).into_bytes()
+}
+
+fn press(col: u16, row: u16) -> Vec<u8> {
+    sgr(0, col, row, true)
+}
+
+fn drag(col: u16, row: u16) -> Vec<u8> {
+    sgr(32, col, row, true)
+}
+
+fn release(col: u16, row: u16) -> Vec<u8> {
+    sgr(0, col, row, false)
+}
+
+/// Each window's width, by window id, as tmux currently has it.
+fn widths(tmux: &TestTmux, session: &str) -> Vec<(String, u16)> {
+    let mut out: Vec<(String, u16)> = tmux
+        .tmux(&["list-windows", "-t", session, "-F", "#{window_id} #{window_width}"])
+        .lines()
+        .filter_map(|l| {
+            let (id, w) = l.split_once(' ')?;
+            Some((id.to_string(), w.parse().ok()?))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A 100x30 workspace with two panes side by side, focus on the right one.
+fn two_panes(tag: &str) -> (TestTmux, TileProcess) {
+    let tmux = TestTmux::new(tag);
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    tile.send(b"%");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "{}",
+        tile.contents()
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    (tmux, tile)
+}
+
+#[test]
+fn clicking_a_pane_focuses_it() {
+    let (_tmux, mut tile) = two_panes("click");
+    // Click into the left pane, then type: the text must land on the left.
+    tile.send(&press(40, 10));
+    tile.send(&release(40, 10));
+    std::thread::sleep(Duration::from_millis(250));
+    tile.type_in_pane(b"printf 'CLICKED-LEFT\\n'");
+    assert!(tile.wait_for("CLICKED-LEFT", Duration::from_secs(20)), "{}", tile.contents());
+    let line = tile
+        .contents()
+        .lines()
+        .find(|l| l.contains("CLICKED-LEFT"))
+        .map(str::to_string)
+        .unwrap_or_default();
+    let column = line.chars().collect::<String>().find("CLICKED-LEFT").unwrap_or(999);
+    assert!((SIDEBAR as usize..64).contains(&column), "the click focused the wrong pane: {line:?}");
+    tile.quit();
+}
+
+#[test]
+fn clicking_a_sidebar_row_focuses_that_pane() {
+    let (_tmux, mut tile) = two_panes("rowclick");
+    // Sidebar rows: title, the root container, then the two panes on rows 2
+    // and 3. Click the first pane's row.
+    tile.send(&press(5, 2));
+    tile.send(&release(5, 2));
+    std::thread::sleep(Duration::from_millis(250));
+    tile.type_in_pane(b"printf 'VIA-SIDEBAR\\n'");
+    assert!(tile.wait_for("VIA-SIDEBAR", Duration::from_secs(20)), "{}", tile.contents());
+    let line =
+        tile.contents().lines().find(|l| l.contains("VIA-SIDEBAR")).unwrap_or_default().to_string();
+    let column = line.find("VIA-SIDEBAR").unwrap_or(999);
+    assert!((SIDEBAR as usize..64).contains(&column), "focused the wrong pane: {line:?}");
+    tile.quit();
+}
+
+#[test]
+fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
+    let (tmux, mut tile) = two_panes("bdrag");
+    let before = widths(&tmux, "e2e");
+    assert_eq!(before.len(), 2);
+    // An even split of 72 columns: 36 each, 34 of content inside the chrome.
+    assert!(before.iter().all(|(_, w)| (32..=36).contains(w)), "not an even split: {before:?}");
+
+    // Grab the boundary and drag it left, without letting go yet.
+    tile.send(&press(64, 12));
+    for col in [58u16, 52, 48, 44] {
+        tile.send(&drag(col, 12));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    // Mid-drag, tmux has heard nothing: the panes on screen are frozen frames,
+    // which is the spec's rule about not resizing a live PTY per frame.
+    assert_eq!(widths(&tmux, "e2e"), before, "tmux was resized during the drag");
+
+    tile.send(&release(44, 12));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let resized = loop {
+        let now = widths(&tmux, "e2e");
+        if now != before || Instant::now() > deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    assert_ne!(resized, before, "releasing the drag did not resize the panes");
+    let (left, right) = (resized[0].1, resized[1].1);
+    assert!(left < before[0].1, "the left pane should have shrunk: {resized:?}");
+    assert!(right > before[1].1, "the right pane should have grown: {resized:?}");
+    assert_eq!(left + right + 4, 100 - SIDEBAR, "the panes should still tile the width");
+    tile.quit();
+}
+
+#[test]
+fn dragging_the_sidebar_divider_gives_the_panes_more_room() {
+    let (tmux, mut tile) = two_panes("divider");
+    let before: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
+    // The divider is the sidebar's last column.
+    tile.send(&press(SIDEBAR - 1, 10));
+    tile.send(&drag(17, 10));
+    tile.send(&release(17, 10));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let now: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
+        if now != before || Instant::now() > deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    assert_eq!(after, before + 10, "a sidebar ten columns narrower gives the panes ten more");
+    tile.quit();
+}
+
+#[test]
+fn dragging_a_pane_onto_another_re_parents_it() {
+    let (tmux, mut tile) = two_panes("pdrag");
+    // Grab the right pane by its chrome (its top border) and drag it onto the
+    // middle of the left pane, which means "join as a tab".
+    tile.send(&press(80, 0));
+    tile.send(&drag(70, 8));
+    std::thread::sleep(Duration::from_millis(120));
+    tile.send(&drag(46, 15));
+    assert!(
+        tile.wait_for("join as tab", Duration::from_secs(5)),
+        "no drop preview while dragging a pane:\n{}",
+        tile.contents()
+    );
+    tile.send(&release(46, 15));
+
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 1),
+        "the drop did not create a tab group:\n{}",
+        tile.contents()
+    );
+    let top = tile.panes().lines().next().unwrap_or_default().to_string();
+    assert!(!top.contains('┌'), "the top row should be the tab strip: {top:?}");
+    let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
+    assert_eq!(windows.lines().count(), 2, "a re-parent must not kill a window: {windows}");
+    tile.quit();
+}
+
+#[test]
+fn clicks_reach_a_program_that_asked_for_the_mouse() {
+    let tmux = TestTmux::new("mousefwd");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    // A program that turns on mouse reporting and prints what it receives.
+    // Both run inside one `sh -c`, not as two commands typed at the user's
+    // shell: an interactive shell restores terminal modes between commands,
+    // and fish in particular turns mouse reporting straight back off when it
+    // redraws its prompt. Stay in the pane, so the Ctrl-C at the end reaches
+    // the program rather than quitting ttree-tile.
+    tile.type_in_pane(b"sh -c 'printf \"\\033[?1000h\"; cat -v'");
+    std::thread::sleep(Duration::from_millis(600));
+
+    // The pane's content starts one cell inside its frame, just right of the
+    // sidebar: a click at column SIDEBAR+3, row 3 is local column 3, row 3.
+    //
+    // Clicked repeatedly rather than once, because a click that arrives before
+    // the program's own mouse request has come back through tmux is correctly
+    // dropped, and there is no way from out here to know when that happened.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got = false;
+    while Instant::now() < deadline {
+        tile.send(&press(SIDEBAR + 3, 3));
+        tile.send(&release(SIDEBAR + 3, 3));
+        if tile.wait_until(Duration::from_millis(400), |s| s.contains("[<0;3;3M")) {
+            got = true;
+            break;
+        }
+    }
+    tile.send(&[0x03]);
+    assert!(got, "a mouse click never reached the program in the pane:\n{}", tile.contents());
+    tile.quit();
 }

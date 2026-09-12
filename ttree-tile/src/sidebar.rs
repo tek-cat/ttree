@@ -1,0 +1,467 @@
+//! The left tree pane, preserved from ttree.
+//!
+//! It has two views, swapped with `Tab`:
+//!
+//! - **Workspace**: the container tree of what is tiled, splits and tabs and
+//!   stacks with their panes under them. Its highlight *is* pane focus, so
+//!   moving focus with `h`/`j`/`k`/`l` moves it, the way ttree's selection
+//!   moves through its tree.
+//! - **Sessions**: every session and window on the tmux server, with the ones
+//!   already tiled marked. This view is for finding something to pull in, so it
+//!   has its own cursor and `Enter` imports the window under it.
+//!
+//! Rows are built by pure functions from the tree and from one parsed tmux
+//! query, so everything here is unit tested without a terminal.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+use crate::tree::{NodeId, Tree};
+
+/// ttree's preview mirrors a session through a grouped `ttree-mirror-…`
+/// session. Those are an implementation detail of ttree, not something to list
+/// or import, and ttree hides them from its own tree for the same reason (see
+/// `MIRROR_SESSION_PREFIX` in `src/main.rs`).
+const MIRROR_SESSION_PREFIX: &str = "ttree-mirror-";
+
+pub const DEFAULT_WIDTH: u16 = 28;
+pub const MIN_WIDTH: u16 = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    #[default]
+    Workspace,
+    Sessions,
+}
+
+/// What persists about the sidebar, in the layout file beside the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefs {
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default = "default_width")]
+    pub width: u16,
+    #[serde(default)]
+    pub view: View,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_width() -> u16 {
+    DEFAULT_WIDTH
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { visible: true, width: DEFAULT_WIDTH, view: View::Workspace }
+    }
+}
+
+impl Prefs {
+    /// The width actually used for a terminal this wide: never so narrow the
+    /// tree is unreadable, never so wide the panes have nowhere to go. Mirrors
+    /// the bounds ttree puts on its own sidebar drag.
+    pub fn clamped_width(&self, terminal_width: u16) -> u16 {
+        let max = terminal_width.saturating_sub(20).max(MIN_WIDTH);
+        self.width.clamp(MIN_WIDTH, max).min(terminal_width)
+    }
+}
+
+/// What a row stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Container(NodeId),
+    Leaf(NodeId),
+    Session(String),
+    Window { id: String, tiled: bool },
+}
+
+/// One line of the sidebar, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub depth: u16,
+    pub label: String,
+    pub kind: RowKind,
+    /// Collapsed sessions show a closed marker; containers are always open.
+    pub expanded: bool,
+    /// Drawn dimmer: a dead pane, or a window that is already tiled.
+    pub dim: bool,
+}
+
+impl Row {
+    /// The stable id a selection is kept by, so a refresh that reorders rows
+    /// does not move the cursor onto something else.
+    pub fn id(&self) -> String {
+        match &self.kind {
+            RowKind::Container(n) | RowKind::Leaf(n) => format!("{n:?}"),
+            RowKind::Session(id) => id.clone(),
+            RowKind::Window { id, .. } => id.clone(),
+        }
+    }
+}
+
+/// The workspace view: every container and pane, in display order.
+pub fn workspace_rows(tree: &Tree) -> Vec<Row> {
+    let mut rows = Vec::new();
+    push_node(tree, tree.root, 0, &mut rows);
+    rows
+}
+
+fn push_node(tree: &Tree, id: NodeId, depth: u16, rows: &mut Vec<Row>) {
+    if let Some(leaf) = tree.leaf(id) {
+        let mut label = if leaf.title.is_empty() {
+            if leaf.window.is_empty() {
+                "pane".to_string()
+            } else {
+                leaf.window.clone()
+            }
+        } else {
+            leaf.title.clone()
+        };
+        if leaf.is_dead() {
+            label.push_str(" [dead]");
+        }
+        rows.push(Row {
+            depth,
+            label,
+            kind: RowKind::Leaf(id),
+            expanded: false,
+            dim: leaf.is_dead(),
+        });
+        return;
+    }
+    let Some(c) = tree.container(id) else { return };
+    rows.push(Row {
+        depth,
+        label: format!("{} ({})", c.layout.label(), c.children.len()),
+        kind: RowKind::Container(id),
+        expanded: true,
+        dim: false,
+    });
+    for child in &c.children {
+        push_node(tree, *child, depth + 1, rows);
+    }
+}
+
+/// The row a workspace view highlights: the focused pane.
+pub fn workspace_selected(tree: &Tree, rows: &[Row]) -> Option<usize> {
+    let focused = tree.focused_leaf()?;
+    rows.iter().position(|r| r.kind == RowKind::Leaf(focused))
+}
+
+/// One session on the server, with its windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    pub id: String,
+    pub name: String,
+    pub windows: Vec<Window>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Window {
+    pub id: String,
+    pub name: String,
+}
+
+const FIELD: char = '\u{001f}';
+
+/// Arguments for one tmux invocation that lists every session and window.
+///
+/// One process rather than two, tagged per line, the same trick
+/// `ttree-core`'s snapshot uses to keep ttree's own refresh cheap.
+pub fn server_query_args() -> Vec<String> {
+    vec![
+        "list-sessions".into(),
+        "-F".into(),
+        format!("S#{{session_id}}{FIELD}#{{session_name}}"),
+        ";".into(),
+        "list-windows".into(),
+        "-a".into(),
+        "-F".into(),
+        format!("W#{{window_id}}{FIELD}#{{session_id}}{FIELD}#{{window_name}}"),
+    ]
+}
+
+/// Parse what [`server_query_args`] prints, hiding ttree's mirror sessions.
+pub fn parse_server(text: &str) -> Vec<Session> {
+    let mut sessions: Vec<Session> = Vec::new();
+    let mut windows: Vec<(String, Window)> = Vec::new();
+    for line in text.lines() {
+        let Some(tag) = line.chars().next() else { continue };
+        let parts: Vec<&str> = line[tag.len_utf8()..].split(FIELD).collect();
+        match (tag, parts.as_slice()) {
+            ('S', [id, name, ..]) if !name.starts_with(MIRROR_SESSION_PREFIX) => {
+                sessions.push(Session {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    windows: Vec::new(),
+                });
+            }
+            ('W', [id, session, name, ..]) => windows
+                .push((session.to_string(), Window { id: id.to_string(), name: name.to_string() })),
+            _ => {}
+        }
+    }
+    for (session, window) in windows {
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == session) {
+            // Grouped sessions list the same window more than once; keep one.
+            if !s.windows.iter().any(|w| w.id == window.id) {
+                s.windows.push(window);
+            }
+        }
+    }
+    sessions
+}
+
+/// The sessions view.
+///
+/// The workspace's own session comes first, since it is the one being looked
+/// at; the rest keep tmux's order. Windows already in the workspace are marked
+/// and dimmed, because importing them again would do nothing.
+pub fn session_rows(
+    sessions: &[Session],
+    own_session: &str,
+    tiled: &HashSet<String>,
+    collapsed: &HashSet<String>,
+) -> Vec<Row> {
+    let mut ordered: Vec<&Session> = sessions.iter().collect();
+    ordered.sort_by_key(|s| s.id != own_session && s.name != own_session);
+    let mut rows = Vec::new();
+    for session in ordered {
+        let expanded = !collapsed.contains(&session.id);
+        rows.push(Row {
+            depth: 0,
+            label: session.name.clone(),
+            kind: RowKind::Session(session.id.clone()),
+            expanded,
+            dim: false,
+        });
+        if !expanded {
+            continue;
+        }
+        for window in &session.windows {
+            let is_tiled = tiled.contains(&window.id);
+            rows.push(Row {
+                depth: 1,
+                label: format!("{} {}", window.id, window.name),
+                kind: RowKind::Window { id: window.id.clone(), tiled: is_tiled },
+                expanded: false,
+                dim: is_tiled,
+            });
+        }
+    }
+    rows
+}
+
+/// Move a cursor kept by id through a list of rows, clamped at both ends.
+/// An id that is no longer present (its window closed) lands on the first row
+/// rather than nowhere.
+pub fn step(rows: &[Row], selected: Option<&str>, delta: isize) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let current = selected.and_then(|id| rows.iter().position(|r| r.id() == id));
+    let next = match current {
+        None => 0,
+        Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+    };
+    Some(rows[next].id())
+}
+
+/// The first row index to draw so `selected` stays on screen, moving the view
+/// as little as possible from where it was.
+pub fn scroll(selected: Option<usize>, height: usize, previous: usize, total: usize) -> usize {
+    if height == 0 || total <= height {
+        return 0;
+    }
+    let max = total - height;
+    let Some(sel) = selected else { return previous.min(max) };
+    if sel < previous {
+        sel
+    } else if sel >= previous + height {
+        (sel + 1 - height).min(max)
+    } else {
+        previous.min(max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Layout, Leaf};
+
+    fn sample_tree() -> (Tree, NodeId, NodeId, NodeId) {
+        // (a | b) over a tabbed pair, which is the shape from the design sketch.
+        let (mut t, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("nvim"));
+        let b = t.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("cargo")).unwrap();
+        let c = t.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("logs")).unwrap();
+        t.retype(c, Layout::Tabbed);
+        (t, a, b, c)
+    }
+
+    #[test]
+    fn the_workspace_view_lists_containers_and_panes_in_order() {
+        let (t, _a, _b, _c) = sample_tree();
+        let rows = workspace_rows(&t);
+        let shape: Vec<(u16, &str)> = rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
+        assert_eq!(
+            shape,
+            vec![(0, "splith (2)"), (1, "nvim"), (1, "tabbed (2)"), (2, "cargo"), (2, "logs")]
+        );
+    }
+
+    #[test]
+    fn the_workspace_highlight_is_pane_focus() {
+        let (mut t, a, _b, c) = sample_tree();
+        let rows = workspace_rows(&t);
+        assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(c));
+        t.focus(a);
+        assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(a));
+    }
+
+    #[test]
+    fn a_dead_pane_is_marked_in_the_tree() {
+        let (mut t, a, _b, _c) = sample_tree();
+        t.leaf_mut(a).unwrap().dead = Some("gone".into());
+        let row = workspace_rows(&t).into_iter().find(|r| r.kind == RowKind::Leaf(a)).unwrap();
+        assert!(row.label.ends_with("[dead]"));
+        assert!(row.dim);
+    }
+
+    fn server_text() -> String {
+        [
+            "S$0\u{1f}ttree-tile",
+            "S$1\u{1f}kairos",
+            "S$2\u{1f}ttree-mirror-123-4",
+            "S$3\u{1f}cswap",
+            "W@1\u{1f}$0\u{1f}nvim",
+            "W@2\u{1f}$0\u{1f}cargo",
+            "W@3\u{1f}$1\u{1f}build",
+            "W@4\u{1f}$1\u{1f}agent",
+            "W@3\u{1f}$2\u{1f}build",
+            "W@6\u{1f}$3\u{1f}shell",
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn the_server_query_parses_and_hides_ttree_mirrors() {
+        let sessions = parse_server(&server_text());
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["ttree-tile", "kairos", "cswap"]);
+        assert_eq!(sessions[1].windows.len(), 2);
+        assert_eq!(sessions[1].windows[1], Window { id: "@4".into(), name: "agent".into() });
+        // Noise does not become a session.
+        assert!(parse_server("\nnonsense\nW@9\u{1f}$nope\u{1f}x").is_empty());
+    }
+
+    #[test]
+    fn the_query_is_one_tmux_invocation_with_two_commands() {
+        let args = server_query_args();
+        assert_eq!(args.iter().filter(|a| *a == ";").count(), 1);
+        assert_eq!(args[0], "list-sessions");
+        assert!(args.contains(&"list-windows".to_string()));
+    }
+
+    #[test]
+    fn the_sessions_view_puts_the_workspace_first_and_marks_tiled_windows() {
+        let sessions = parse_server(&server_text());
+        let tiled: HashSet<String> = ["@1".to_string(), "@2".to_string()].into();
+        let rows = session_rows(&sessions, "ttree-tile", &tiled, &HashSet::new());
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "ttree-tile",
+                "@1 nvim",
+                "@2 cargo",
+                "kairos",
+                "@3 build",
+                "@4 agent",
+                "cswap",
+                "@6 shell"
+            ]
+        );
+        let nvim = &rows[1];
+        assert_eq!(nvim.kind, RowKind::Window { id: "@1".into(), tiled: true });
+        assert!(nvim.dim);
+        let build = &rows[4];
+        assert_eq!(build.kind, RowKind::Window { id: "@3".into(), tiled: false });
+        assert!(!build.dim);
+    }
+
+    #[test]
+    fn a_collapsed_session_hides_its_windows() {
+        let sessions = parse_server(&server_text());
+        let collapsed: HashSet<String> = ["$1".to_string()].into();
+        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &collapsed);
+        let kairos = rows.iter().position(|r| r.label == "kairos").unwrap();
+        assert!(!rows[kairos].expanded);
+        assert_eq!(rows[kairos + 1].label, "cswap", "kairos's windows should be hidden");
+    }
+
+    #[test]
+    fn the_cursor_moves_by_id_and_stops_at_the_ends() {
+        let sessions = parse_server(&server_text());
+        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &HashSet::new());
+        let first = step(&rows, None, 1).unwrap();
+        assert_eq!(first, "$0", "no selection starts at the top");
+        let next = step(&rows, Some("$0"), 1).unwrap();
+        assert_eq!(next, "@1");
+        assert_eq!(step(&rows, Some("$0"), -5).unwrap(), "$0");
+        assert_eq!(step(&rows, Some("@6"), 5).unwrap(), "@6");
+        // A selection whose row vanished lands somewhere real.
+        assert_eq!(step(&rows, Some("@99"), 1).unwrap(), "$0");
+        assert_eq!(step(&[], Some("@1"), 1), None);
+    }
+
+    #[test]
+    fn scrolling_keeps_the_selection_visible_and_otherwise_holds_still() {
+        // Everything fits: no scrolling at all.
+        assert_eq!(scroll(Some(3), 10, 0, 8), 0);
+        // Moving below the window scrolls just enough.
+        assert_eq!(scroll(Some(12), 10, 0, 30), 3);
+        // Moving above it scrolls back up to the selection.
+        assert_eq!(scroll(Some(2), 10, 5, 30), 2);
+        // Inside the window, the view does not move.
+        assert_eq!(scroll(Some(8), 10, 5, 30), 5);
+        // Never past the end.
+        assert_eq!(scroll(Some(29), 10, 25, 30), 20);
+    }
+
+    #[test]
+    fn prefs_default_to_a_visible_workspace_view_and_clamp_their_width() {
+        let p = Prefs::default();
+        assert!(p.visible);
+        assert_eq!(p.view, View::Workspace);
+        assert_eq!(p.clamped_width(200), DEFAULT_WIDTH);
+        // A width saved on a big screen does not swallow a small one.
+        let wide = Prefs { width: 150, ..p };
+        assert_eq!(wide.clamped_width(100), 80);
+        // Nor does a tiny saved width become unreadable.
+        let thin = Prefs { width: 2, ..p };
+        assert_eq!(thin.clamped_width(100), MIN_WIDTH);
+        // On a terminal narrower than the minimum, it simply fits.
+        assert_eq!(p.clamped_width(8), 8);
+    }
+
+    #[test]
+    fn prefs_survive_toml_and_an_older_file_without_them() {
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            #[serde(default)]
+            sidebar: Prefs,
+        }
+        let text = toml::to_string(&Holder {
+            sidebar: Prefs { visible: false, width: 40, view: View::Sessions },
+        })
+        .unwrap();
+        let back: Holder = toml::from_str(&text).unwrap();
+        assert_eq!(back.sidebar, Prefs { visible: false, width: 40, view: View::Sessions });
+        let old: Holder = toml::from_str("").unwrap();
+        assert_eq!(old.sidebar, Prefs::default());
+    }
+}

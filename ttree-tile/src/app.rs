@@ -14,6 +14,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use slotmap::SecondaryMap;
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,8 @@ use crate::engine::{Action, Engine, Status};
 use crate::fx::Animations;
 use crate::hit::{Drag, Hit};
 use crate::keymap::{Command, Mode};
-use crate::render::{Prompt, RenderCtx};
+use crate::render::{Areas, Prompt, RenderCtx, SidebarCtx};
+use crate::sidebar::{self, RowKind, View};
 use crate::terms::{Terms, Wake};
 use crate::tree::{content_rect, Layout, NodeId, Tree};
 use ttree_core::control_mode::OutputSink;
@@ -243,15 +245,33 @@ impl Workspace for ClientWs {
 
 struct UiState {
     mode: Mode,
+    /// Where resize mode goes back to when it ends.
+    resize_from: Mode,
     show_help: bool,
     drag: Option<Drag>,
     prompt: Option<Prompt>,
+    /// A yes/no question and what a yes does.
+    confirm: Option<(String, Action)>,
     fx: Animations,
     prefix: Prefix,
+    prefix_label: String,
     theme: Theme,
+    /// Where the sidebar, the panes and the bar are on this terminal.
+    areas: Areas,
     /// Rects for *this* terminal's size: what is drawn here and what the mouse
     /// hits here, which for a follower is not what tmux was told.
     rects: SecondaryMap<NodeId, Rect>,
+    sidebar: sidebar::Prefs,
+    /// The server's sessions and windows, for the sessions view.
+    server: Vec<sidebar::Session>,
+    /// Refetch the server tree before the next draw of the sessions view.
+    server_stale: bool,
+    server_fetched: Option<Instant>,
+    /// The sessions view's cursor, kept by row id so a refresh cannot move it.
+    browse: Option<String>,
+    collapsed: HashSet<String>,
+    sidebar_offset: usize,
+    dragging_divider: bool,
     followers: usize,
     quit: bool,
     /// Panes to snapshot from the last drawn frame before the next draw.
@@ -266,17 +286,35 @@ struct UiState {
     last_draw: Instant,
 }
 
+/// How long the sessions view trusts its copy of the server tree while it is
+/// on screen. Only that view polls; the workspace view stays event-driven.
+const SERVER_REFRESH: Duration = Duration::from_secs(3);
+
 impl UiState {
-    fn new(theme: Theme, prefix: Prefix, animate: bool) -> Self {
+    fn new(theme: Theme, prefix: Prefix, animate: bool, sidebar: sidebar::Prefs) -> Self {
         UiState {
+            // Normal mode first, as ttree starts in its tree: nothing typed
+            // reaches a pane until Enter says so.
             mode: Mode::Normal,
+            resize_from: Mode::Normal,
             show_help: false,
             drag: None,
             prompt: None,
+            confirm: None,
             fx: if animate { Animations::new() } else { Animations::disabled() },
+            prefix_label: format!("C-{}", prefix.ch),
             prefix,
             theme,
+            areas: crate::render::areas(Rect::new(0, 0, 80, 24), &sidebar),
             rects: SecondaryMap::new(),
+            sidebar,
+            server: Vec::new(),
+            server_stale: true,
+            server_fetched: None,
+            browse: None,
+            collapsed: HashSet::new(),
+            sidebar_offset: 0,
+            dragging_divider: false,
             freeze: Vec::new(),
             followers: 0,
             quit: false,
@@ -285,6 +323,67 @@ impl UiState {
             last_draw: Instant::now() - FRAME,
         }
     }
+
+    /// Recompute where things go for a terminal of this size.
+    fn place(&mut self, terminal: Rect) {
+        self.areas = crate::render::areas(terminal, &self.sidebar);
+    }
+
+    fn sessions_view(&self) -> bool {
+        self.sidebar.visible && self.sidebar.view == View::Sessions && self.areas.sidebar.is_some()
+    }
+
+    /// Whether the server tree should be fetched now.
+    fn wants_server(&self) -> bool {
+        self.sessions_view()
+            && (self.server_stale
+                || self.server_fetched.map(|at| at.elapsed() >= SERVER_REFRESH).unwrap_or(true))
+    }
+}
+
+/// The rows the sidebar currently shows.
+fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
+    match ui.sidebar.view {
+        View::Workspace => sidebar::workspace_rows(ws.tree()),
+        View::Sessions => {
+            let tiled: HashSet<String> = ws
+                .tree()
+                .leaves()
+                .into_iter()
+                .filter_map(|id| ws.tree().leaf(id))
+                .map(|l| l.window.clone())
+                .filter(|w| !w.is_empty())
+                .collect();
+            sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.collapsed)
+        }
+    }
+}
+
+/// Index of the highlighted sidebar row.
+fn sidebar_selected(ws: &dyn Workspace, ui: &UiState, rows: &[sidebar::Row]) -> Option<usize> {
+    match ui.sidebar.view {
+        View::Workspace => sidebar::workspace_selected(ws.tree(), rows),
+        View::Sessions => {
+            let id = ui.browse.as_deref()?;
+            rows.iter().position(|r| r.id() == id)
+        }
+    }
+}
+
+/// Fetch the server's sessions and windows for the sessions view. One tmux
+/// process, and only while that view is on screen.
+async fn refresh_server(ui: &mut UiState, socket: &TmuxSocket) {
+    if !ui.wants_server() {
+        return;
+    }
+    let args = sidebar::server_query_args();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Ok(text) = tmux_socket::run(socket, &args).await {
+        ui.server = sidebar::parse_server(&text);
+    }
+    ui.server_stale = false;
+    ui.server_fetched = Some(Instant::now());
+    ui.dirty = true;
 }
 
 fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
@@ -294,6 +393,19 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
     }
     ui.dirty = true;
 
+    // A confirmation owns the keyboard, and only an explicit yes goes ahead.
+    if let Some((_, action)) = ui.confirm.take() {
+        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            if let Action::CloseNode(id) = &action {
+                if let Some(rect) = ui.rects.get(*id).copied() {
+                    ui.fx.closed(rect);
+                }
+            }
+            ws.request(action);
+        }
+        return;
+    }
+
     // A prompt owns the keyboard while it is open.
     if let Some(prompt) = &mut ui.prompt {
         match key.code {
@@ -302,6 +414,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 let value = prompt.input.trim().to_string();
                 ui.prompt = None;
                 if !value.is_empty() {
+                    ui.server_stale = true;
                     ws.request(Action::Import(value));
                 }
             }
@@ -320,45 +433,40 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         return;
     }
 
-    if ui.mode == Mode::Normal && ui.prefix.matches(&key) {
+    // The prefix is reserved only inside a pane, exactly as ttree's preview
+    // reserves it; in normal mode nothing is going to a pane anyway.
+    if ui.mode == Mode::Interactive && ui.prefix.matches(&key) {
         ui.mode = Mode::Prefix;
         return;
     }
 
+    // The sessions view is for browsing, so in normal mode its movement keys
+    // move its cursor rather than pane focus.
+    if ui.mode == Mode::Normal && ui.sessions_view() {
+        let rows = sidebar_rows(ws, ui);
+        match crate::keymap::resolve_browse(&key) {
+            crate::keymap::Browse::Other => {}
+            browse => {
+                on_browse(ws, ui, browse, &rows);
+                return;
+            }
+        }
+    }
+
     let command = crate::keymap::resolve(ui.mode, &key);
     if ui.mode == Mode::Prefix {
-        ui.mode = Mode::Normal;
+        // One command per prefix, then back to typing into the pane.
+        ui.mode = Mode::Interactive;
     }
 
     match command {
         Command::Do(action) => {
-            // A pane appearing or going away gets an animation, which needs
-            // the rect it is happening at, before the tree changes.
-            // A dead pane's placeholder offers Alt+Enter to bring it back, so
-            // that key has to mean "respawn" while it is dead rather than
-            // "open another pane beside the corpse".
-            if matches!(action, Action::Split { .. }) {
-                if let Some(dead) = ws
-                    .tree()
-                    .focused_leaf()
-                    .filter(|id| ws.tree().leaf(*id).map(|l| l.is_dead()).unwrap_or(false))
-                {
-                    ws.request(Action::Respawn(dead));
-                    return;
+            // A pane appearing gets an animation, which needs the rect it is
+            // happening at before the tree changes.
+            if let Action::Split { .. } = &action {
+                if let Some(rect) = focused_rect(ws, ui) {
+                    ui.fx.opened(ws.tree().focused_leaf().unwrap_or(ws.tree().root), rect);
                 }
-            }
-            match &action {
-                Action::Split { .. } => {
-                    if let Some(rect) = focused_rect(ws, ui) {
-                        ui.fx.opened(ws.tree().focused_leaf().unwrap_or(ws.tree().root), rect);
-                    }
-                }
-                Action::Close | Action::CloseNode(_) => {
-                    if let Some(rect) = focused_rect(ws, ui) {
-                        ui.fx.closed(rect);
-                    }
-                }
-                _ => {}
             }
             ws.request(action);
         }
@@ -381,8 +489,38 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 .unwrap_or(Layout::SplitH);
             ws.request(Action::Retype(crate::keymap::toggle_split(current)));
         }
-        Command::EnterResize => ui.mode = Mode::Resize,
-        Command::LeaveMode => ui.mode = Mode::Normal,
+        Command::Close => {
+            let Some(id) = ws.tree().focused_leaf() else { return };
+            let Some(leaf) = ws.tree().leaf(id) else { return };
+            if leaf.is_dead() {
+                // Nothing is running in a dead pane, so there is nothing to
+                // lose and nothing to ask about.
+                ws.request(Action::CloseNode(id));
+            } else {
+                let name =
+                    if leaf.title.is_empty() { leaf.window.clone() } else { leaf.title.clone() };
+                ui.confirm = Some((
+                    format!("Close {name}? This stops what is running in it."),
+                    Action::CloseNode(id),
+                ));
+            }
+        }
+        Command::EnterInteractive => {
+            let Some(id) = ws.tree().focused_leaf() else { return };
+            if ws.tree().leaf(id).map(|l| l.is_dead()).unwrap_or(false) {
+                // A dead pane has nothing to type into; its placeholder offers
+                // Enter as the way to bring it back.
+                ws.request(Action::Respawn(id));
+            } else {
+                ui.mode = Mode::Interactive;
+            }
+        }
+        Command::LeaveInteractive => ui.mode = Mode::Normal,
+        Command::EnterResize => {
+            ui.resize_from = if ui.mode == Mode::Resize { ui.resize_from } else { ui.mode };
+            ui.mode = Mode::Resize;
+        }
+        Command::LeaveMode => ui.mode = ui.resize_from,
         Command::ToggleHelp => ui.show_help = !ui.show_help,
         Command::PromptImport => {
             ui.prompt = Some(Prompt {
@@ -391,8 +529,80 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 hint: "window id (@4) or name, from anywhere on this tmux server".into(),
             })
         }
+        Command::ToggleSidebar => ui.sidebar.visible = !ui.sidebar.visible,
+        Command::SwitchSidebarView => {
+            ui.sidebar.visible = true;
+            ui.sidebar.view = match ui.sidebar.view {
+                View::Workspace => View::Sessions,
+                View::Sessions => View::Workspace,
+            };
+            if ui.sidebar.view == View::Sessions {
+                ui.server_stale = true;
+            }
+        }
         Command::Quit => ui.quit = true,
         Command::Ignore => {}
+    }
+}
+
+/// A browsing key in the sessions view.
+fn on_browse(
+    ws: &mut dyn Workspace,
+    ui: &mut UiState,
+    browse: crate::keymap::Browse,
+    rows: &[sidebar::Row],
+) {
+    use crate::keymap::Browse;
+    let selected = ui.browse.as_deref().and_then(|id| rows.iter().find(|r| r.id() == id)).cloned();
+    match browse {
+        Browse::Down => ui.browse = sidebar::step(rows, ui.browse.as_deref(), 1),
+        Browse::Up => ui.browse = sidebar::step(rows, ui.browse.as_deref(), -1),
+        Browse::Collapse | Browse::Expand | Browse::Toggle => match selected.map(|r| r.kind) {
+            Some(RowKind::Session(id)) => {
+                let collapse = match browse {
+                    Browse::Collapse => true,
+                    Browse::Expand => false,
+                    _ => !ui.collapsed.contains(&id),
+                };
+                if collapse {
+                    ui.collapsed.insert(id);
+                } else {
+                    ui.collapsed.remove(&id);
+                }
+            }
+            Some(RowKind::Window { id, .. }) if browse == Browse::Collapse => {
+                // From a window, left goes up to the session it belongs to.
+                let parent = ui
+                    .server
+                    .iter()
+                    .find(|s| s.windows.iter().any(|w| w.id == id))
+                    .map(|s| s.id.clone());
+                if parent.is_some() {
+                    ui.browse = parent;
+                }
+            }
+            _ => {}
+        },
+        Browse::Import => match selected.map(|r| r.kind) {
+            Some(RowKind::Window { id, tiled: false }) => {
+                ui.server_stale = true;
+                ws.request(Action::Import(id));
+            }
+            Some(RowKind::Window { id, tiled: true }) => {
+                // Already tiled: go to it instead of importing it twice.
+                if let Some(leaf) = ws.tree().leaf_by_window(&id) {
+                    ws.request(Action::FocusNode(leaf));
+                    ui.sidebar.view = View::Workspace;
+                }
+            }
+            // Enter on a session folds or unfolds it.
+            Some(RowKind::Session(id)) if !ui.collapsed.remove(&id) => {
+                ui.collapsed.insert(id);
+            }
+            _ => {}
+        },
+        Browse::Back => ui.sidebar.view = View::Workspace,
+        Browse::Other => {}
     }
 }
 
@@ -401,7 +611,10 @@ fn focused_rect(ws: &dyn Workspace, ui: &UiState) -> Option<Rect> {
 }
 
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
-    if ui.prompt.is_some() || ui.show_help {
+    if ui.prompt.is_some() || ui.show_help || ui.confirm.is_some() {
+        return;
+    }
+    if on_sidebar_mouse(ws, ui, m) {
         return;
     }
 
@@ -494,6 +707,66 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
     }
 }
 
+/// The sidebar's share of the mouse: its divider first, then its rows.
+/// Returns whether it took the event, which mirrors ttree's own priority of
+/// separator drag, then sidebar, then the panes.
+fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> bool {
+    if ui.dragging_divider {
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                ui.sidebar.width = m.column.saturating_add(1).max(sidebar::MIN_WIDTH);
+                ui.dirty = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => ui.dragging_divider = false,
+            _ => {}
+        }
+        return true;
+    }
+    let Some(rect) = ui.areas.sidebar else { return false };
+    let divider = rect.x + rect.width.saturating_sub(1);
+    let inside = m.column >= rect.x
+        && m.column < rect.x + rect.width
+        && m.row >= rect.y
+        && m.row < rect.y + rect.height;
+    if !inside {
+        return false;
+    }
+    ui.dirty = true;
+    if m.column == divider {
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            ui.dragging_divider = true;
+        }
+        return true;
+    }
+
+    let rows = sidebar_rows(ws, ui);
+    let area = crate::render::sidebar_rows_area(rect);
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) if m.row >= area.y => {
+            let index = ui.sidebar_offset + (m.row - area.y) as usize;
+            let Some(row) = rows.get(index) else { return true };
+            match &row.kind {
+                RowKind::Container(id) | RowKind::Leaf(id) => ws.request(Action::FocusNode(*id)),
+                RowKind::Session(id) => {
+                    ui.browse = Some(id.clone());
+                    if !ui.collapsed.remove(id) {
+                        ui.collapsed.insert(id.clone());
+                    }
+                }
+                RowKind::Window { .. } => ui.browse = Some(row.id()),
+            }
+        }
+        MouseEventKind::ScrollDown if ui.sidebar.view == View::Sessions => {
+            ui.browse = sidebar::step(&rows, ui.browse.as_deref(), 1);
+        }
+        MouseEventKind::ScrollUp if ui.sidebar.view == View::Sessions => {
+            ui.browse = sidebar::step(&rows, ui.browse.as_deref(), -1);
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Hand a mouse event to the program in a pane, in that pane's own
 /// coordinates, but only if it asked for mouse events at all.
 fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: MouseEvent) {
@@ -573,7 +846,7 @@ fn finish_drag(ws: &mut dyn Workspace, ui: &mut UiState, drag: Drag, m: MouseEve
 }
 
 /// Redraw the screen.
-fn draw<W: Workspace + ?Sized>(
+fn draw<W: Workspace>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     ws: &W,
     ui: &mut UiState,
@@ -581,11 +854,31 @@ fn draw<W: Workspace + ?Sized>(
     let status = ws.status();
     let message = ws.message();
     let session = ws.session().to_string();
+    let rows = sidebar_rows(ws, ui);
+    let selected = sidebar_selected(ws, ui, &rows);
+    if let Some(rect) = ui.areas.sidebar {
+        let height = crate::render::sidebar_rows_area(rect).height as usize;
+        ui.sidebar_offset = sidebar::scroll(selected, height, ui.sidebar_offset, rows.len());
+    }
     let tree = ws.tree();
     let terms = ws.terms();
     // Destructured so the effect manager can be borrowed mutably while the
     // rest of the state is read by the render context.
-    let UiState { mode, show_help, drag, prompt, fx, theme, rects, followers, .. } = ui;
+    let UiState {
+        mode,
+        show_help,
+        drag,
+        prompt,
+        confirm,
+        fx,
+        theme,
+        rects,
+        followers,
+        sidebar: prefs,
+        sidebar_offset,
+        prefix_label,
+        ..
+    } = ui;
 
     terminal.draw(|frame| {
         let ctx = RenderCtx {
@@ -601,15 +894,13 @@ fn draw<W: Workspace + ?Sized>(
             prompt: prompt.as_ref(),
             followers: *followers,
             session: &session,
+            sidebar: SidebarCtx { prefs: *prefs, rows: &rows, selected, offset: *sidebar_offset },
+            prefix_label,
+            confirm: confirm.as_ref().map(|(q, _)| q.as_str()),
         };
         crate::render::render(frame, &ctx, fx);
     })?;
     Ok(())
-}
-
-/// The area the tree gets: everything except the one-row command bar.
-fn body(size: Rect) -> Rect {
-    crate::render::body_area(size)
 }
 
 // ---------------------------------------------------------------------------
@@ -733,7 +1024,9 @@ async fn run_server(
     let engine = Engine::start(
         socket.clone(),
         &cli.session,
-        body(term_area),
+        // The saved sidebar width is not known until the layout file is read
+        // inside `start`; the first real layout pass below corrects this.
+        crate::render::body_area(term_area, &sidebar::Prefs::default()),
         !cli.fresh,
         terms.clone(),
         relay,
@@ -759,8 +1052,10 @@ async fn run_server(
         }));
     }
 
+    let saved_sidebar = engine.sidebar;
     let mut ws = ServerWs { engine, pending: Vec::new() };
-    let mut ui = UiState::new(theme, prefix, !cli.no_animations);
+    let mut ui = UiState::new(theme, prefix, !cli.no_animations, saved_sidebar);
+    ui.place(term_area);
     for window in &cli.imports {
         ws.pending.push(Action::Import(window.clone()));
     }
@@ -775,11 +1070,13 @@ async fn run_server(
     let mut authority: Option<u64> = None;
     let mut last_snapshot = Instant::now();
 
-    let _ = ws.engine.relayout(body(term_area));
+    let _ = ws.engine.relayout(ui.areas.body);
 
     loop {
         if ws.engine.drain_notifications() {
             ui.dirty = true;
+            // Whatever tmux announced may have changed the server's windows.
+            ui.server_stale = true;
         }
         ws.engine.refresh_windows().await;
         if matches!(ws.engine.status, Status::Reconnecting { .. }) {
@@ -840,17 +1137,21 @@ async fn run_server(
         // The size authority's area is what tmux is sized to; this terminal's
         // own area is what gets drawn here. With one instance they are the same
         // rect, and the second layout pass is arithmetic over a small tree.
-        let sizing_area = authority
-            .and_then(|id| registry.area_of(id))
-            .map(body)
-            .unwrap_or_else(|| body(term_area));
+        // A follower reports its pane area already net of its own sidebar.
+        ui.place(term_area);
+        ws.engine.set_sidebar(ui.sidebar);
+        let sizing_area = authority.and_then(|id| registry.area_of(id)).unwrap_or(ui.areas.body);
         ws.engine.compute_layout(sizing_area);
         if ui.drag.is_none() {
             let _ = ws.engine.push_sizes();
         }
         ui.rects.clear();
-        ws.engine.tree.layout_into(body(term_area), &mut ui.rects);
+        ws.engine.tree.layout_into(ui.areas.body, &mut ui.rects);
         ui.followers = registry.count();
+        if structural {
+            ui.server_stale = true;
+        }
+        refresh_server(&mut ui, &socket).await;
 
         if ws.engine.tree.is_dirty() {
             let _ = ws.engine.tree.take_dirty();
@@ -1040,11 +1341,17 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
     let size = terminal.size()?;
     let mut term_area = Rect::new(0, 0, size.width, size.height);
 
+    let mut ui = UiState::new(theme, prefix, !cli.no_animations, sidebar::Prefs::default());
+    ui.place(term_area);
+
+    // The authority sizes panes from the area this follower gives them, which
+    // is its terminal less its own sidebar and bar.
     let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let mut reported = ui.areas.body;
     write_half
         .write_all(&crate::ipc::encode_json(&crate::ipc::ToServer::Hello {
-            cols: term_area.width,
-            rows: term_area.height,
+            cols: reported.width,
+            rows: reported.height,
         })?)
         .await?;
 
@@ -1082,13 +1389,15 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
         pending: Vec::new(),
         note: Some(("following another ttree-tile".to_string(), Instant::now())),
     };
-    let mut ui = UiState::new(theme, prefix, !cli.no_animations);
     let mut input = spawn_input_thread(wake.clone());
     let mut farewell = false;
 
     loop {
         while let Ok(frame) = frames_rx.try_recv() {
             ui.dirty = true;
+            if matches!(frame, crate::ipc::Frame::Json(_)) {
+                ui.server_stale = true;
+            }
             if !apply_frame(&mut ws, &terms, frame) {
                 ui.quit = true;
                 farewell = true;
@@ -1102,9 +1411,11 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
             }
         }
 
+        ui.place(term_area);
         ui.rects.clear();
-        ws.tree.layout_into(body(term_area), &mut ui.rects);
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         let _ = ws.tree.take_dirty();
+        refresh_server(&mut ui, &socket).await;
 
         maybe_draw(&mut terminal, &mut ws, &mut ui)?;
         if ui.quit {
@@ -1112,20 +1423,21 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
         }
 
         let deadline = next_deadline(&ui);
-        let mut resized = None;
         tokio::select! {
-            Some(ev) = input.recv() => {
-                if let Event::Resize(cols, rows) = ev {
-                    resized = Some((cols, rows));
-                }
-                handle_event(&mut ws, &mut ui, ev, &mut term_area);
-            }
+            Some(ev) = input.recv() => handle_event(&mut ws, &mut ui, ev, &mut term_area),
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
         }
-        if let Some((cols, rows)) = resized {
+        // A terminal resize, a sidebar toggle and a divider drag all change the
+        // area this follower gives its panes; any of them is worth telling.
+        ui.place(term_area);
+        if ui.areas.body.width != reported.width || ui.areas.body.height != reported.height {
+            reported = ui.areas.body;
             let _ = write_half
-                .write_all(&crate::ipc::encode_json(&crate::ipc::ToServer::Resized { cols, rows })?)
+                .write_all(&crate::ipc::encode_json(&crate::ipc::ToServer::Resized {
+                    cols: reported.width,
+                    rows: reported.height,
+                })?)
                 .await;
         }
     }
@@ -1193,8 +1505,15 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
             ui.dirty = true;
         }
         Event::Paste(text) => {
-            if let Some(node) = ws.tree().focused_leaf() {
-                ws.request(Action::InputTo { node, bytes: text.into_bytes() });
+            ui.dirty = true;
+            if let Some(prompt) = &mut ui.prompt {
+                prompt.input.push_str(&text);
+            } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
+                // A paste is typing, so it follows the same rule keys do: it
+                // reaches a pane only in interactive mode.
+                if let Some(node) = ws.tree().focused_leaf() {
+                    ws.request(Action::InputTo { node, bytes: text.into_bytes() });
+                }
             }
         }
         Event::FocusGained | Event::FocusLost => {}
@@ -1202,7 +1521,7 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
 }
 
 /// Draw, but no more often than the frame cap, and only when something changed.
-fn maybe_draw<W: Workspace + ?Sized>(
+fn maybe_draw<W: Workspace>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     ws: &mut W,
     ui: &mut UiState,
@@ -1245,6 +1564,9 @@ fn maybe_draw<W: Workspace + ?Sized>(
 fn next_deadline(ui: &UiState) -> Option<Instant> {
     if ui.fx.is_running() || ui.dirty {
         Some(ui.last_draw + FRAME)
+    } else if ui.sessions_view() {
+        // The sessions view is the one thing that polls, and only while shown.
+        Some(ui.server_fetched.map(|at| at + SERVER_REFRESH).unwrap_or_else(Instant::now))
     } else {
         None
     }
@@ -1294,17 +1616,32 @@ mod tests {
         }
     }
 
-    /// Two panes side by side in a 100x30 terminal, with a UI state whose rects
-    /// match what would be on screen.
+    /// Two panes side by side in a 100x30 terminal with the sidebar hidden, so
+    /// the pane coordinates below are the plain terminal ones.
     fn two_panes() -> (TestWs, UiState, NodeId, NodeId) {
+        with_sidebar(sidebar::Prefs { visible: false, ..sidebar::Prefs::default() })
+    }
+
+    /// The same two panes, with a UI state whose areas and rects match what
+    /// would be on screen for these sidebar settings.
+    fn with_sidebar(prefs: sidebar::Prefs) -> (TestWs, UiState, NodeId, NodeId) {
         let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("left"));
         let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("right")).unwrap();
         let terms = Terms::new();
         terms.ensure("%1", 27, 48);
         terms.ensure("%2", 27, 48);
-        let mut ui = UiState::new(Theme::default(), Prefix::default(), false);
-        tree.layout_into(body(Rect::new(0, 0, 100, 30)), &mut ui.rects);
+        let mut ui = UiState::new(Theme::default(), Prefix::default(), false, prefs);
+        ui.place(Rect::new(0, 0, 100, 30));
+        tree.layout_into(ui.areas.body, &mut ui.rects);
         (TestWs { tree, terms, asked: Vec::new() }, ui, a, b)
+    }
+
+    fn press(ws: &mut TestWs, ui: &mut UiState, code: KeyCode) {
+        on_key(ws, ui, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn ctrl(ws: &mut TestWs, ui: &mut UiState, c: char) {
+        on_key(ws, ui, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -1451,41 +1788,78 @@ mod tests {
         let (mut ws, mut ui, a, b) = two_panes();
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
-        ws.tree.layout_into(body(Rect::new(0, 0, 100, 30)), &mut ui.rects);
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         // The second tab's label is in the right half of the strip.
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
     }
 
     #[test]
-    fn keys_the_tiler_does_not_claim_go_to_the_focused_pane() {
-        let (mut ws, mut ui, _a, b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"x".to_vec() }]);
+    fn it_starts_in_normal_mode_where_keys_are_commands() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        assert_eq!(ui.mode, Mode::Normal);
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        assert_eq!(ws.asked, vec![Action::FocusDir(crate::tree::Direction::Left)]);
         ws.asked.clear();
-        // Control keys too: C-c has to kill the program in the pane.
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: vec![0x03] }]);
+        // Nothing unbound is typed into a pane from normal mode.
+        press(&mut ws, &mut ui, KeyCode::Char('z'));
+        ctrl(&mut ws, &mut ui, 'z');
+        assert!(ws.asked.is_empty(), "normal mode typed into a pane: {:?}", ws.asked);
     }
 
     #[test]
-    fn the_prefix_turns_the_next_key_into_a_command() {
-        let (mut ws, mut ui, _a, _b) = two_panes();
-        // The default prefix is C-b.
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    fn enter_types_into_the_pane_and_prefix_d_comes_back() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert!(ws.asked.is_empty(), "entering a pane is not itself a keystroke");
+
+        // Now keys go to the pane, control keys included.
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        ctrl(&mut ws, &mut ui, 'c');
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"x".to_vec() },
+                Action::InputTo { node: b, bytes: vec![0x03] }
+            ]
+        );
+        ws.asked.clear();
+
+        // The default prefix is C-b; `prefix d` goes back, like ttree's preview.
+        ctrl(&mut ws, &mut ui, 'b');
         assert_eq!(ui.mode, Mode::Prefix);
-        assert!(ws.asked.is_empty());
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Char('d'));
         assert_eq!(ui.mode, Mode::Normal);
+        assert!(ws.asked.is_empty());
+    }
+
+    #[test]
+    fn the_prefix_runs_one_command_and_stays_in_the_pane() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        ui.mode = Mode::Interactive;
+        ctrl(&mut ws, &mut ui, 'b');
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
         assert_eq!(ws.asked, vec![Action::FocusDir(crate::tree::Direction::Left)]);
+        assert_eq!(ui.mode, Mode::Interactive, "one command, then back to typing");
+    }
+
+    #[test]
+    fn the_prefix_is_only_reserved_inside_a_pane() {
+        // In normal mode C-b is nothing in particular, so it must not start a
+        // prefix sequence that swallows the next key.
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        ctrl(&mut ws, &mut ui, 'b');
+        assert_eq!(ui.mode, Mode::Normal);
     }
 
     #[test]
     fn a_doubled_prefix_sends_one_through_to_the_pane() {
         let (mut ws, mut ui, _a, b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        assert_eq!(ui.mode, Mode::Normal);
+        ui.mode = Mode::Interactive;
+        ctrl(&mut ws, &mut ui, 'b');
+        ctrl(&mut ws, &mut ui, 'b');
+        assert_eq!(ui.mode, Mode::Interactive);
         assert_eq!(
             ws.asked,
             vec![Action::InputTo { node: b, bytes: vec![0x02] }],
@@ -1494,78 +1868,129 @@ mod tests {
     }
 
     #[test]
+    fn alt_commands_still_work_from_inside_a_pane() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        ui.mode = Mode::Interactive;
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert_eq!(ws.asked, vec![Action::Retype(Layout::Tabbed)]);
+        assert_eq!(ui.mode, Mode::Interactive);
+    }
+
+    #[test]
+    fn closing_asks_first_and_only_yes_closes() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        assert!(ui.confirm.is_some(), "closing kills a process, so it asks");
+        assert!(ws.asked.is_empty());
+        // Anything but yes cancels.
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert!(ui.confirm.is_none());
+        assert!(ws.asked.is_empty());
+
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::CloseNode(b)]);
+    }
+
+    #[test]
+    fn a_dead_pane_closes_without_asking_and_enter_respawns_it() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ws.tree.leaf_mut(b).unwrap().dead = Some("the window closed".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Respawn(b)]);
+        assert_eq!(ui.mode, Mode::Normal, "there is nothing to type into");
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        assert!(ui.confirm.is_none(), "nothing is running, so nothing to confirm");
+        assert_eq!(ws.asked, vec![Action::CloseNode(b)]);
+    }
+
+    #[test]
+    fn q_quits_from_normal_mode_but_is_typed_inside_a_pane() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ui.mode = Mode::Interactive;
+        press(&mut ws, &mut ui, KeyCode::Char('q'));
+        assert!(!ui.quit);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"q".to_vec() }]);
+        ui.mode = Mode::Normal;
+        press(&mut ws, &mut ui, KeyCode::Char('q'));
+        assert!(ui.quit);
+    }
+
+    #[test]
     fn the_import_prompt_collects_a_window_and_asks_for_it() {
         let (mut ws, mut ui, _a, _b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
         assert!(ui.prompt.is_some());
         for c in "@7".chars() {
-            on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            press(&mut ws, &mut ui, KeyCode::Char(c));
         }
         assert!(ws.asked.is_empty(), "nothing should happen until it is confirmed");
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Enter);
         assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
         assert!(ui.prompt.is_none());
 
         // Escape abandons it.
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
+        press(&mut ws, &mut ui, KeyCode::Esc);
         assert!(ui.prompt.is_none());
     }
 
     #[test]
-    fn resize_mode_is_entered_and_left() {
+    fn resize_mode_returns_to_the_mode_it_came_from() {
         let (mut ws, mut ui, _a, _b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        press(&mut ws, &mut ui, KeyCode::Char('r'));
         assert_eq!(ui.mode, Mode::Resize);
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Char('l'));
         assert!(matches!(ws.asked.last(), Some(Action::Resize { .. })));
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Esc);
         assert_eq!(ui.mode, Mode::Normal);
-        // And ordinary typing resumes.
+
+        // Entered from inside a pane with the prefix, it goes back to the pane.
+        ui.mode = Mode::Interactive;
+        ctrl(&mut ws, &mut ui, 'b');
+        press(&mut ws, &mut ui, KeyCode::Char('r'));
+        assert_eq!(ui.mode, Mode::Resize);
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert_eq!(ui.mode, Mode::Interactive);
         ws.asked.clear();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Char('z'));
         assert!(matches!(ws.asked.last(), Some(Action::InputTo { .. })));
     }
 
     #[test]
     fn toggling_the_split_flips_the_focused_container() {
         let (mut ws, mut ui, _a, _b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
+        press(&mut ws, &mut ui, KeyCode::Char('e'));
         assert_eq!(ws.asked, vec![Action::Retype(Layout::SplitV)]);
     }
 
     #[test]
-    fn help_opens_and_the_next_key_closes_it_without_reaching_a_pane() {
+    fn help_opens_and_the_next_key_closes_it_without_doing_anything_else() {
         let (mut ws, mut ui, _a, _b) = two_panes();
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT));
+        press(&mut ws, &mut ui, KeyCode::Char('?'));
         assert!(ui.show_help);
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
         assert!(!ui.show_help);
-        assert!(ws.asked.is_empty(), "the key that closed help must not also be typed");
+        assert!(ws.asked.is_empty(), "the key that closed help must not also act");
     }
 
     #[test]
-    fn on_a_dead_pane_the_new_pane_key_brings_it_back_instead() {
-        // The placeholder tells the user Alt+Enter respawns the pane, so that
-        // key has to mean respawn while it is dead.
-        let (mut ws, mut ui, _a, b) = two_panes();
-        ws.tree.leaf_mut(b).unwrap().dead = Some("the window closed".into());
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
-        assert_eq!(ws.asked, vec![Action::Respawn(b)]);
-
-        // On a live pane it still opens a new one.
-        ws.asked.clear();
-        ws.tree.leaf_mut(b).unwrap().dead = None;
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
-        assert!(matches!(ws.asked.first(), Some(Action::Split { .. })));
-    }
-
-    #[test]
-    fn a_paste_goes_to_the_focused_pane_in_one_piece() {
+    fn a_paste_reaches_a_pane_only_in_interactive_mode() {
         let (mut ws, mut ui, _a, b) = two_panes();
         let mut area = Rect::new(0, 0, 100, 30);
         handle_event(&mut ws, &mut ui, Event::Paste("two words".into()), &mut area);
+        assert!(ws.asked.is_empty(), "a paste in normal mode must not type into a pane");
+        ui.mode = Mode::Interactive;
+        handle_event(&mut ws, &mut ui, Event::Paste("two words".into()), &mut area);
         assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"two words".to_vec() }]);
+        // Into an open prompt, a paste fills the prompt.
+        ws.asked.clear();
+        ui.mode = Mode::Normal;
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
+        handle_event(&mut ws, &mut ui, Event::Paste("@12".into()), &mut area);
+        assert_eq!(ui.prompt.as_ref().unwrap().input, "@12");
+        assert!(ws.asked.is_empty());
     }
 
     #[test]
@@ -1574,6 +1999,160 @@ mod tests {
         let mut area = Rect::new(0, 0, 100, 30);
         handle_event(&mut ws, &mut ui, Event::Resize(60, 20), &mut area);
         assert_eq!(area, Rect::new(0, 0, 60, 20));
-        assert_eq!(body(area), Rect::new(0, 0, 60, 19));
+        ui.place(area);
+        assert_eq!(ui.areas.body, Rect::new(0, 0, 60, 19));
+    }
+
+    // ---- the sidebar ----
+
+    fn shown(view: View) -> sidebar::Prefs {
+        sidebar::Prefs { visible: true, width: 30, view }
+    }
+
+    #[test]
+    fn the_sidebar_takes_the_left_columns_and_the_panes_the_rest() {
+        let (_ws, ui, a, b) = with_sidebar(shown(View::Workspace));
+        assert_eq!(ui.areas.sidebar, Some(Rect::new(0, 0, 30, 29)));
+        assert_eq!(ui.areas.body, Rect::new(30, 0, 70, 29));
+        // The panes are laid out in what is left, starting after the divider.
+        assert_eq!(ui.rects[a].x, 30);
+        assert_eq!(ui.rects[a].width + ui.rects[b].width, 70);
+    }
+
+    #[test]
+    fn t_hides_and_shows_it_and_tab_swaps_its_view() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        press(&mut ws, &mut ui, KeyCode::Char('t'));
+        assert!(!ui.sidebar.visible);
+        press(&mut ws, &mut ui, KeyCode::Char('t'));
+        assert!(ui.sidebar.visible);
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        assert_eq!(ui.sidebar.view, View::Sessions);
+        assert!(ui.server_stale, "switching to sessions fetches a fresh server tree");
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+        // Tab on a hidden sidebar brings it back as well as swapping.
+        ui.sidebar.visible = false;
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        assert!(ui.sidebar.visible);
+    }
+
+    #[test]
+    fn clicking_a_workspace_row_focuses_that_pane() {
+        let (mut ws, mut ui, a, _b) = with_sidebar(shown(View::Workspace));
+        // Row 0 is the title; the root container is on screen row 1 and the
+        // first pane on row 2.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 5, 2));
+        assert_eq!(ws.asked, vec![Action::FocusNode(a)]);
+    }
+
+    #[test]
+    fn dragging_the_divider_resizes_the_sidebar_and_touches_no_pane() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 29, 10));
+        assert!(ui.dragging_divider);
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 40, 10));
+        assert_eq!(ui.sidebar.width, 41);
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 40, 10));
+        assert!(!ui.dragging_divider);
+        assert!(ws.asked.is_empty());
+        // Never narrower than readable.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 29, 10));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 1, 10));
+        assert_eq!(ui.sidebar.width, sidebar::MIN_WIDTH);
+    }
+
+    fn with_server(ui: &mut UiState) {
+        ui.server = sidebar::parse_server(
+            &[
+                "S$0\u{1f}test",
+                "S$1\u{1f}kairos",
+                "W@1\u{1f}$0\u{1f}left",
+                "W@2\u{1f}$0\u{1f}right",
+                "W@7\u{1f}$1\u{1f}build",
+            ]
+            .join("\n"),
+        );
+    }
+
+    #[test]
+    fn in_the_sessions_view_the_movement_keys_browse_instead_of_focusing() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.browse.as_deref(), Some("$0"));
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.browse.as_deref(), Some("@1"));
+        assert!(ws.asked.is_empty(), "browsing must not move pane focus");
+        // Quit, help and the view swap still work while browsing.
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn enter_on_a_window_elsewhere_imports_it() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
+        assert_eq!(ui.mode, Mode::Normal, "importing is not typing");
+    }
+
+    #[test]
+    fn enter_on_an_already_tiled_window_goes_to_it_instead() {
+        let (mut ws, mut ui, _a, b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        ui.browse = Some("@2".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn sessions_fold_and_left_from_a_window_climbs_to_its_session() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        assert_eq!(ui.browse.as_deref(), Some("$1"));
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        assert!(ui.collapsed.contains("$1"));
+        let rows = sidebar_rows(&ws, &ui);
+        assert!(!rows.iter().any(|r| r.id() == "@7"), "a folded session hides its windows");
+        press(&mut ws, &mut ui, KeyCode::Char('l'));
+        assert!(!ui.collapsed.contains("$1"));
+        // Escape goes back to the workspace view.
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn the_sessions_view_marks_what_is_already_tiled() {
+        let (ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        let rows = sidebar_rows(&ws, &ui);
+        let tiled: Vec<String> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Window { tiled: true, .. }))
+            .map(|r| r.id())
+            .collect();
+        assert_eq!(tiled, vec!["@1", "@2"]);
+    }
+
+    #[test]
+    fn only_the_sessions_view_ever_polls() {
+        // The idle workspace view must not schedule any wake-up of its own,
+        // which is the performance rule; browsing sessions refreshes slowly.
+        let (_ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        ui.dirty = false;
+        assert!(next_deadline(&ui).is_none());
+        assert!(!ui.wants_server());
+        ui.sidebar.view = View::Sessions;
+        assert!(ui.wants_server());
+        ui.server_stale = false;
+        ui.server_fetched = Some(Instant::now());
+        assert!(!ui.wants_server(), "a fresh copy is trusted for a while");
+        assert!(next_deadline(&ui).is_some());
     }
 }

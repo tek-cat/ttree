@@ -23,6 +23,7 @@ use ttree_core::control_mode::{ControlClient, Notification};
 use ttree_core::tmux_socket::TmuxSocket;
 
 use crate::persist;
+use crate::sidebar;
 use crate::terms::{Terms, Wake};
 use crate::tmux_tile::{self, Session};
 use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
@@ -142,6 +143,8 @@ pub struct Engine {
     pub area: Rect,
     pub status: Status,
     pub layout_file: Option<PathBuf>,
+    /// The left pane's shown/width/view state, saved with the layout.
+    pub sidebar: sidebar::Prefs,
     /// A structural change happened that the layout file does not have yet.
     layout_unsaved: Option<Instant>,
     /// When the next reconnect attempt is due.
@@ -195,6 +198,7 @@ impl Engine {
             area,
             status: Status::Live,
             layout_file,
+            sidebar: saved.as_ref().map(|s| s.sidebar).unwrap_or_default(),
             layout_unsaved: None,
             retry_at: None,
             message: None,
@@ -513,8 +517,14 @@ impl Engine {
     pub fn handle_notification(&mut self, note: Notification) {
         match note {
             Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
-                if let Some(id) = self.tree.leaf_by_window(&window) {
-                    self.mark_dead(id, "the window closed");
+                // Not proof the window is gone: moving a window out of a
+                // session that then dies (exactly what importing does) sends
+                // `%unlinked-window-close` for a window that is alive and now
+                // ours. Re-read the window list and let what tmux actually has
+                // decide; `refresh_windows` marks a leaf dead only if its
+                // window really is missing.
+                if self.tree.leaf_by_window(&window).is_some() {
+                    self.windows_stale = true;
                 }
             }
             Notification::WindowRenamed { window, name } => {
@@ -705,11 +715,19 @@ impl Engine {
 
     pub fn save_layout_now(&mut self) {
         let Some(path) = self.layout_file.clone() else { return };
-        let saved = persist::to_saved(&self.tree, &self.session.name);
+        let saved = persist::to_saved(&self.tree, &self.session.name, self.sidebar);
         if let Err(e) = persist::save(&path, &saved) {
             self.note(format!("could not save the layout: {e}"));
         }
         self.layout_unsaved = None;
+    }
+
+    /// Record the sidebar's state, saving it with the layout if it changed.
+    pub fn set_sidebar(&mut self, prefs: sidebar::Prefs) {
+        if prefs != self.sidebar {
+            self.sidebar = prefs;
+            self.layout_unsaved = Some(Instant::now());
+        }
     }
 
     pub fn note(&mut self, text: String) {

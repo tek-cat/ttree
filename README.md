@@ -41,16 +41,27 @@ ttree-tile --import @4            # pull an existing window in, still running
   what makes compositing many tmux windows onto one screen possible.
 - Panes are real tmux windows, so they survive ttree-tile exiting, and any plain
   tmux client can still attach to one.
-- `Alt` plus a direction focuses, `Alt+Shift` moves, `Alt+Enter` opens a pane,
-  `Alt+w`/`Alt+s` make a container tabbed or stacked, `Alt+r` is resize mode,
-  `Alt+?` lists the rest. Everything ttree-tile does not claim goes to the pane.
-  Your tmux prefix works as a second trigger if your terminal eats `Alt`.
-- Mouse: click to focus, click a tab, drag a border to resize, drag a pane by
-  its frame (or with `Alt` held) to re-parent it, with a preview of where it will
-  land. A plain drag inside a pane still belongs to the program running there.
-- The layout is saved to `~/.config/ttree/tile-layout-<session>.toml` and
-  reconciled on start: windows still alive are adopted, missing ones respawned,
-  and anything someone else added to the session is picked up.
+- It starts in **normal mode**, like ttree's tree: plain keys arrange panes.
+  `h`/`j`/`k`/`l` focus, `H`/`J`/`K`/`L` move, `%`/`"` split beside/below,
+  `w`/`s` make a container tabbed or stacked, `e` flips the split, `r` is resize
+  mode, `x` closes a pane (asking first), `q` quits, `?` lists the rest.
+- **`Enter` goes into the focused pane**, where every key reaches the program
+  running there. Your tmux prefix is reserved exactly as it is in ttree's
+  preview: `prefix d` comes back out, `prefix <key>` runs a command, and
+  `prefix prefix` sends one prefix through. `Alt+<key>` also runs a command from
+  inside a pane, if your compositor lets `Alt` reach the terminal.
+- A **sidebar** on the left shows the workspace's container tree, and `Tab`
+  swaps it for every session and window on the tmux server, where `Enter` pulls
+  the selected window in with its process still running. `t` hides it; drag its
+  divider to resize it.
+- Mouse: click to focus, click a tab or a sidebar row, drag a border to resize,
+  drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
+  of where it will land. A plain drag inside a pane still belongs to the program
+  running there.
+- The layout and the sidebar's state are saved to
+  `~/.config/ttree/tile-layout-<session>.toml` and reconciled on start: windows
+  still alive are adopted, missing ones respawned, and anything someone else
+  added to the session is picked up.
 - Start it a second time in another terminal and it follows the first, rendering
   the same tree at its own size rather than fighting over window sizes.
 

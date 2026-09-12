@@ -352,6 +352,22 @@ async fn importing_a_window_keeps_the_process_that_was_running_in_it() {
     })
     .await;
     assert!(echoed, "the imported process is not responding: {:?}", screen_of(&terms, &pane));
+
+    // Its old session died when its only window left, and tmux announces that
+    // with a close notification for a window that is very much alive. After
+    // everything settles there must be exactly one leaf for it, and not dead.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eventually(&mut engine, Duration::from_millis(500), |_| false).await;
+    let for_window: Vec<_> = engine
+        .tree
+        .leaves()
+        .into_iter()
+        .filter_map(|id| engine.tree.leaf(id))
+        .filter(|l| l.window == window || l.title == "cat" && l.is_dead())
+        .collect();
+    assert_eq!(for_window.len(), 1, "the import left a duplicate or a corpse: {for_window:?}");
+    assert!(!for_window[0].is_dead(), "the imported pane was marked dead");
+    assert!(engine.tree.leaves().iter().all(|id| !engine.tree.leaf(*id).unwrap().is_dead()));
 }
 
 #[tokio::test]

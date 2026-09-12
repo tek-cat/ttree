@@ -24,6 +24,7 @@ use crate::engine::Status;
 use crate::fx::Animations;
 use crate::hit::{self, Drag, Zone};
 use crate::keymap::{self, Mode};
+use crate::sidebar::{self, RowKind, View};
 use crate::terms::Terms;
 use crate::tree::{content_rect, Layout, NodeId, Tree, MIN_LEAF};
 
@@ -32,6 +33,16 @@ pub struct Prompt {
     pub title: String,
     pub input: String,
     pub hint: String,
+}
+
+/// What the renderer needs to draw the left pane.
+pub struct SidebarCtx<'a> {
+    pub prefs: sidebar::Prefs,
+    pub rows: &'a [sidebar::Row],
+    /// Index into `rows` of the highlighted row.
+    pub selected: Option<usize>,
+    /// First row drawn, so the highlight stays on screen in a long tree.
+    pub offset: usize,
 }
 
 pub struct RenderCtx<'a> {
@@ -48,22 +59,71 @@ pub struct RenderCtx<'a> {
     /// How many other ttree-tile instances are watching this workspace.
     pub followers: usize,
     pub session: &'a str,
+    pub sidebar: SidebarCtx<'a>,
+    /// The tmux prefix as the user would write it (`C-b`), for the hints.
+    pub prefix_label: &'a str,
+    /// A yes/no question in progress, such as confirming a close.
+    pub confirm: Option<&'a str>,
 }
 
-/// The area the tree is laid out in: everything except the command bar.
-pub fn body_area(full: Rect) -> Rect {
-    RLayout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(full)[0]
+/// Where everything goes on screen.
+///
+/// The one place the sidebar's width is turned into rects: the renderer draws
+/// with it, the engine sizes tmux windows from `body`, and the mouse
+/// hit-tests against the same numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Areas {
+    /// The left pane including its divider column, when shown.
+    pub sidebar: Option<Rect>,
+    /// What the container tree is laid out in.
+    pub body: Rect,
+    pub bar: Rect,
+}
+
+pub fn areas(full: Rect, prefs: &sidebar::Prefs) -> Areas {
+    let rows = RLayout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(full);
+    let (main, bar) = (rows[0], rows[1]);
+    // Below a sensible width the panes need every column, so the sidebar
+    // steps aside rather than leaving a sliver of each.
+    if !prefs.visible || main.width < sidebar::MIN_WIDTH + 20 {
+        return Areas { sidebar: None, body: main, bar };
+    }
+    let width = prefs.clamped_width(main.width);
+    Areas {
+        sidebar: Some(Rect::new(main.x, main.y, width, main.height)),
+        body: Rect::new(main.x + width, main.y, main.width - width, main.height),
+        bar,
+    }
+}
+
+/// The area the tree is laid out in: everything except the sidebar and bar.
+pub fn body_area(full: Rect, prefs: &sidebar::Prefs) -> Rect {
+    areas(full, prefs).body
+}
+
+/// The sidebar's rows, below its title and left of its divider.
+pub fn sidebar_rows_area(sidebar: Rect) -> Rect {
+    Rect::new(
+        sidebar.x,
+        sidebar.y.saturating_add(1),
+        sidebar.width.saturating_sub(1),
+        sidebar.height.saturating_sub(1),
+    )
 }
 
 pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
     let full = frame.area();
-    let chunks = RLayout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(full);
-    let body = chunks[0];
+    let layout = areas(full, &ctx.sidebar.prefs);
+    let body = layout.body;
+
+    if let Some(rect) = layout.sidebar {
+        draw_sidebar(frame, ctx, rect);
+    }
 
     // An empty workspace says so rather than showing a blank screen that looks
     // like a hang.
     if ctx.tree.is_empty() {
-        let note = Paragraph::new("No panes. Alt+Enter opens one, Alt+i imports a tmux window.")
+        let note = Paragraph::new("No panes. % opens one, i imports a tmux window.")
             .style(Style::default().fg(Color::DarkGray))
             .centered();
         frame.render_widget(note, Rect::new(body.x, body.y + body.height / 2, body.width, 1));
@@ -79,10 +139,13 @@ pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
         draw_banner(frame, body, *attempts, reason.as_deref(), ctx.theme);
     }
 
-    draw_status_bar(frame, chunks[1], ctx);
+    draw_status_bar(frame, layout.bar, ctx);
 
     if let Some(prompt) = ctx.prompt {
         draw_prompt(frame, full, prompt, ctx.theme);
+    }
+    if let Some(question) = ctx.confirm {
+        draw_confirm(frame, full, question, ctx.theme);
     }
     if ctx.show_help {
         draw_help(frame, full, ctx.theme);
@@ -197,7 +260,7 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
                 Style::default().fg(Color::Gray),
             )),
             Line::from(Span::styled(
-                "Alt+Enter respawns it, Alt+q closes it.",
+                "Enter respawns it, x closes it.",
                 Style::default().fg(Color::DarkGray),
             )),
         ];
@@ -356,13 +419,28 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
     let bar_style = Style::default().bg(theme.bar_bg).fg(theme.bar_fg);
     frame.render_widget(Paragraph::new("").style(bar_style), bar);
 
-    let (label, hints) = match ctx.mode {
-        Mode::Normal => (
-            " TILE ",
-            "Alt+hjkl focus  Alt+Shift+hjkl move  Alt+Enter new  Alt+w/s tab/stack  Alt+r resize  Alt+? help",
+    let p = ctx.prefix_label;
+    let (label, hints) = match (ctx.mode, ctx.sidebar.prefs.view, ctx.sidebar.prefs.visible) {
+        (Mode::Normal, View::Sessions, true) => (
+            " NORMAL ",
+            "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string(),
         ),
-        Mode::Resize => (" RESIZE ", "hjkl grow  Shift+hjkl shrink  Esc done"),
-        Mode::Prefix => (" PREFIX ", "waiting for a tiling key (again to send it through)"),
+        (Mode::Normal, _, _) => (
+            " NORMAL ",
+            "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  x close  t/Tab sidebar  ? help  q quit"
+                .to_string(),
+        ),
+        (Mode::Interactive, _, _) => (
+            " INTERACT ",
+            format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane"),
+        ),
+        (Mode::Resize, _, _) => {
+            (" RESIZE ", "hjkl grow  Shift+hjkl shrink  Esc done".to_string())
+        }
+        (Mode::Prefix, _, _) => (
+            " PREFIX ",
+            format!("d  back to normal    a command key    {p} again sends it through"),
+        ),
     };
     let pill = Rect::new(bar.x, bar.y, (label.len() as u16).min(bar.width), 1);
     frame.render_widget(
@@ -398,6 +476,78 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
     );
 }
 
+fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
+    let theme = ctx.theme;
+    // The divider is a solid column in the status-bar color, the same chrome
+    // ttree's own sidebar uses, glyph and background both so fonts that draw
+    // U+2588 with hairline gaps show no seams.
+    let divider = Rect::new(rect.x + rect.width.saturating_sub(1), rect.y, 1, rect.height);
+    let bar = Style::default().fg(theme.bar_bg).bg(theme.bar_bg);
+    for y in divider.y..divider.y + divider.height {
+        frame.buffer_mut()[(divider.x, y)].set_symbol("█").set_style(bar);
+    }
+
+    let title = match ctx.sidebar.prefs.view {
+        View::Workspace => " Workspace ",
+        View::Sessions => " Sessions ",
+    };
+    let inner_width = rect.width.saturating_sub(1);
+    frame.render_widget(
+        Paragraph::new(truncate(title, inner_width as usize))
+            .style(Style::default().fg(theme.active).add_modifier(Modifier::BOLD)),
+        Rect::new(rect.x, rect.y, inner_width, 1),
+    );
+
+    let area = sidebar_rows_area(rect);
+    frame.render_widget(Clear, area);
+    let visible =
+        ctx.sidebar.rows.iter().enumerate().skip(ctx.sidebar.offset).take(area.height as usize);
+    for (line, (index, row)) in visible.enumerate() {
+        let y = area.y + line as u16;
+        let marker = match (&row.kind, row.expanded) {
+            (RowKind::Container(_), _) | (RowKind::Session(_), true) => "▾ ",
+            (RowKind::Session(_), false) => "▸ ",
+            (RowKind::Leaf(_), _) | (RowKind::Window { .. }, _) => "• ",
+        };
+        let tiled = matches!(row.kind, RowKind::Window { tiled: true, .. });
+        let indent = "  ".repeat(row.depth as usize);
+        let text = format!(" {indent}{marker}{}{}", row.label, if tiled { " ●" } else { "" });
+        let selected = ctx.sidebar.selected == Some(index);
+        let style = if selected {
+            Style::default().bg(theme.selection_bg).fg(theme.active).add_modifier(Modifier::BOLD)
+        } else if row.dim {
+            Style::default().fg(Color::DarkGray)
+        } else if matches!(row.kind, RowKind::Container(_) | RowKind::Session(_)) {
+            Style::default().fg(theme.icon)
+        } else {
+            Style::default()
+        };
+        frame.render_widget(
+            Paragraph::new(truncate(&text, area.width as usize)).style(style),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    }
+}
+
+fn draw_confirm(frame: &mut Frame, area: Rect, question: &str, theme: &Theme) {
+    let text = format!(" {question}  [y/N]");
+    let width = (text.chars().count() as u16 + 2).min(area.width).max(20.min(area.width));
+    let height = 3u16.min(area.height);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(truncate(&text, width.saturating_sub(2) as usize))
+            .style(Style::default().fg(theme.icon))
+            .block(Block::default().borders(Borders::ALL).title(" Confirm ")),
+        rect,
+    );
+}
+
 fn draw_prompt(frame: &mut Frame, area: Rect, prompt: &Prompt, theme: &Theme) {
     let width = 56u16.min(area.width);
     let height = 4u16.min(area.height);
@@ -424,40 +574,69 @@ fn draw_prompt(frame: &mut Frame, area: Rect, prompt: &Prompt, theme: &Theme) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let width = 74u16.min(area.width);
-    let height = (keymap::HELP.len() as u16 + 4).min(area.height);
+    let line = |(keys, what): &(&str, &str)| -> Line<'static> {
+        if keys.is_empty() {
+            Line::from("")
+        } else if what.is_empty() {
+            // A section heading.
+            Line::from(Span::styled(
+                format!(" {keys}"),
+                Style::default().fg(theme.icon).add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    format!("   {keys:<18}"),
+                    Style::default().fg(theme.active).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw((*what).to_string()),
+            ])
+        }
+    };
+
+    // Normal mode is one column and everything else another, side by side
+    // when the terminal is wide enough: stacked, the full help is taller than
+    // a 24-row terminal and its last section would simply be cut off.
+    let split = keymap::HELP.iter().position(|(k, _)| k.is_empty()).unwrap_or(keymap::HELP.len());
+    let (left, right) = keymap::HELP.split_at(split);
+    let right = right.get(1..).unwrap_or(&[]);
+    let two_columns = area.width >= 110;
+
+    let (width, height) = if two_columns {
+        (area.width.min(130), (left.len().max(right.len()) as u16 + 2).min(area.height))
+    } else {
+        (area.width.min(76), (keymap::HELP.len() as u16 + 2).min(area.height))
+    };
     let rect = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     );
-    let lines: Vec<Line> = keymap::HELP
-        .iter()
-        .map(|(keys, what)| {
-            if keys.is_empty() {
-                Line::from("")
-            } else {
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {keys:<22}"),
-                        Style::default().fg(theme.active).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw((*what).to_string()),
-                ])
-            }
-        })
-        .collect();
     frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" ttree-tile ")
-                .border_style(Style::default().fg(theme.active)),
-        ),
-        rect,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" ttree-tile ")
+        .border_style(Style::default().fg(theme.active));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if two_columns {
+        let half = inner.width / 2;
+        frame.render_widget(
+            Paragraph::new(left.iter().map(line).collect::<Vec<_>>()),
+            Rect::new(inner.x, inner.y, half, inner.height),
+        );
+        frame.render_widget(
+            Paragraph::new(right.iter().map(line).collect::<Vec<_>>()),
+            Rect::new(inner.x + half, inner.y, inner.width - half, inner.height),
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(keymap::HELP.iter().map(line).collect::<Vec<_>>()),
+            inner,
+        );
+    }
 }
 
 /// Center `rows` rows vertically inside `area`.
@@ -507,9 +686,27 @@ mod tests {
         (Harness { tree, terms }, a, b)
     }
 
+    /// Draw with the sidebar hidden, which is what the pane-level tests want:
+    /// their coordinates are then plain terminal coordinates.
     fn draw(h: &Harness, area: Rect, mode: Mode, drag: Option<Drag>, help: bool) -> String {
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        draw_with(h, area, mode, drag, help, hidden, &[], None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with(
+        h: &Harness,
+        area: Rect,
+        mode: Mode,
+        drag: Option<Drag>,
+        help: bool,
+        prefs: sidebar::Prefs,
+        rows: &[sidebar::Row],
+        selected: Option<usize>,
+        confirm: Option<&str>,
+    ) -> String {
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
-        let rects = h.tree.layout(body_area(area));
+        let rects = h.tree.layout(body_area(area, &prefs));
         let theme = theme();
         let status = Status::Live;
         let mut fx = Animations::new();
@@ -528,6 +725,9 @@ mod tests {
                     prompt: None,
                     followers: 0,
                     session: "ttree-tile",
+                    sidebar: SidebarCtx { prefs, rows, selected, offset: 0 },
+                    prefix_label: "C-b",
+                    confirm,
                 };
                 render(frame, &ctx, &mut fx);
             })
@@ -549,9 +749,9 @@ mod tests {
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
         assert!(out.contains("left"), "{out}");
         assert!(out.contains("right"), "{out}");
-        // The command bar is on the last row.
+        // The command bar is on the last row, and it starts in normal mode.
         let last = out.lines().last().unwrap();
-        assert!(last.contains("TILE"), "{last}");
+        assert!(last.contains("NORMAL"), "{last}");
     }
 
     #[test]
@@ -612,9 +812,12 @@ mod tests {
     #[test]
     fn the_mode_is_always_visible_in_the_bar() {
         let (h, _a, _b) = harness();
-        for (mode, want) in
-            [(Mode::Normal, "TILE"), (Mode::Resize, "RESIZE"), (Mode::Prefix, "PREFIX")]
-        {
+        for (mode, want) in [
+            (Mode::Normal, "NORMAL"),
+            (Mode::Interactive, "INTERACT"),
+            (Mode::Resize, "RESIZE"),
+            (Mode::Prefix, "PREFIX"),
+        ] {
             let out = draw(&h, Rect::new(0, 0, 80, 24), mode, None, false);
             let last = out.lines().last().unwrap();
             assert!(last.contains(want), "{mode:?} bar was {last}");
@@ -622,11 +825,108 @@ mod tests {
     }
 
     #[test]
+    fn inside_a_pane_the_bar_says_how_to_get_out_with_the_real_prefix() {
+        let (h, _a, _b) = harness();
+        let out = draw(&h, Rect::new(0, 0, 100, 24), Mode::Interactive, None, false);
+        let last = out.lines().last().unwrap();
+        assert!(last.contains("C-b d"), "{last}");
+    }
+
+    fn with_sidebar(
+        h: &Harness,
+        view: sidebar::View,
+        rows: &[sidebar::Row],
+        sel: Option<usize>,
+    ) -> String {
+        let prefs = sidebar::Prefs { visible: true, width: 26, view };
+        draw_with(h, Rect::new(0, 0, 100, 24), Mode::Normal, None, false, prefs, rows, sel, None)
+    }
+
+    #[test]
+    fn the_workspace_sidebar_shows_the_tree_beside_the_panes() {
+        let (h, _a, _b) = harness();
+        let rows = sidebar::workspace_rows(&h.tree);
+        let sel = sidebar::workspace_selected(&h.tree, &rows);
+        let out = with_sidebar(&h, sidebar::View::Workspace, &rows, sel);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with(" Workspace"), "{}", lines[0]);
+        assert!(lines[1].contains("splith (2)"), "{}", lines[1]);
+        assert!(lines[2].contains("• left"), "{}", lines[2]);
+        assert!(lines[3].contains("• right"), "{}", lines[3]);
+        // The divider sits in column 25 and the panes start after it, so
+        // every pane frame is to the right of the sidebar.
+        for line in &lines[..lines.len() - 1] {
+            let col: Vec<char> = line.chars().collect();
+            assert_eq!(col[25], '█', "divider missing in {line:?}");
+            assert!(!col[..25].contains(&'┌'), "a pane frame leaked into the sidebar: {line:?}");
+        }
+        assert_eq!(out.matches('┌').count(), 2, "both panes still drawn:\n{out}");
+    }
+
+    #[test]
+    fn the_sessions_sidebar_marks_tiled_windows() {
+        let (h, _a, _b) = harness();
+        let sessions = sidebar::parse_server(
+            "S$0\u{1f}ttree-tile\nS$1\u{1f}kairos\nW@1\u{1f}$0\u{1f}left\nW@9\u{1f}$1\u{1f}agent",
+        );
+        let tiled: std::collections::HashSet<String> = ["@1".to_string()].into();
+        let rows = sidebar::session_rows(&sessions, "ttree-tile", &tiled, &Default::default());
+        let out = with_sidebar(&h, sidebar::View::Sessions, &rows, Some(3));
+        assert!(out.lines().next().unwrap().starts_with(" Sessions"));
+        assert!(out.contains("@1 left ●"), "{out}");
+        assert!(out.contains("@9 agent"), "{out}");
+        assert!(!out.contains("@9 agent ●"), "an untiled window is not marked: {out}");
+        // The bar explains what the keys mean in this view.
+        assert!(out.lines().last().unwrap().contains("Enter import"));
+    }
+
+    #[test]
+    fn a_hidden_sidebar_gives_the_panes_the_whole_width() {
+        let (h, a, _b) = harness();
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        assert_eq!(body_area(Rect::new(0, 0, 100, 24), &hidden), Rect::new(0, 0, 100, 23));
+        let rects = h.tree.layout(body_area(Rect::new(0, 0, 100, 24), &hidden));
+        assert_eq!(rects[a].x, 0);
+    }
+
+    #[test]
+    fn a_terminal_too_narrow_for_both_drops_the_sidebar() {
+        let prefs = sidebar::Prefs::default();
+        let a = areas(Rect::new(0, 0, 30, 20), &prefs);
+        assert!(a.sidebar.is_none(), "panes need the columns more than the tree does");
+        assert_eq!(a.body.width, 30);
+    }
+
+    #[test]
+    fn closing_asks_in_a_popup() {
+        let (h, _a, _b) = harness();
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let out = draw_with(
+            &h,
+            Rect::new(0, 0, 100, 24),
+            Mode::Normal,
+            None,
+            false,
+            hidden,
+            &[],
+            None,
+            Some("Close left? This stops what is running in it."),
+        );
+        assert!(out.contains("Confirm"), "{out}");
+        assert!(out.contains("[y/N]"), "{out}");
+    }
+
+    #[test]
     fn help_lists_the_bindings() {
         let (h, _a, _b) = harness();
+        // On a wide terminal everything fits, in two columns.
+        let out = draw(&h, Rect::new(0, 0, 120, 30), Mode::Normal, None, true);
+        assert!(out.contains("focus left"), "{out}");
+        assert!(out.contains("back to normal mode"), "{out}");
+        assert!(out.contains("re-parent"), "{out}");
+        // On a small one the most-used section still shows first.
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, true);
         assert!(out.contains("focus left"), "{out}");
-        assert!(out.contains("re-parent"), "{out}");
     }
 
     #[test]
