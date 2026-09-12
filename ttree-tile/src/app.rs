@@ -272,6 +272,9 @@ struct UiState {
     collapsed: HashSet<String>,
     sidebar_offset: usize,
     dragging_divider: bool,
+    /// Where on the edge the drag started, relative to the divider, so the
+    /// edge follows the pointer without jumping a column on the first move.
+    divider_grab: i32,
     followers: usize,
     quit: bool,
     /// Panes to snapshot from the last drawn frame before the next draw.
@@ -315,6 +318,7 @@ impl UiState {
             collapsed: HashSet::new(),
             sidebar_offset: 0,
             dragging_divider: false,
+            divider_grab: 0,
             freeze: Vec::new(),
             followers: 0,
             quit: false,
@@ -492,26 +496,14 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         Command::Close => {
             let Some(id) = ws.tree().focused_leaf() else { return };
             let Some(leaf) = ws.tree().leaf(id) else { return };
-            if leaf.is_dead() {
-                // Nothing is running in a dead pane, so there is nothing to
-                // lose and nothing to ask about.
-                ws.request(Action::CloseNode(id));
-            } else {
-                let name =
-                    if leaf.title.is_empty() { leaf.window.clone() } else { leaf.title.clone() };
-                ui.confirm = Some((
-                    format!("Close {name}? This stops what is running in it."),
-                    Action::CloseNode(id),
-                ));
-            }
+            let name = if leaf.title.is_empty() { leaf.window.clone() } else { leaf.title.clone() };
+            ui.confirm = Some((
+                format!("Close {name}? This stops what is running in it."),
+                Action::CloseNode(id),
+            ));
         }
         Command::EnterInteractive => {
-            let Some(id) = ws.tree().focused_leaf() else { return };
-            if ws.tree().leaf(id).map(|l| l.is_dead()).unwrap_or(false) {
-                // A dead pane has nothing to type into; its placeholder offers
-                // Enter as the way to bring it back.
-                ws.request(Action::Respawn(id));
-            } else {
+            if ws.tree().focused_leaf().is_some() {
                 ui.mode = Mode::Interactive;
             }
         }
@@ -714,30 +706,46 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
     if ui.dragging_divider {
         match m.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
-                ui.sidebar.width = m.column.saturating_add(1).max(sidebar::MIN_WIDTH);
+                let divider = (m.column as i32 - ui.divider_grab).max(0);
+                ui.sidebar.width = (divider as u16).saturating_add(1).max(sidebar::MIN_WIDTH);
                 ui.dirty = true;
             }
-            MouseEventKind::Up(MouseButton::Left) => ui.dragging_divider = false,
+            MouseEventKind::Up(MouseButton::Left) => {
+                // The panes reflow now, once, rather than on every step.
+                ui.dragging_divider = false;
+                for id in ws.tree().leaves() {
+                    ui.fx.thaw(id);
+                }
+                ui.freeze.clear();
+                ui.dirty = true;
+            }
             _ => {}
         }
         return true;
     }
     let Some(rect) = ui.areas.sidebar else { return false };
     let divider = rect.x + rect.width.saturating_sub(1);
-    let inside = m.column >= rect.x
-        && m.column < rect.x + rect.width
-        && m.row >= rect.y
-        && m.row < rect.y + rect.height;
-    if !inside {
-        return false;
-    }
-    ui.dirty = true;
-    if m.column == divider {
-        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-            ui.dragging_divider = true;
-        }
+    let in_rows = m.row >= rect.y && m.row < rect.y + rect.height;
+    // The divider is one column and the first pane's border sits right against
+    // it, so aiming at "the edge" lands on either. Both grab the divider, as
+    // ttree's own separator allows a column either side: otherwise a slightly
+    // off click grabs the pane's frame and starts moving the pane instead.
+    let on_edge = in_rows && m.column.abs_diff(divider) <= 1;
+    if on_edge && matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+        ui.dragging_divider = true;
+        ui.divider_grab = m.column as i32 - divider as i32;
+        // Every pane changes width with the sidebar, so all of them show
+        // frozen frames until the drag ends, exactly as a border drag does.
+        ui.freeze = ws.tree().leaves();
+        ui.dirty = true;
         return true;
     }
+    let inside = in_rows && m.column >= rect.x && m.column < divider.saturating_sub(1);
+    if !inside {
+        // Other events on the edge column belong to nothing; elsewhere, not ours.
+        return on_edge;
+    }
+    ui.dirty = true;
 
     let rows = sidebar_rows(ws, ui);
     let area = crate::render::sidebar_rows_area(rect);
@@ -1034,21 +1042,19 @@ async fn run_server(
     .await?;
     engine.notifications.set_wake(wake.clone());
 
-    // Put the session's window-size option back even if we panic.
+    // Put the session's options and window sizes back even if we panic.
     {
         let session_id = engine.session.id.clone();
-        let previous = engine.session.previous_window_size.clone();
+        let window_size = engine.session.previous_window_size.clone();
+        let detach = engine.session.previous_detach_on_destroy.clone();
         let sock = socket.clone();
         install_panic_hook(Arc::new(move || {
-            let mut cmd = sock.std_command();
-            match &previous {
-                Some(v) => cmd.args(["set-option", "-t", &session_id, "window-size", v]),
-                None => cmd.args(["set-option", "-u", "-t", &session_id, "window-size"]),
-            };
-            let _ = cmd
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            crate::tmux_tile::restore_blocking(
+                &sock,
+                &session_id,
+                window_size.as_deref(),
+                detach.as_deref(),
+            );
         }));
     }
 
@@ -1079,9 +1085,20 @@ async fn run_server(
             ui.server_stale = true;
         }
         ws.engine.refresh_windows().await;
+        // Panes whose process exited are already gone from the tree; their
+        // rects are still in the last layout, which is what the dissolve needs.
+        for id in ws.engine.take_closed() {
+            if let Some(rect) = ui.rects.get(id).copied() {
+                ui.fx.closed(rect);
+            }
+            ui.dirty = true;
+        }
         if matches!(ws.engine.status, Status::Reconnecting { .. }) {
             ws.engine.tick_reconnect().await;
             ui.dirty = true;
+        }
+        if ws.engine.ended.is_some() {
+            break;
         }
 
         let mut structural = false;
@@ -1142,7 +1159,9 @@ async fn run_server(
         ws.engine.set_sidebar(ui.sidebar);
         let sizing_area = authority.and_then(|id| registry.area_of(id)).unwrap_or(ui.areas.body);
         ws.engine.compute_layout(sizing_area);
-        if ui.drag.is_none() {
+        // Mid-drag, of a border or of the sidebar's edge, tmux hears nothing:
+        // the panes show frozen frames and get one resize when it ends.
+        if ui.drag.is_none() && !ui.dragging_divider {
             let _ = ws.engine.push_sizes();
         }
         ui.rects.clear();
@@ -1189,6 +1208,10 @@ async fn run_server(
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
     ws.engine.shutdown();
     drop(guard);
+    if let Some(why) = &ws.engine.ended {
+        // Said after the terminal is restored, so it stays on screen.
+        println!("ttree-tile: {why}. The layout is saved; run ttree-tile to start again.");
+    }
     Ok(())
 }
 
@@ -1893,19 +1916,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_pane_closes_without_asking_and_enter_respawns_it() {
-        let (mut ws, mut ui, _a, b) = two_panes();
-        ws.tree.leaf_mut(b).unwrap().dead = Some("the window closed".into());
-        press(&mut ws, &mut ui, KeyCode::Enter);
-        assert_eq!(ws.asked, vec![Action::Respawn(b)]);
-        assert_eq!(ui.mode, Mode::Normal, "there is nothing to type into");
-        ws.asked.clear();
-        press(&mut ws, &mut ui, KeyCode::Char('x'));
-        assert!(ui.confirm.is_none(), "nothing is running, so nothing to confirm");
-        assert_eq!(ws.asked, vec![Action::CloseNode(b)]);
-    }
-
-    #[test]
     fn q_quits_from_normal_mode_but_is_typed_inside_a_pane() {
         let (mut ws, mut ui, _a, b) = two_panes();
         ui.mode = Mode::Interactive;
@@ -2044,6 +2054,56 @@ mod tests {
         // first pane on row 2.
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 5, 2));
         assert_eq!(ws.asked, vec![Action::FocusNode(a)]);
+    }
+
+    #[test]
+    fn the_edge_can_be_grabbed_from_either_side_of_the_divider() {
+        // The divider is column 29 and the first pane's frame is column 30. A
+        // press on either, or on the column just inside the sidebar, resizes
+        // the sidebar instead of starting to drag the pane by its frame.
+        for column in [28u16, 29, 30] {
+            let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+            on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), column, 10));
+            assert!(ui.dragging_divider, "column {column} should grab the edge");
+            assert!(ui.drag.is_none(), "column {column} started a pane drag instead");
+            assert!(ws.asked.is_empty(), "column {column} touched a pane: {:?}", ws.asked);
+        }
+        // Further into the pane, its frame is still its own drag handle.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 40, 0));
+        assert!(!ui.dragging_divider);
+        assert!(matches!(ui.drag, Some(Drag::Pane { .. })));
+    }
+
+    #[test]
+    fn the_edge_moves_by_exactly_as_far_as_the_pointer_did() {
+        // Grabbed a column right of the divider and dragged ten columns: the
+        // sidebar grows by ten, not eleven.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 30, 10));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 40, 10));
+        assert_eq!(ui.sidebar.width, 40);
+        // And from a column left of it.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 28, 10));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 38, 10));
+        assert_eq!(ui.sidebar.width, 40);
+    }
+
+    #[test]
+    fn dragging_the_sidebar_edge_freezes_the_panes_until_release() {
+        let (mut ws, mut ui, a, b) = with_sidebar(shown(View::Workspace));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 29, 10));
+        let mut frozen = ui.freeze.clone();
+        frozen.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(frozen, both, "every pane changes width, so every pane freezes");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+        assert!(ui.dragging_divider);
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 20, 10));
+        assert!(!ui.dragging_divider);
+        assert!(ui.freeze.is_empty());
     }
 
     #[test]

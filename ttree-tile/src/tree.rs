@@ -143,10 +143,6 @@ pub struct Leaf {
     /// What to run when respawning this leaf from a saved layout. `None` means
     /// the user's shell.
     pub command: Option<String>,
-    /// Set when the tmux window went away out of band: the leaf stays on screen
-    /// as a placeholder carrying this message until the user respawns or closes
-    /// it.
-    pub dead: Option<String>,
     /// How many panes the backing tmux window holds. More than one means
     /// someone split it with plain tmux; only the active pane is composited,
     /// and the chrome says so rather than silently showing part of a window.
@@ -174,10 +170,6 @@ impl Leaf {
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
-    }
-
-    pub fn is_dead(&self) -> bool {
-        self.dead.is_some()
     }
 }
 

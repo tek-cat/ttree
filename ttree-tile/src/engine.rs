@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ttree_core::control_mode::{ControlClient, Notification};
-use ttree_core::tmux_socket::TmuxSocket;
+use ttree_core::tmux_socket::{self, TmuxSocket};
 
 use crate::persist;
 use crate::sidebar;
@@ -68,7 +68,6 @@ pub enum Action {
         target: NodeId,
         layout: Layout,
     },
-    Respawn(NodeId),
     /// Pull an existing window from elsewhere on the same tmux server in.
     Import(String),
     /// Bytes for the focused leaf's pane.
@@ -154,6 +153,10 @@ pub struct Engine {
     /// Set when tmux told us a window's pane set changed, so the next tick
     /// re-reads the window list instead of guessing.
     windows_stale: bool,
+    /// Panes that closed on their own, waiting for the view to animate them.
+    closed: Vec<NodeId>,
+    /// Set when the workspace itself is gone, with why. The view exits.
+    pub ended: Option<String>,
 }
 
 impl Engine {
@@ -203,6 +206,8 @@ impl Engine {
             retry_at: None,
             message: None,
             windows_stale: false,
+            closed: Vec::new(),
+            ended: None,
         };
 
         // Adopt what is alive, then bring back what is not.
@@ -247,7 +252,6 @@ impl Engine {
             if leaf.title.is_empty() {
                 leaf.title = info.name.clone();
             }
-            leaf.dead = None;
         }
         // Prefer the size tmux says the window has: this leaf may not have
         // been laid out yet, and a parser at the wrong width would wrap
@@ -270,52 +274,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether we last saw this window alive. A leaf marked dead has its window
-    /// id cleared, so a non-empty id means tmux still had it at the last
-    /// refresh.
-    fn window_is_live(&self, window: &str) -> bool {
-        self.tree
-            .leaf_by_window(window)
-            .and_then(|id| self.tree.leaf(id))
-            .map(|l| !l.is_dead())
-            .unwrap_or(false)
-    }
-
     async fn new_window(&self, command: Option<&str>) -> Result<(String, String)> {
         let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
         tmux_tile::new_window(ctl, &self.session.id, command).await
     }
 
-    /// Bring a leaf whose process died back to life, reusing its saved command.
-    ///
-    /// Two cases, because tmux distinguishes them: the window may still exist
-    /// with a dead process in it (`remain-on-exit`), in which case respawning
-    /// in place keeps the window id and its position in the session; or the
-    /// window is gone entirely and a new one has to be created.
+    /// Give a leaf from a saved layout, whose window no longer exists, a new
+    /// window running its saved command. This is how a restored layout comes
+    /// back after tmux itself went away.
     pub async fn respawn(&mut self, id: NodeId) -> Result<()> {
         let command = self.tree.leaf(id).and_then(|l| l.command.clone());
-        let existing = self
-            .tree
-            .leaf(id)
-            .map(|l| l.window.clone())
-            .filter(|w| !w.is_empty() && self.window_is_live(w));
-        if let Some(window) = existing {
-            let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
-            ctl.send(tmux_tile::respawn_cmd(&window, command.as_deref()))?;
-            if let Some(leaf) = self.tree.leaf_mut(id) {
-                leaf.dead = None;
-                leaf.rect = Rect::default();
-            }
-            self.windows_stale = true;
-            self.layout_unsaved = Some(Instant::now());
-            return Ok(());
-        }
         let (window, pane) = self.new_window(command.as_deref()).await?;
         let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
         if let Some(leaf) = self.tree.leaf_mut(id) {
             leaf.window = window;
             leaf.pane = pane.clone();
-            leaf.dead = None;
             leaf.rect = Rect::default(); // force a resize on the next pass
         }
         self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
@@ -385,7 +358,6 @@ impl Engine {
                 self.tree.reparent_into_group(id, target, layout);
                 self.layout_unsaved = Some(Instant::now());
             }
-            Action::Respawn(id) => self.respawn(id).await?,
             Action::Import(window) => {
                 let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
                 let info = tmux_tile::import_window(ctl, &self.session.id, &window).await?;
@@ -439,7 +411,7 @@ impl Engine {
             return;
         }
         let Some(leaf) = self.tree.leaf(node) else { return };
-        if leaf.pane.is_empty() || leaf.is_dead() {
+        if leaf.pane.is_empty() {
             return;
         }
         if let Some(ctl) = &self.ctl {
@@ -477,7 +449,7 @@ impl Engine {
         let mut sent = 0;
         for id in changed {
             let Some(leaf) = self.tree.leaf(id) else { continue };
-            if leaf.window.is_empty() || leaf.is_dead() {
+            if leaf.window.is_empty() {
                 continue;
             }
             let inner = content_rect(leaf.rect);
@@ -517,12 +489,13 @@ impl Engine {
     pub fn handle_notification(&mut self, note: Notification) {
         match note {
             Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
-                // Not proof the window is gone: moving a window out of a
-                // session that then dies (exactly what importing does) sends
-                // `%unlinked-window-close` for a window that is alive and now
-                // ours. Re-read the window list and let what tmux actually has
-                // decide; `refresh_windows` marks a leaf dead only if its
-                // window really is missing.
+                // This is how a pane whose process exited is announced, but it
+                // is not proof by itself: moving a window out of a session that
+                // then dies (exactly what importing does) sends the same
+                // notification for a window that is alive and now ours. Re-read
+                // the window list and let what tmux actually has decide;
+                // `refresh_windows` closes a pane only if its window really is
+                // gone.
                 if self.tree.leaf_by_window(&window).is_some() {
                     self.windows_stale = true;
                 }
@@ -562,10 +535,14 @@ impl Engine {
                     self.windows_stale = true;
                 }
             }
-            Notification::Exit { reason } => {
-                self.status = Status::Reconnecting { attempts: 0, reason };
-                self.ctl = None;
-                self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+            Notification::Exit { reason } => self.connection_ended(reason),
+            // Moved onto another session: ours is gone, and the control client
+            // is now attached to somebody else's. `detach-on-destroy` should
+            // prevent this, but a config that overrides it later must not leave
+            // ttree-tile streaming one of the user's own sessions, so drop the
+            // connection the moment it happens.
+            Notification::SessionChanged { session, .. } if session != self.session.id => {
+                self.connection_ended(Some("the session changed".into()))
             }
             // Output never arrives here: it goes straight into the leaf's
             // screen from the control client's reader task.
@@ -579,21 +556,35 @@ impl Engine {
         }
     }
 
-    fn mark_dead(&mut self, id: NodeId, why: &str) {
-        let pane = self.tree.leaf(id).map(|l| l.pane.clone()).unwrap_or_default();
-        if let Some(leaf) = self.tree.leaf_mut(id) {
-            leaf.dead = Some(why.to_string());
-            leaf.window.clear();
-            leaf.pane.clear();
+    fn connection_ended(&mut self, reason: Option<String>) {
+        self.status = Status::Reconnecting { attempts: 0, reason };
+        self.ctl = None;
+        // Check straight away: most of the time the session is simply gone
+        // and there is nothing to wait for.
+        self.retry_at = Some(Instant::now());
+    }
+
+    /// A pane's window is gone, so the pane goes too: its process exited, or
+    /// someone killed the window. Nothing is killed here, since tmux already
+    /// did that; the pane is removed from the tree and its screen dropped.
+    fn close_gone(&mut self, id: NodeId) {
+        for leaf in self.tree.close(id) {
+            if !leaf.pane.is_empty() {
+                self.terms.remove(&leaf.pane);
+            }
         }
-        if !pane.is_empty() {
-            self.terms.remove(&pane);
-        }
-        self.tree.mark_dirty(id);
+        self.closed.push(id);
+        self.layout_unsaved = Some(Instant::now());
+    }
+
+    /// Panes that closed themselves since the last call, for the view to
+    /// animate. Their rects are still in the view's last layout.
+    pub fn take_closed(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.closed)
     }
 
     /// Re-read the window list when tmux told us it changed, adopting anything
-    /// new and marking anything gone.
+    /// new and closing anything gone.
     pub async fn refresh_windows(&mut self) {
         if !self.windows_stale {
             return;
@@ -632,26 +623,42 @@ impl Engine {
                 }
             }
         }
-        // Leaves whose window is no longer listed are dead, even if we somehow
-        // missed the %window-close for them.
+        // Leaves whose window is no longer listed close, even if we somehow
+        // missed the notification for them.
         for id in self.tree.leaves() {
             let window = self.tree.leaf(id).map(|l| l.window.clone()).unwrap_or_default();
             if window.is_empty() {
                 continue;
             }
             if !live.iter().any(|w| w.window == window) {
-                self.mark_dead(id, "the window closed");
+                self.close_gone(id);
             }
         }
     }
 
-    /// Retry the control connection after it dropped. Backs off up to a few
-    /// seconds so a dead tmux server does not become a spin loop.
+    /// Decide what a dropped control connection means, and reconnect if it is
+    /// worth reconnecting.
+    ///
+    /// The control stream looks the same however the connection ended, so the
+    /// question is put to tmux instead: if the session still exists, the
+    /// connection merely dropped and reattaching is right. If it does not, the
+    /// workspace is over (its last pane exited, it was killed, or tmux itself
+    /// went away) and ttree-tile ends with it rather than conjuring a fresh
+    /// shell nobody asked for. The saved layout still brings the panes back on
+    /// the next start.
     pub async fn tick_reconnect(&mut self) {
         let Status::Reconnecting { attempts, reason } = self.status.clone() else { return };
         match self.retry_at {
             Some(at) if at > Instant::now() => return,
             _ => {}
+        }
+        if !tmux_tile::session_exists(&self.socket, &self.session.id).await {
+            self.ended = Some(if tmux_socket::server_running(&self.socket).await {
+                format!("the tmux session {} ended", self.session.name)
+            } else {
+                "tmux exited".to_string()
+            });
+            return;
         }
         let content = content_rect(self.area);
         let attempt = attempts.saturating_add(1);
@@ -668,7 +675,14 @@ impl Engine {
 
         match reconnected {
             Some((session, ctl, notes)) => {
-                self.session = session;
+                // Same session, set up again: keep the values from before
+                // ttree-tile first touched it, not the ones it set itself, or
+                // exiting would "restore" them to ours.
+                self.session = Session {
+                    previous_window_size: self.session.previous_window_size.take(),
+                    previous_detach_on_destroy: self.session.previous_detach_on_destroy.take(),
+                    ..session
+                };
                 self.ctl = Some(ctl);
                 forward_notifications(notes, self.notifications.clone());
                 self.status = Status::Live;
@@ -681,17 +695,8 @@ impl Engine {
                         leaf.rect = Rect::default();
                     }
                 }
+                // Anything that closed while disconnected closes here too.
                 self.refresh_windows().await;
-                // Windows that did not survive come back from the layout.
-                let ids: Vec<NodeId> = self
-                    .tree
-                    .leaves()
-                    .into_iter()
-                    .filter(|id| self.tree.leaf(*id).map(|l| l.window.is_empty()).unwrap_or(false))
-                    .collect();
-                for id in ids {
-                    let _ = self.respawn(id).await;
-                }
                 self.note("reconnected to tmux".to_string());
             }
             None => {
@@ -742,7 +747,8 @@ impl Engine {
         }
     }
 
-    /// Put the session's `window-size` back and save the layout: the exit path.
+    /// Save the layout and put the session's options and window sizes back:
+    /// the exit path.
     pub fn shutdown(&mut self) {
         self.save_layout_now();
         self.session.restore_blocking(&self.socket);

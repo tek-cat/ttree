@@ -98,16 +98,6 @@ pub fn resume_cmd(pane: &str) -> String {
     format!("refresh-client -A {}", quote(&format!("{pane}:continue")))
 }
 
-/// Respawn a leaf whose process exited, reusing its window.
-pub fn respawn_cmd(window: &str, command: Option<&str>) -> String {
-    let mut cmd = format!("respawn-window -k -t {}", quote(window));
-    if let Some(c) = command {
-        cmd.push(' ');
-        cmd.push_str(&quote(c));
-    }
-    cmd
-}
-
 const FIELD: char = '\u{001f}';
 
 /// Field-separated `list-windows`, matching the separator convention
@@ -162,7 +152,17 @@ pub struct Session {
     pub id: String,
     pub name: String,
     pub previous_window_size: Option<String>,
+    pub previous_detach_on_destroy: Option<String>,
     pub created: bool,
+}
+
+/// Read one session option's own value, `None` when it is inherited.
+async fn session_option(socket: &TmuxSocket, id: &str, name: &str) -> Option<String> {
+    tmux_socket::run(socket, &["show-options", "-t", id, "-v", name])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 impl Session {
@@ -207,34 +207,95 @@ impl Session {
 
         // Only this session is touched: the user's other sessions keep whatever
         // window-size they had, which is the isolation the spec asks for.
-        let previous = tmux_socket::run(socket, &["show-options", "-t", &id, "-v", "window-size"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let previous = session_option(socket, &id, "window-size").await;
         tmux_socket::run(socket, &["set-option", "-t", &id, "window-size", "manual"])
             .await
             .context("setting window-size manual on the tiling session")?;
 
-        Ok(Session { id, name: name.to_string(), previous_window_size: previous, created })
+        // When this session's last window closes, a client attached to it is
+        // normally switched to some other session on the server. For the
+        // control client that would mean silently attaching to one of the
+        // user's own sessions. `detach-on-destroy on` makes tmux end the
+        // connection instead, which is what lets ttree-tile notice the
+        // workspace is gone.
+        let previous_detach = session_option(socket, &id, "detach-on-destroy").await;
+        tmux_socket::run(socket, &["set-option", "-t", &id, "detach-on-destroy", "on"])
+            .await
+            .context("setting detach-on-destroy on the tiling session")?;
+
+        Ok(Session {
+            id,
+            name: name.to_string(),
+            previous_window_size: previous,
+            previous_detach_on_destroy: previous_detach,
+            created,
+        })
     }
 
-    /// Put `window-size` back the way it was. Best effort: this runs on the way
+    /// Put the session back the way it was. Best effort: this runs on the way
     /// out, including from the panic hook, and a failure here must never
     /// replace the real error.
     pub fn restore_blocking(&self, socket: &TmuxSocket) {
-        let mut cmd = socket.std_command();
-        match &self.previous_window_size {
-            Some(v) => {
-                cmd.args(["set-option", "-t", &self.id, "window-size", v]);
-            }
-            None => {
-                cmd.args(["set-option", "-u", "-t", &self.id, "window-size"]);
-            }
-        }
-        let _ =
-            cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        restore_blocking(
+            socket,
+            &self.id,
+            self.previous_window_size.as_deref(),
+            self.previous_detach_on_destroy.as_deref(),
+        );
     }
+}
+
+/// The restore itself, callable from the panic hook, which cannot hold a
+/// `Session`.
+///
+/// Restoring `window-size` alone is not enough: tmux re-fits only the window a
+/// client is looking at, and every other window keeps the size ttree-tile gave
+/// it until something forces a recalculation. `resize-window -A` does that for
+/// each window, so a plain `tmux attach` afterwards sees normally sized windows
+/// rather than ones stuck at a tiled pane's dimensions.
+pub fn restore_blocking(
+    socket: &TmuxSocket,
+    session: &str,
+    window_size: Option<&str>,
+    detach_on_destroy: Option<&str>,
+) {
+    let run = |args: &[&str]| {
+        let _ = socket
+            .std_command()
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    // Windows first, options second: `resize-window` sets `window-size manual`
+    // as a side effect, so re-fitting after restoring the option would undo
+    // the restore. Listed here rather than passed in, so the panic hook re-fits
+    // whatever windows exist at the moment of the crash.
+    let listed = socket
+        .std_command()
+        .args(["list-windows", "-t", session, "-F", "#{window_id}"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(out) = listed {
+        for window in String::from_utf8_lossy(&out.stdout).lines() {
+            run(&["resize-window", "-A", "-t", window.trim()]);
+        }
+    }
+    match window_size {
+        Some(v) => run(&["set-option", "-t", session, "window-size", v]),
+        None => run(&["set-option", "-u", "-t", session, "window-size"]),
+    }
+    match detach_on_destroy {
+        Some(v) => run(&["set-option", "-t", session, "detach-on-destroy", v]),
+        None => run(&["set-option", "-u", "-t", session, "detach-on-destroy"]),
+    }
+}
+
+/// Whether a session still exists on the server. `false` as well when the server
+/// itself is gone, which for ttree-tile means the same thing: the workspace
+/// ended.
+pub async fn session_exists(socket: &TmuxSocket, session: &str) -> bool {
+    tmux_socket::run(socket, &["has-session", "-t", session]).await.is_ok()
 }
 
 /// Read the session's current windows through the control connection.
@@ -383,9 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn respawn_and_resume_have_their_tmux_spellings() {
-        assert_eq!(respawn_cmd("@2", None), "respawn-window -k -t @2");
-        assert_eq!(respawn_cmd("@2", Some("sh -c ls")), "respawn-window -k -t @2 'sh -c ls'");
+    fn resume_has_its_tmux_spelling() {
         assert_eq!(resume_cmd("%4"), "refresh-client -A %4:continue");
     }
 }

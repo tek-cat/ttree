@@ -400,6 +400,18 @@ The sessions view is the only thing in ttree-tile that polls, every few seconds
 and only while it is on screen, so the idle-CPU guarantee for the default view
 is unchanged.
 
+Two parts of the error-handling section changed with use as well. A pane whose
+window disappears no longer stays as a "dead pane" placeholder offering respawn:
+it closes, the way a tmux window does when its process exits, and ttree-tile
+exits when the last one goes. And a dropped control connection is reattached
+only when the session still exists. Otherwise the workspace has ended (the
+control stream cannot tell a killed server from a last shell exiting), and the
+saved layout brings the panes back on the next start instead of in-process.
+Two tmux behaviors surfaced along the way: a client whose session is destroyed
+is moved onto another session unless `detach-on-destroy` is on, and
+`resize-window` silently sets `window-size manual`, so restoring on exit has to
+re-fit windows before putting options back.
+
 ### Testing
 
 Three layers, described in `CLAUDE.md`: pure unit tests for the tree, layout,

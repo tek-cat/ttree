@@ -212,8 +212,8 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         Style::default().fg(Color::DarkGray)
     };
 
-    // The title carries the facts that change how the pane behaves: a dead
-    // process, extra tmux panes inside the window, flow control kicking in.
+    // The title carries the facts that change how the pane behaves: extra tmux
+    // panes inside the window, flow control kicking in.
     let mut title = String::new();
     title.push(' ');
     if leaf.title.is_empty() {
@@ -223,9 +223,6 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     }
     if leaf.panes > 1 {
         title.push_str(&format!(" [{} tmux panes]", leaf.panes));
-    }
-    if leaf.is_dead() {
-        title.push_str(" [dead]");
     }
     if ctx
         .terms
@@ -252,22 +249,6 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         return;
     }
     let content = content_rect(rect);
-
-    if let Some(reason) = &leaf.dead {
-        let text = vec![
-            Line::from(Span::styled(
-                format!("This pane's window is gone ({reason}).",),
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(Span::styled(
-                "Enter respawns it, x closes it.",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-        frame.render_widget(Clear, content);
-        frame.render_widget(Paragraph::new(text).centered(), centered_rows(content, 2));
-        return;
-    }
 
     // A frozen snapshot stands in while a drag is moving this pane around:
     // the live PTY is deliberately not being resized per frame, so its screen
@@ -352,10 +333,28 @@ fn draw_stack_titles(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
             Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg)
         };
         let marker = if selected { "▾" } else { "▸" };
-        let label = format!(" {marker} {} ", node_label(ctx.tree, child));
+        let indent = "  ".repeat(group_depth(ctx.tree, id));
+        let label = format!(" {indent}{marker} {} ", node_label(ctx.tree, child));
         frame
             .render_widget(Paragraph::new(truncate(&label, row.width as usize)).style(style), *row);
     }
+}
+
+/// How many tabbed or stacked containers enclose this one.
+///
+/// A stack nested in a stack draws its title rows directly under its parent's,
+/// in the same columns, so without an indent the two lists read as one. Only
+/// grouping containers count: a split already shows its nesting as geometry.
+fn group_depth(tree: &Tree, id: NodeId) -> usize {
+    let mut depth = 0;
+    let mut cur = tree.parent(id);
+    while let Some(node) = cur {
+        if tree.container(node).map(|c| c.layout.is_group()).unwrap_or(false) {
+            depth += 1;
+        }
+        cur = tree.parent(node);
+    }
+    depth
 }
 
 /// A short name for a node: a leaf's title, or what a container holds.
@@ -639,12 +638,6 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     }
 }
 
-/// Center `rows` rows vertically inside `area`.
-fn centered_rows(area: Rect, rows: u16) -> Rect {
-    let rows = rows.min(area.height);
-    Rect::new(area.x, area.y + area.height.saturating_sub(rows) / 2, area.width, rows)
-}
-
 /// Cut a label to fit, on a character boundary, with an ellipsis when it had to
 /// lose something.
 fn truncate(s: &str, width: usize) -> String {
@@ -764,13 +757,47 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_pane_explains_itself_instead_of_going_blank() {
-        let (mut h, a, _b) = harness();
-        h.tree.leaf_mut(a).unwrap().dead = Some("the window closed".into());
+    fn a_stack_nested_in_a_stack_is_indented_under_its_parent() {
+        // A stacked root holding `left` and a stacked container of
+        // `right` and `deep`, with `deep` focused so both lists are drawn.
+        let (mut h, a, b) = harness();
+        h.tree.retype(a, Layout::Stacked);
+        let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("deep")).unwrap();
+        h.terms.ensure("%3", 5, 20);
+        h.tree.retype(c, Layout::Stacked);
+        h.tree.focus(c);
+        assert_ne!(
+            h.tree.parent(c),
+            Some(h.tree.root),
+            "the inner stack must be its own container"
+        );
+
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
-        assert!(out.contains("gone"), "{out}");
-        assert!(out.contains("respawns"), "{out}");
-        assert!(out.contains("dead"), "the title should say so too: {out}");
+        let marker_column = |needle: &str| -> usize {
+            let line = out
+                .lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{out}"));
+            line.chars().position(|ch| ch == '▾' || ch == '▸').unwrap()
+        };
+        // The outer rows start at the edge; the nested rows sit two columns in,
+        // so the two lists no longer read as one.
+        assert_eq!(marker_column("left"), 1, "{out}");
+        assert_eq!(marker_column("stacked (2)"), 1, "{out}");
+        assert_eq!(marker_column("right"), 3, "{out}");
+        assert_eq!(marker_column("deep"), 3, "{out}");
+    }
+
+    #[test]
+    fn the_indent_counts_groups_not_splits() {
+        let (mut h, a, b) = harness();
+        let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3")).unwrap();
+        h.tree.retype(c, Layout::Stacked);
+        // A stack inside a plain split is not nested in any group.
+        assert_eq!(group_depth(&h.tree, h.tree.parent(c).unwrap()), 0);
+        assert_eq!(group_depth(&h.tree, h.tree.root), 0);
+        h.tree.retype(a, Layout::Tabbed);
+        assert_eq!(group_depth(&h.tree, h.tree.parent(c).unwrap()), 1);
     }
 
     #[test]

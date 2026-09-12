@@ -134,10 +134,21 @@ directly by tests.
   Because commands are plain letters, the destructive one (`x`, close) asks
   first, and the harmless one (`q`, quit) does not: quitting leaves every pane
   running in tmux.
-- **tmux close notifications are hints, not facts.** Importing a window whose
-  session then dies produces `%unlinked-window-close` for a window that is
-  alive and now ours, so the engine re-reads the window list rather than
-  marking a leaf dead on the notification alone.
+- **Panes close with their process, and the workspace ends with its session.**
+  A shell exiting arrives as `%unlinked-window-close`, but so does a window
+  that was just imported (its old session died), so a close notification only
+  triggers a re-read of the window list; a pane closes when its window is
+  really gone.
+- **`%exit` looks the same however the connection ended**, so after one the
+  engine asks tmux whether its session still exists: yes means reattach, no
+  means the workspace is over (last pane exited, session killed, or tmux died)
+  and ttree-tile exits. The saved layout respawns panes on the next start.
+  `detach-on-destroy on` is set on the session because otherwise tmux moves a
+  client whose session died onto another session, which would have been one of
+  the user's own.
+- **Restore order matters.** `resize-window` sets `window-size manual` as a
+  side effect, so the exit path runs `resize-window -A` on every window before
+  restoring the session's options, never after.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

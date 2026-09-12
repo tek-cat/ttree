@@ -235,7 +235,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Normal mode", ""),
     ("h/j/k/l", "focus left / down / up / right"),
     ("H/J/K/L", "move the pane"),
-    ("Enter", "type into the focused pane (a dead one respawns)"),
+    ("Enter", "type into the focused pane"),
     ("% / \"", "new pane beside / below (also b / v)"),
     ("w / s / e", "tabbed / stacked / toggle split orientation"),
     ("r", "resize mode (h/j/k/l, Shift to shrink, Esc to leave)"),

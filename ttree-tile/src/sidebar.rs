@@ -87,7 +87,7 @@ pub struct Row {
     pub kind: RowKind,
     /// Collapsed sessions show a closed marker; containers are always open.
     pub expanded: bool,
-    /// Drawn dimmer: a dead pane, or a window that is already tiled.
+    /// Drawn dimmer: a window that is already tiled.
     pub dim: bool,
 }
 
@@ -112,7 +112,7 @@ pub fn workspace_rows(tree: &Tree) -> Vec<Row> {
 
 fn push_node(tree: &Tree, id: NodeId, depth: u16, rows: &mut Vec<Row>) {
     if let Some(leaf) = tree.leaf(id) {
-        let mut label = if leaf.title.is_empty() {
+        let label = if leaf.title.is_empty() {
             if leaf.window.is_empty() {
                 "pane".to_string()
             } else {
@@ -121,16 +121,7 @@ fn push_node(tree: &Tree, id: NodeId, depth: u16, rows: &mut Vec<Row>) {
         } else {
             leaf.title.clone()
         };
-        if leaf.is_dead() {
-            label.push_str(" [dead]");
-        }
-        rows.push(Row {
-            depth,
-            label,
-            kind: RowKind::Leaf(id),
-            expanded: false,
-            dim: leaf.is_dead(),
-        });
+        rows.push(Row { depth, label, kind: RowKind::Leaf(id), expanded: false, dim: false });
         return;
     }
     let Some(c) = tree.container(id) else { return };
@@ -320,15 +311,6 @@ mod tests {
         assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(c));
         t.focus(a);
         assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(a));
-    }
-
-    #[test]
-    fn a_dead_pane_is_marked_in_the_tree() {
-        let (mut t, a, _b, _c) = sample_tree();
-        t.leaf_mut(a).unwrap().dead = Some("gone".into());
-        let row = workspace_rows(&t).into_iter().find(|r| r.kind == RowKind::Leaf(a)).unwrap();
-        assert!(row.label.ends_with("[dead]"));
-        assert!(row.dim);
     }
 
     fn server_text() -> String {

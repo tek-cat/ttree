@@ -40,7 +40,8 @@ ttree-tile --import @4            # pull an existing window in, still running
 - One tmux **control-mode** client streams every pane's output at once, which is
   what makes compositing many tmux windows onto one screen possible.
 - Panes are real tmux windows, so they survive ttree-tile exiting, and any plain
-  tmux client can still attach to one.
+  tmux client can still attach to one. A pane closes when its process exits, and
+  when the last one does, ttree-tile exits too, the way tmux does.
 - It starts in **normal mode**, like ttree's tree: plain keys arrange panes.
   `h`/`j`/`k`/`l` focus, `H`/`J`/`K`/`L` move, `%`/`"` split beside/below,
   `w`/`s` make a container tabbed or stacked, `e` flips the split, `r` is resize
@@ -53,7 +54,7 @@ ttree-tile --import @4            # pull an existing window in, still running
 - A **sidebar** on the left shows the workspace's container tree, and `Tab`
   swaps it for every session and window on the tmux server, where `Enter` pulls
   the selected window in with its process still running. `t` hides it; drag its
-  divider to resize it.
+  edge to resize it. Nested stacks indent their title rows by nesting level.
 - Mouse: click to focus, click a tab or a sidebar row, drag a border to resize,
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program
@@ -67,8 +68,9 @@ ttree-tile --import @4            # pull an existing window in, still running
 
 It runs on your normal tmux server (so `move-window` can import work that is
 already running) but keeps to one dedicated session, which is the only session
-whose `window-size` it sets, and it puts that back on exit. `-L name` / `-S
-/path` point it at another server.
+whose options it sets (`window-size`, and `detach-on-destroy` so it can never be
+moved onto one of your other sessions). On exit it puts both back and lets tmux
+re-fit every window. `-L name` / `-S /path` point it at another server.
 
 ## Stack
 

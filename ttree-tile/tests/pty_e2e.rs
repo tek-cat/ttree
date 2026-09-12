@@ -529,8 +529,8 @@ fn a_layout_and_the_sidebar_survive_quitting_and_starting_again() {
 }
 
 #[test]
-fn a_pane_killed_underneath_shows_a_dead_placeholder_and_enter_respawns_it() {
-    let tmux = TestTmux::new("dead");
+fn typing_exit_in_a_pane_closes_it() {
+    let tmux = TestTmux::new("exit");
     let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
     assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
@@ -541,31 +541,42 @@ fn a_pane_killed_underneath_shows_a_dead_placeholder_and_enter_respawns_it() {
         tile.contents()
     );
 
-    // Kill the focused (second) window with plain tmux, as another client would.
-    let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
-    let victim = windows.lines().last().expect("a window").to_string();
-    tmux.tmux(&["kill-window", "-t", &victim]);
-
+    // The shell in the focused pane exits: the pane goes with it, with no
+    // placeholder left behind to dismiss.
+    tile.type_in_pane(b"exit");
     assert!(
-        tile.wait_for("[dead]", Duration::from_secs(15)),
-        "a pane whose window vanished should say so:\n{}",
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 1),
+        "the pane stayed after its shell exited:\n{}",
         tile.contents()
     );
-    assert_eq!(pane_count(&tile.contents()), 2, "the dead pane should keep its slot");
-    assert!(tile.contents().contains("Enter respawns"), "{}", tile.contents());
-
-    // Enter on it brings it back, rather than trying to type into nothing.
-    tile.send(ENTER);
-    assert!(
-        tile.wait_until(Duration::from_secs(15), |s| !s.contains("[dead]")),
-        "the pane did not respawn:\n{}",
-        tile.contents()
-    );
-    assert!(tile.contents().contains("NORMAL"), "respawning is not entering the pane");
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
-    assert_eq!(windows.lines().count(), 2, "the respawn should have made a new window");
-
+    assert_eq!(windows.lines().count(), 1, "{windows}");
+    // The pane that is left has focus; its sidebar row is the only pane row.
+    assert!(!tile.contents().contains("dead"), "{}", tile.contents());
     tile.quit();
+}
+
+#[test]
+fn exiting_the_last_pane_quits_and_leaves_other_sessions_alone() {
+    let tmux = TestTmux::new("lastexit");
+    tmux.tmux(&["new-session", "-d", "-s", "theirs", "cat"]);
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    tile.type_in_pane(b"exit");
+    assert!(
+        tile.wait_for_exit(Duration::from_secs(15)),
+        "ttree-tile should end when its last pane does:\n{}",
+        tile.contents()
+    );
+    // It said why on the way out, after restoring the terminal.
+    assert!(tile.wait_for("session e2e ended", Duration::from_secs(5)), "{}", tile.contents());
+
+    let sessions = tmux.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    assert_eq!(sessions.trim(), "theirs", "no fresh workspace, and theirs untouched: {sessions}");
+    let clients = tmux.tmux(&["list-clients", "-F", "#{client_session}"]);
+    assert!(clients.trim().is_empty(), "nothing should be attached anywhere: {clients}");
 }
 
 /// CPU time a process has used, in clock ticks, or `None` if it cannot be read.
@@ -770,6 +781,35 @@ fn dragging_the_sidebar_divider_gives_the_panes_more_room() {
         std::thread::sleep(Duration::from_millis(60));
     };
     assert_eq!(after, before + 10, "a sidebar ten columns narrower gives the panes ten more");
+    tile.quit();
+}
+
+#[test]
+fn the_sidebar_edge_can_be_grabbed_from_the_pane_side() {
+    // Aiming at the edge between the sidebar and the panes often lands on the
+    // first pane's frame, one column right of the divider. That has to resize
+    // the sidebar, not pick the pane up.
+    let (tmux, mut tile) = two_panes("edgegrab");
+    let before: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
+    tile.send(&press(SIDEBAR, 10));
+    tile.send(&drag(SIDEBAR + 10, 10));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !tile.contents().contains("join as tab") && !tile.contents().contains("split "),
+        "grabbing the edge started a pane drag:\n{}",
+        tile.contents()
+    );
+    tile.send(&release(SIDEBAR + 10, 10));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let now: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
+        if now != before || Instant::now() > deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    assert_eq!(after + 10, before, "a sidebar ten columns wider leaves the panes ten fewer");
+    assert_eq!(pane_count(&tile.contents()), 2, "no pane was moved");
     tile.quit();
 }
 

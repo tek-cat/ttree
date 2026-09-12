@@ -203,7 +203,6 @@ pub fn reconcile(tree: &mut Tree, live: &[WindowInfo]) -> Reconciled {
                     if leaf.title.is_empty() {
                         leaf.title = info.name.clone();
                     }
-                    leaf.dead = None;
                 }
                 claimed.push(&info.window);
                 out.adopted.push((id, info.pane.clone()));
