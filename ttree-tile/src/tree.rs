@@ -1,0 +1,1779 @@
+//! The container tree: arbitrarily nested splits, tabs and stacks over live
+//! tmux windows.
+//!
+//! Shape and rules both come from researching i3's and sway's internals (see
+//! `docs/explorations/2026-09-12-i3-sway-data-structures-research.md`), because
+//! performance is an explicit requirement of this feature rather than an
+//! afterthought:
+//!
+//! - An **arena** with typed keys, not `Box`ed children or pointers, so moving
+//!   a subtree is an index splice and nothing is reallocated or cloned.
+//! - **Display order and focus order are separate lists** (i3's `nodes_head` /
+//!   `focus_head`), so "the most recently focused child" is O(1) instead of a
+//!   search, and re-focusing never disturbs on-screen order.
+//! - **Weights are the persisted truth and rects are recomputed top-down every
+//!   pass** (i3's `percent` versus its explicitly ephemeral `rect`). The cached
+//!   `rect` on each node exists only as the equality guard that keeps the
+//!   engine from issuing a tmux `resize-window` that would change nothing.
+//! - Every mutation appends to a flat **dirty list** (sway's `dirty_nodes`)
+//!   that the render loop drains, so an idle tree does no work at all.
+//!
+//! One deliberate deviation from the spec's sketch: the VT parser and its
+//! `generation` counter are *not* fields on `Leaf`. They live in a side table
+//! owned by the engine ([`crate::terms`]), because the tree itself has to
+//! serialize - for the layout file (M3) and for the full-tree snapshot a second
+//! instance receives over the socket (M7) - and a terminal screen neither can
+//! nor should travel in either of those. The generation guard behaves exactly
+//! as specified; only its storage moved.
+
+use ratatui::layout::Rect;
+use serde::{Deserialize, Serialize};
+use slotmap::{new_key_type, SecondaryMap, SlotMap};
+
+new_key_type! {
+    /// Arena key for a node. Generational, so a stale id from a closed pane can
+    /// never silently address whatever took its slot.
+    pub struct NodeId;
+}
+
+/// How a container arranges its children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    SplitH,
+    SplitV,
+    Tabbed,
+    Stacked,
+}
+
+/// The axis focus and movement travel along inside a layout.
+///
+/// Tabbed counts as horizontal and stacked as vertical, which is what makes
+/// left/right step through tabs and up/down step through a stack, exactly as
+/// i3 behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+impl Layout {
+    pub fn axis(self) -> Axis {
+        match self {
+            Layout::SplitH | Layout::Tabbed => Axis::Horizontal,
+            Layout::SplitV | Layout::Stacked => Axis::Vertical,
+        }
+    }
+
+    /// Whether children share the screen (a split) or overlay each other with
+    /// only the focused one visible (a group).
+    pub fn is_group(self) -> bool {
+        matches!(self, Layout::Tabbed | Layout::Stacked)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::SplitH => "splith",
+            Layout::SplitV => "splitv",
+            Layout::Tabbed => "tabbed",
+            Layout::Stacked => "stacked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub fn axis(self) -> Axis {
+        match self {
+            Direction::Left | Direction::Right => Axis::Horizontal,
+            Direction::Up | Direction::Down => Axis::Vertical,
+        }
+    }
+
+    /// Whether this direction runs with the child order (right/down) or
+    /// against it (left/up).
+    pub fn forward(self) -> bool {
+        matches!(self, Direction::Right | Direction::Down)
+    }
+
+    pub fn split_layout(self) -> Layout {
+        match self.axis() {
+            Axis::Horizontal => Layout::SplitH,
+            Axis::Vertical => Layout::SplitV,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Container {
+    pub layout: Layout,
+    pub parent: Option<NodeId>,
+    /// Display order. A `Vec` rather than a linked list: every layout pass
+    /// walks all of them anyway, which is the tradeoff sway made too.
+    pub children: Vec<NodeId>,
+    /// Parallel to `children`, renormalized to sum to 1.0 on every attach and
+    /// detach (i3's `con_fix_percent`).
+    pub weights: Vec<f32>,
+    /// Same members as `children`, most recently focused first (i3's
+    /// `focus_head`).
+    pub focus_order: Vec<NodeId>,
+    /// Last computed rect. A cache for the resize guard, never input to layout.
+    #[serde(skip)]
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Leaf {
+    pub parent: Option<NodeId>,
+    /// tmux window id, e.g. `@123`. Empty when this leaf is a placeholder
+    /// waiting to be respawned from a saved layout.
+    pub window: String,
+    /// tmux pane id, e.g. `%45`. `%output` is keyed by pane, not window, so the
+    /// engine needs both.
+    pub pane: String,
+    pub title: String,
+    /// What to run when respawning this leaf from a saved layout. `None` means
+    /// the user's shell.
+    pub command: Option<String>,
+    /// Set when the tmux window went away out of band: the leaf stays on screen
+    /// as a placeholder carrying this message until the user respawns or closes
+    /// it.
+    pub dead: Option<String>,
+    /// How many panes the backing tmux window holds. More than one means
+    /// someone split it with plain tmux; only the active pane is composited,
+    /// and the chrome says so rather than silently showing part of a window.
+    #[serde(default)]
+    pub panes: usize,
+    /// Last rect this leaf was laid out at. The engine compares against it to
+    /// decide whether tmux needs telling about a new size at all.
+    #[serde(skip)]
+    pub rect: Rect,
+}
+
+impl Leaf {
+    pub fn new(window: impl Into<String>, pane: impl Into<String>) -> Self {
+        Leaf {
+            window: window.into(),
+            pane: pane.into(),
+            title: String::new(),
+            panes: 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Node {
+    Container(Container),
+    Leaf(Leaf),
+}
+
+impl Node {
+    pub fn parent(&self) -> Option<NodeId> {
+        match self {
+            Node::Container(c) => c.parent,
+            Node::Leaf(l) => l.parent,
+        }
+    }
+
+    fn set_parent(&mut self, parent: Option<NodeId>) {
+        match self {
+            Node::Container(c) => c.parent = parent,
+            Node::Leaf(l) => l.parent = parent,
+        }
+    }
+}
+
+/// Smallest rect a leaf can occupy and still show a cell of content inside its
+/// border.
+pub const MIN_LEAF: u16 = 3;
+
+/// Lower bound on a single child's weight, so a drag or a long run of resizes
+/// can never collapse a pane to nothing (i3 clamps the same way).
+const MIN_WEIGHT: f32 = 0.02;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tree {
+    nodes: SlotMap<NodeId, Node>,
+    pub root: NodeId,
+    /// The focused node, always a leaf in normal operation. O(1) "what is
+    /// active" (i3's global `focused`).
+    pub focused: NodeId,
+    /// Flat, idempotent, drained once per render tick.
+    #[serde(skip)]
+    dirty: Vec<NodeId>,
+}
+
+impl Tree {
+    /// An empty workspace: a root container with no children.
+    pub fn new(layout: Layout) -> Self {
+        let mut nodes = SlotMap::with_key();
+        let root = nodes.insert(Node::Container(Container {
+            layout,
+            parent: None,
+            children: Vec::new(),
+            weights: Vec::new(),
+            focus_order: Vec::new(),
+            rect: Rect::default(),
+        }));
+        Tree { nodes, root, focused: root, dirty: vec![root] }
+    }
+
+    /// A workspace holding one leaf, which is what a fresh `ttree-tile` starts
+    /// from.
+    pub fn with_leaf(leaf: Leaf) -> (Self, NodeId) {
+        let mut tree = Tree::new(Layout::SplitH);
+        let id = tree.push_leaf(tree.root, leaf);
+        tree.focus(id);
+        (tree, id)
+    }
+
+    // ---- read-only access -------------------------------------------------
+
+    pub fn get(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(id)
+    }
+
+    pub fn container(&self, id: NodeId) -> Option<&Container> {
+        match self.nodes.get(id) {
+            Some(Node::Container(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn container_mut(&mut self, id: NodeId) -> Option<&mut Container> {
+        match self.nodes.get_mut(id) {
+            Some(Node::Container(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn leaf(&self, id: NodeId) -> Option<&Leaf> {
+        match self.nodes.get(id) {
+            Some(Node::Leaf(l)) => Some(l),
+            _ => None,
+        }
+    }
+
+    pub fn leaf_mut(&mut self, id: NodeId) -> Option<&mut Leaf> {
+        match self.nodes.get_mut(id) {
+            Some(Node::Leaf(l)) => Some(l),
+            _ => None,
+        }
+    }
+
+    pub fn is_leaf(&self, id: NodeId) -> bool {
+        matches!(self.nodes.get(id), Some(Node::Leaf(_)))
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.parent())
+    }
+
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        match self.nodes.get(id) {
+            Some(Node::Container(c)) => &c.children,
+            _ => &[],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children(self.root).is_empty()
+    }
+
+    /// Every leaf, in display order.
+    pub fn leaves(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.collect_leaves(self.root, &mut out);
+        out
+    }
+
+    fn collect_leaves(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        match self.nodes.get(id) {
+            Some(Node::Leaf(_)) => out.push(id),
+            Some(Node::Container(c)) => {
+                for child in &c.children {
+                    self.collect_leaves(*child, out);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Every node in the subtree rooted at `id`, `id` included.
+    pub fn subtree(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = vec![id];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i];
+            if let Some(Node::Container(c)) = self.nodes.get(cur) {
+                out.extend(c.children.iter().copied());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn leaf_by_window(&self, window: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, n)| matches!(n, Node::Leaf(l) if l.window == window))
+            .map(|(id, _)| id)
+    }
+
+    pub fn leaf_by_pane(&self, pane: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, n)| matches!(n, Node::Leaf(l) if l.pane == pane))
+            .map(|(id, _)| id)
+    }
+
+    /// The focused leaf: `focused` itself when it is a leaf, otherwise the
+    /// most-recently-focused descendant of it.
+    pub fn focused_leaf(&self) -> Option<NodeId> {
+        self.descend_focus(self.focused)
+    }
+
+    /// Follow `focus_order` down from `id` to a leaf.
+    pub fn descend_focus(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes.get(id)? {
+            Node::Leaf(_) => Some(id),
+            Node::Container(c) => {
+                let next =
+                    c.focus_order.first().copied().or_else(|| c.children.first().copied())?;
+                self.descend_focus(next)
+            }
+        }
+    }
+
+    /// Index of `child` within its parent's display order.
+    pub fn index_in_parent(&self, child: NodeId) -> Option<usize> {
+        let parent = self.parent(child)?;
+        self.container(parent)?.children.iter().position(|c| *c == child)
+    }
+
+    /// The visible child of a tabbed/stacked container: only one is on screen.
+    pub fn visible_child(&self, container: NodeId) -> Option<NodeId> {
+        let c = self.container(container)?;
+        c.focus_order.first().copied().or_else(|| c.children.first().copied())
+    }
+
+    // ---- dirty tracking ---------------------------------------------------
+
+    pub fn mark_dirty(&mut self, id: NodeId) {
+        if !self.dirty.contains(&id) {
+            self.dirty.push(id);
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    pub fn take_dirty(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    // ---- structural mutation ---------------------------------------------
+
+    /// Append a leaf to a container, sharing space equally with its siblings.
+    pub fn push_leaf(&mut self, parent: NodeId, leaf: Leaf) -> NodeId {
+        let id = self.nodes.insert(Node::Leaf(leaf));
+        let index = self.children(parent).len();
+        self.attach(parent, id, index, None);
+        id
+    }
+
+    /// Append an empty container. Used when rebuilding a saved layout, where
+    /// the nesting is known before the leaves that go in it.
+    pub fn push_container(&mut self, parent: NodeId, layout: Layout) -> NodeId {
+        let id = self.nodes.insert(Node::Container(Container {
+            layout,
+            parent: None,
+            children: Vec::new(),
+            weights: Vec::new(),
+            focus_order: Vec::new(),
+            rect: Rect::default(),
+        }));
+        let index = self.children(parent).len();
+        self.attach(parent, id, index, None);
+        id
+    }
+
+    /// Replace a container's weights wholesale, for restoring saved
+    /// proportions. A wrong-length or nonsensical list is normalized rather
+    /// than trusted, so a hand-edited layout file cannot produce a broken
+    /// screen.
+    pub fn set_weights(&mut self, id: NodeId, weights: &[f32]) {
+        if let Some(c) = self.container_mut(id) {
+            if c.children.len() == weights.len() {
+                c.weights = weights.to_vec();
+            }
+        }
+        self.fix_weights(id);
+        self.mark_dirty(id);
+    }
+
+    /// Insert `child` into `parent` at `index`. `weight` of `None` means "an
+    /// equal share", which is what a brand new sibling gets.
+    fn attach(&mut self, parent: NodeId, child: NodeId, index: usize, weight: Option<f32>) {
+        if let Some(node) = self.nodes.get_mut(child) {
+            node.set_parent(Some(parent));
+        }
+        let Some(c) = self.container_mut(parent) else { return };
+        let index = index.min(c.children.len());
+        // "An equal share" is the average of the existing weights, not
+        // `1/(n+1)`: weights are renormalized after every attach, so a literal
+        // `1/(n+1)` inserted into an already-normalized list comes out smaller
+        // than its siblings. The average is the value that survives
+        // normalization as an equal share.
+        let w = weight.unwrap_or_else(|| {
+            if c.weights.is_empty() {
+                1.0
+            } else {
+                (c.weights.iter().sum::<f32>() / c.weights.len() as f32).max(MIN_WEIGHT)
+            }
+        });
+        c.children.insert(index, child);
+        c.weights.insert(index, w);
+        c.focus_order.push(child);
+        self.fix_weights(parent);
+        self.mark_dirty(parent);
+    }
+
+    /// Remove `child` from its parent, returning where it was. The node itself
+    /// stays in the arena so it can be re-attached elsewhere (that is what a
+    /// move is), and degenerate wrappers left behind are pruned.
+    fn detach(&mut self, child: NodeId) -> Option<(NodeId, usize, f32)> {
+        let parent = self.parent(child)?;
+        let c = self.container_mut(parent)?;
+        let index = c.children.iter().position(|x| *x == child)?;
+        c.children.remove(index);
+        let weight = c.weights.remove(index);
+        c.focus_order.retain(|x| *x != child);
+        if let Some(node) = self.nodes.get_mut(child) {
+            node.set_parent(None);
+        }
+        self.fix_weights(parent);
+        self.mark_dirty(parent);
+        Some((parent, index, weight))
+    }
+
+    /// Swap `old` out for `new` in its parent, keeping the exact slot and
+    /// weight.
+    ///
+    /// Wrapping goes through this rather than detach-then-attach because a
+    /// detach renormalizes the parent's weights, which would quietly resize
+    /// every *other* child of that parent as a side effect of splitting one of
+    /// them. The wrapper inherits the weight verbatim, so nothing else on
+    /// screen moves.
+    fn replace_child(&mut self, old: NodeId, new: NodeId) -> Option<(NodeId, usize, f32)> {
+        let parent = self.parent(old)?;
+        let index = self.index_in_parent(old)?;
+        let weight = self.container(parent)?.weights.get(index).copied().unwrap_or(1.0);
+        if let Some(c) = self.container_mut(parent) {
+            c.children[index] = new;
+            c.focus_order.iter_mut().for_each(|x| {
+                if *x == old {
+                    *x = new;
+                }
+            });
+        }
+        if let Some(node) = self.nodes.get_mut(new) {
+            node.set_parent(Some(parent));
+        }
+        if let Some(node) = self.nodes.get_mut(old) {
+            node.set_parent(None);
+        }
+        self.mark_dirty(parent);
+        Some((parent, index, weight))
+    }
+
+    /// Renormalize a container's weights so they sum to 1.0 and none is
+    /// degenerate (i3's `con_fix_percent`).
+    fn fix_weights(&mut self, id: NodeId) {
+        let Some(c) = self.container_mut(id) else { return };
+        let n = c.children.len();
+        c.weights.truncate(n);
+        while c.weights.len() < n {
+            c.weights.push(1.0 / n as f32);
+        }
+        if n == 0 {
+            return;
+        }
+        let sum: f32 = c.weights.iter().copied().filter(|w| w.is_finite() && *w > 0.0).sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            let equal = 1.0 / n as f32;
+            c.weights.iter_mut().for_each(|w| *w = equal);
+            return;
+        }
+        for w in c.weights.iter_mut() {
+            if !w.is_finite() || *w <= 0.0 {
+                *w = MIN_WEIGHT;
+            }
+            *w /= sum;
+        }
+        // Re-normalize once more in case clamping perturbed the total.
+        let sum: f32 = c.weights.iter().sum();
+        for w in c.weights.iter_mut() {
+            *w /= sum;
+        }
+    }
+
+    /// Focus a node, bubbling the choice up so every ancestor records which of
+    /// its children leads to the focus (i3's `focus_head` maintenance).
+    pub fn focus(&mut self, id: NodeId) {
+        if !self.nodes.contains_key(id) {
+            return;
+        }
+        self.focused = id;
+        let mut cur = id;
+        while let Some(parent) = self.parent(cur) {
+            if let Some(c) = self.container_mut(parent) {
+                c.focus_order.retain(|x| *x != cur);
+                c.focus_order.insert(0, cur);
+            }
+            self.mark_dirty(parent);
+            cur = parent;
+        }
+        self.mark_dirty(id);
+    }
+
+    /// Split `target` and put `leaf` beside it.
+    ///
+    /// When `target`'s parent already runs along the requested layout, this is
+    /// a plain insert that halves `target`'s share; otherwise `target` is
+    /// wrapped in a new container of that layout, inheriting its weight so the
+    /// rest of the screen does not move.
+    pub fn split(&mut self, target: NodeId, layout: Layout, leaf: Leaf) -> Option<NodeId> {
+        if self.container(target).is_some() && self.children(target).is_empty() {
+            // An empty container (a fresh workspace) just takes the leaf.
+            let id = self.push_leaf(target, leaf);
+            self.focus(id);
+            return Some(id);
+        }
+        let parent = self.parent(target)?;
+        let parent_layout = self.container(parent)?.layout;
+        let index = self.index_in_parent(target)?;
+
+        // A parent holding nothing but `target` just changes orientation:
+        // wrapping a lone child in a new container would leave a wrapper that
+        // does nothing, which is exactly the accumulation i3 avoids by
+        // retyping instead.
+        if self.children(parent).len() == 1 {
+            if let Some(c) = self.container_mut(parent) {
+                c.layout = layout;
+            }
+            let id = self.nodes.insert(Node::Leaf(leaf));
+            if let Some(c) = self.container_mut(parent) {
+                if let Some(w) = c.weights.get_mut(index) {
+                    *w = 0.5;
+                }
+            }
+            self.attach(parent, id, index + 1, Some(0.5));
+            self.focus(id);
+            return Some(id);
+        }
+
+        if parent_layout == layout {
+            let own = self.container(parent)?.weights.get(index).copied().unwrap_or(0.5);
+            let half = (own / 2.0).max(MIN_WEIGHT);
+            if let Some(c) = self.container_mut(parent) {
+                if let Some(w) = c.weights.get_mut(index) {
+                    *w = half;
+                }
+            }
+            let id = self.nodes.insert(Node::Leaf(leaf));
+            self.attach(parent, id, index + 1, Some(half));
+            self.focus(id);
+            return Some(id);
+        }
+
+        // Wrap: a new container takes target's slot and weight, then holds
+        // target plus the new leaf.
+        let wrapper = self.nodes.insert(Node::Container(Container {
+            layout,
+            parent: None,
+            children: Vec::new(),
+            weights: Vec::new(),
+            focus_order: Vec::new(),
+            rect: Rect::default(),
+        }));
+        self.replace_child(target, wrapper)?;
+        self.attach(wrapper, target, 0, None);
+        let id = self.nodes.insert(Node::Leaf(leaf));
+        self.attach(wrapper, id, 1, None);
+        self.focus(id);
+        Some(id)
+    }
+
+    /// Add `leaf` to `target`'s tab/stack group, creating the group if
+    /// `target` is a bare leaf. This is what dropping onto the center of a
+    /// leaf does.
+    pub fn add_to_group(&mut self, target: NodeId, layout: Layout, leaf: Leaf) -> Option<NodeId> {
+        let parent = self.parent(target)?;
+        if self.container(parent)?.layout == layout {
+            let index = self.index_in_parent(target)? + 1;
+            let id = self.nodes.insert(Node::Leaf(leaf));
+            self.attach(parent, id, index, None);
+            self.focus(id);
+            return Some(id);
+        }
+        self.split(target, layout, leaf)
+    }
+
+    /// Change a container's layout. Passing a leaf retypes its parent, which is
+    /// what the keybinding actually wants ("make this pane's container
+    /// tabbed").
+    pub fn retype(&mut self, id: NodeId, layout: Layout) -> bool {
+        let target = if self.is_leaf(id) {
+            match self.parent(id) {
+                Some(p) => p,
+                None => return false,
+            }
+        } else {
+            id
+        };
+        let Some(c) = self.container_mut(target) else { return false };
+        if c.layout == layout {
+            return false;
+        }
+        c.layout = layout;
+        self.mark_dirty(target);
+        true
+    }
+
+    /// Close a node and everything under it.
+    ///
+    /// Returns the leaves that went away so the engine can kill their tmux
+    /// windows. Focus lands on the next entry in the old parent's focus order,
+    /// which is i3's behavior and the only choice that does not feel random.
+    pub fn close(&mut self, id: NodeId) -> Vec<Leaf> {
+        if id == self.root {
+            return Vec::new();
+        }
+        let parent = match self.parent(id) {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        // Where focus should go: the next-most-recently-focused sibling,
+        // falling back to the parent itself.
+        let next_focus = self
+            .container(parent)
+            .and_then(|c| c.focus_order.iter().find(|x| **x != id).copied())
+            .unwrap_or(parent);
+
+        let doomed = self.subtree(id);
+        let mut removed = Vec::new();
+        self.detach(id);
+        for node in doomed {
+            if let Some(Node::Leaf(l)) = self.nodes.remove(node) {
+                removed.push(l);
+            }
+        }
+        self.prune(parent);
+        let focus = if self.nodes.contains_key(next_focus) { next_focus } else { self.root };
+        let focus = self.descend_focus(focus).unwrap_or(self.root);
+        self.focus(focus);
+        removed
+    }
+
+    /// Prune degenerate wrappers from `start` upward (i3's `tree_flatten`), so
+    /// unlimited nesting cannot silently become unbounded wrapper
+    /// accumulation. Two cases: a container with no children at all goes away,
+    /// and a non-root container with exactly one child is replaced by that
+    /// child.
+    fn prune(&mut self, start: NodeId) {
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            let Some(c) = self.container(id) else { break };
+            let parent = c.parent;
+            let n = c.children.len();
+            if id == self.root {
+                // The root absorbs a lone child container rather than keeping a
+                // pointless wrapper between itself and the content.
+                if n == 1 {
+                    let only = c.children[0];
+                    if let Some(inner) = self.container(only).cloned() {
+                        let layout = inner.layout;
+                        for child in &inner.children {
+                            if let Some(node) = self.nodes.get_mut(*child) {
+                                node.set_parent(Some(id));
+                            }
+                        }
+                        if let Some(root) = self.container_mut(id) {
+                            root.layout = layout;
+                            root.children = inner.children.clone();
+                            root.weights = inner.weights.clone();
+                            root.focus_order = inner.focus_order.clone();
+                        }
+                        self.nodes.remove(only);
+                        self.fix_weights(id);
+                        self.mark_dirty(id);
+                    }
+                }
+                break;
+            }
+            if n == 0 {
+                self.detach(id);
+                self.nodes.remove(id);
+                cur = parent;
+                continue;
+            }
+            if n == 1 {
+                let only = c.children[0];
+                if let Some((parent_id, index, weight)) = self.detach(id) {
+                    // Reparent the lone child into the grandparent, keeping the
+                    // slot and the space the wrapper occupied.
+                    let child_only = self.children(id).first().copied().unwrap_or(only);
+                    self.detach(child_only);
+                    self.attach(parent_id, child_only, index, Some(weight));
+                    self.nodes.remove(id);
+                    if self.focused == id {
+                        let focus = self.descend_focus(child_only).unwrap_or(child_only);
+                        self.focus(focus);
+                    }
+                    cur = Some(parent_id);
+                    continue;
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    /// The node focus should move to when travelling `dir` from `from`.
+    ///
+    /// Walks up until an ancestor runs along that axis and has a sibling on
+    /// that side, then descends that sibling's focus order to a leaf: i3's
+    /// directional focus, which is why focus feels spatial instead of
+    /// list-like.
+    pub fn focus_target(&self, from: NodeId, dir: Direction) -> Option<NodeId> {
+        let mut cur = from;
+        while let Some(parent) = self.parent(cur) {
+            let c = self.container(parent)?;
+            if c.layout.axis() == dir.axis() {
+                let index = c.children.iter().position(|x| *x == cur)?;
+                let target =
+                    if dir.forward() { index.checked_add(1) } else { index.checked_sub(1) };
+                if let Some(t) = target {
+                    if let Some(sibling) = c.children.get(t) {
+                        return self.descend_focus(*sibling);
+                    }
+                }
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    /// Move focus in a direction. `false` when there is nothing that way.
+    pub fn focus_dir(&mut self, dir: Direction) -> bool {
+        let from = match self.focused_leaf() {
+            Some(f) => f,
+            None => return false,
+        };
+        match self.focus_target(from, dir) {
+            Some(target) => {
+                self.focus(target);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move the focused node in a direction, i3-style: swap with a sibling
+    /// leaf, descend into a sibling container, bubble up to an ancestor that
+    /// runs along the axis, or, as a last resort, grow a new root container in
+    /// that direction.
+    pub fn move_node(&mut self, id: NodeId, dir: Direction) -> bool {
+        if id == self.root {
+            return false;
+        }
+        let mut cur = id;
+        while let Some(parent) = self.parent(cur) {
+            let Some(c) = self.container(parent) else { return false };
+            let layout = c.layout;
+            let children = c.children.clone();
+            let index = match children.iter().position(|x| *x == cur) {
+                Some(i) => i,
+                None => return false,
+            };
+            if layout.axis() == dir.axis() {
+                let target = if dir.forward() { index + 1 } else { index.wrapping_sub(1) };
+                if dir.forward() && target < children.len() || !dir.forward() && index > 0 {
+                    let neighbor = children[target];
+                    if cur == id && self.is_leaf(neighbor) {
+                        // Two leaves side by side: swap their slots, keeping
+                        // each one's share of the screen where it was.
+                        if let Some(c) = self.container_mut(parent) {
+                            c.children.swap(index, target);
+                            c.weights.swap(index, target);
+                        }
+                        self.mark_dirty(parent);
+                        self.focus(id);
+                        return true;
+                    }
+                    if self.container(neighbor).is_some() {
+                        // Move into the neighboring container, entering from
+                        // the side we are travelling towards.
+                        let insert = if dir.forward() { 0 } else { self.children(neighbor).len() };
+                        self.relocate(id, neighbor, insert);
+                        return true;
+                    }
+                    // Bubbled up: land beside the ancestor we came through.
+                    let insert = if dir.forward() { target } else { index };
+                    self.relocate(id, parent, insert);
+                    return true;
+                }
+                if cur != id {
+                    // At the edge of an ancestor that runs the right way:
+                    // become its sibling on that side.
+                    let insert = if dir.forward() { index + 1 } else { index };
+                    self.relocate(id, parent, insert);
+                    return true;
+                }
+            }
+            cur = parent;
+        }
+        self.grow_root(id, dir)
+    }
+
+    /// Detach `id`, put it into `new_parent` at `index`, prune whatever it left
+    /// behind, and follow it with the focus.
+    ///
+    /// Every move goes through here so the old parent is always pruned: a
+    /// container left holding one child is the wrapper accumulation this tree
+    /// is specifically meant not to grow.
+    fn relocate(&mut self, id: NodeId, new_parent: NodeId, index: usize) {
+        let old_parent = self.parent(id);
+        self.detach(id);
+        self.attach(new_parent, id, index, None);
+        if let Some(p) = old_parent {
+            if p != new_parent && self.nodes.contains_key(p) {
+                self.prune(p);
+            }
+        }
+        let focus = self.descend_focus(id).unwrap_or(id);
+        self.focus(focus);
+    }
+
+    /// Nothing above ran along the requested axis, so the workspace itself
+    /// grows one level: a new root container of the right orientation holds the
+    /// old content plus the moved node.
+    fn grow_root(&mut self, id: NodeId, dir: Direction) -> bool {
+        let root = self.root;
+        let root_layout = self.container(root).map(|c| c.layout);
+        if root_layout.is_none() {
+            return false;
+        }
+        if self.children(root).len() <= 1 && self.parent(id) == Some(root) {
+            // A single child: just reorient the workspace, which is what i3
+            // does rather than creating a container that holds one thing.
+            if let Some(c) = self.container_mut(root) {
+                c.layout = dir.split_layout();
+            }
+            self.mark_dirty(root);
+            return true;
+        }
+        if self.parent(id) == Some(root) && root_layout.map(|l| l.axis()) == Some(dir.axis()) {
+            return false;
+        }
+        let old_parent = self.parent(id);
+        self.detach(id);
+        // Re-home the old root's children under a new inner container, then put
+        // the moved node beside it.
+        let inner = self.nodes.insert(Node::Container(Container {
+            layout: root_layout.unwrap(),
+            parent: None,
+            children: Vec::new(),
+            weights: Vec::new(),
+            focus_order: Vec::new(),
+            rect: Rect::default(),
+        }));
+        let (children, weights, focus_order) = {
+            let c = self.container(root).unwrap();
+            (c.children.clone(), c.weights.clone(), c.focus_order.clone())
+        };
+        if let Some(c) = self.container_mut(inner) {
+            c.children = children.clone();
+            c.weights = weights;
+            c.focus_order = focus_order;
+        }
+        for child in &children {
+            if let Some(node) = self.nodes.get_mut(*child) {
+                node.set_parent(Some(inner));
+            }
+        }
+        if let Some(c) = self.container_mut(root) {
+            c.layout = dir.split_layout();
+            c.children.clear();
+            c.weights.clear();
+            c.focus_order.clear();
+        }
+        if let Some(node) = self.nodes.get_mut(inner) {
+            node.set_parent(Some(root));
+        }
+        let (first, second) = if dir.forward() { (inner, id) } else { (id, inner) };
+        self.attach(root, first, 0, None);
+        self.attach(root, second, 1, None);
+        if let Some(p) = old_parent {
+            if p != root {
+                self.prune(p);
+            }
+        }
+        let focus = self.descend_focus(id).unwrap_or(id);
+        self.focus(focus);
+        true
+    }
+
+    /// Grow or shrink `id` along `dir` by `frac` of its parent, taking the
+    /// difference from the neighbor on that side.
+    pub fn resize(&mut self, id: NodeId, dir: Direction, frac: f32) -> bool {
+        let mut cur = id;
+        while let Some(parent) = self.parent(cur) {
+            let Some(c) = self.container(parent) else { return false };
+            if c.layout.axis() == dir.axis() && !c.layout.is_group() {
+                let index = match c.children.iter().position(|x| *x == cur) {
+                    Some(i) => i,
+                    None => return false,
+                };
+                let neighbor =
+                    if dir.forward() { index.checked_add(1) } else { index.checked_sub(1) };
+                if let Some(n) = neighbor {
+                    if n < c.children.len() {
+                        let (a, b) = (c.weights[index], c.weights[n]);
+                        let delta = frac.clamp(-(a - MIN_WEIGHT), b - MIN_WEIGHT);
+                        if let Some(c) = self.container_mut(parent) {
+                            c.weights[index] = a + delta;
+                            c.weights[n] = b - delta;
+                        }
+                        self.fix_weights(parent);
+                        self.mark_dirty(parent);
+                        return true;
+                    }
+                }
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Set the boundary between `index` and `index + 1` of a container to
+    /// `first_share` of their combined weight. This is the border-drag entry
+    /// point: absolute rather than relative, so a drag follows the pointer
+    /// exactly instead of accumulating rounding error.
+    pub fn set_split(&mut self, container: NodeId, index: usize, first_share: f32) -> bool {
+        let Some(c) = self.container(container) else { return false };
+        if index + 1 >= c.children.len() {
+            return false;
+        }
+        let pair = c.weights[index] + c.weights[index + 1];
+        let share = first_share.clamp(MIN_WEIGHT, 1.0 - MIN_WEIGHT);
+        if let Some(c) = self.container_mut(container) {
+            c.weights[index] = pair * share;
+            c.weights[index + 1] = pair * (1.0 - share);
+        }
+        self.fix_weights(container);
+        self.mark_dirty(container);
+        true
+    }
+
+    /// Move an existing node (not a new leaf) to sit beside `target`, splitting
+    /// `target` along `layout`. This is the drop half of drag-and-drop
+    /// re-parenting.
+    pub fn reparent_beside(
+        &mut self,
+        id: NodeId,
+        target: NodeId,
+        layout: Layout,
+        after: bool,
+    ) -> bool {
+        if id == target || id == self.root || !self.nodes.contains_key(target) {
+            return false;
+        }
+        if self.subtree(id).contains(&target) {
+            // Dropping a container into its own descendant would detach the
+            // tree from its root.
+            return false;
+        }
+        let old_parent = self.parent(id);
+        let Some(parent) = self.parent(target) else { return false };
+        let parent_layout = self.container(parent).map(|c| c.layout);
+        self.detach(id);
+
+        if parent_layout == Some(layout) {
+            let index = match self.index_in_parent(target) {
+                Some(i) => i,
+                None => return false,
+            };
+            let own = self.container(parent).and_then(|c| c.weights.get(index).copied());
+            let half = (own.unwrap_or(0.5) / 2.0).max(MIN_WEIGHT);
+            if let Some(c) = self.container_mut(parent) {
+                if let Some(w) = c.weights.get_mut(index) {
+                    *w = half;
+                }
+            }
+            let insert = if after { index + 1 } else { index };
+            self.attach(parent, id, insert, Some(half));
+        } else {
+            let wrapper = self.nodes.insert(Node::Container(Container {
+                layout,
+                parent: None,
+                children: Vec::new(),
+                weights: Vec::new(),
+                focus_order: Vec::new(),
+                rect: Rect::default(),
+            }));
+            if self.replace_child(target, wrapper).is_none() {
+                return false;
+            }
+            let (first, second) = if after { (target, id) } else { (id, target) };
+            self.attach(wrapper, first, 0, None);
+            self.attach(wrapper, second, 1, None);
+        }
+        if let Some(p) = old_parent {
+            if self.nodes.contains_key(p) {
+                self.prune(p);
+            }
+        }
+        let focus = self.descend_focus(id).unwrap_or(id);
+        self.focus(focus);
+        true
+    }
+
+    /// Move an existing node into `target`'s tab/stack group.
+    pub fn reparent_into_group(&mut self, id: NodeId, target: NodeId, layout: Layout) -> bool {
+        if id == target || id == self.root || !self.nodes.contains_key(target) {
+            return false;
+        }
+        if self.subtree(id).contains(&target) {
+            return false;
+        }
+        let old_parent = self.parent(id);
+        // Dropping onto a leaf whose parent is already this kind of group joins
+        // the group; otherwise the target gets wrapped in a new one.
+        let group = match self.parent(target) {
+            Some(p) if self.container(p).map(|c| c.layout) == Some(layout) => p,
+            _ => {
+                let wrapper = self.nodes.insert(Node::Container(Container {
+                    layout,
+                    parent: None,
+                    children: Vec::new(),
+                    weights: Vec::new(),
+                    focus_order: Vec::new(),
+                    rect: Rect::default(),
+                }));
+                if self.replace_child(target, wrapper).is_none() {
+                    return false;
+                }
+                self.attach(wrapper, target, 0, None);
+                wrapper
+            }
+        };
+        self.detach(id);
+        let index = self.children(group).len();
+        self.attach(group, id, index, None);
+        if let Some(p) = old_parent {
+            if self.nodes.contains_key(p) && p != group {
+                self.prune(p);
+            }
+        }
+        let focus = self.descend_focus(id).unwrap_or(id);
+        self.focus(focus);
+        true
+    }
+
+    // ---- layout -----------------------------------------------------------
+
+    /// Recompute every node's rect from the weights, top down.
+    ///
+    /// Cheap arithmetic over a small tree, run on every pass rather than
+    /// maintained incrementally: i3's own position is that correct and simple
+    /// beats clever here, and the cost that actually matters is the
+    /// `resize-window` call this lets the engine skip.
+    pub fn layout_into(&self, area: Rect, out: &mut SecondaryMap<NodeId, Rect>) {
+        out.clear();
+        self.place(self.root, area, out);
+    }
+
+    pub fn layout(&self, area: Rect) -> SecondaryMap<NodeId, Rect> {
+        let mut out = SecondaryMap::new();
+        self.layout_into(area, &mut out);
+        out
+    }
+
+    fn place(&self, id: NodeId, rect: Rect, out: &mut SecondaryMap<NodeId, Rect>) {
+        out.insert(id, rect);
+        let Some(c) = self.container(id) else { return };
+        if c.children.is_empty() {
+            return;
+        }
+        match c.layout {
+            Layout::SplitH | Layout::SplitV => {
+                let vertical = c.layout == Layout::SplitV;
+                let total = if vertical { rect.height } else { rect.width };
+                let sizes = split_sizes(&c.weights, total);
+                let mut offset = 0u16;
+                for (child, size) in c.children.iter().zip(sizes) {
+                    let child_rect = if vertical {
+                        Rect::new(rect.x, rect.y.saturating_add(offset), rect.width, size)
+                    } else {
+                        Rect::new(rect.x.saturating_add(offset), rect.y, size, rect.height)
+                    };
+                    self.place(*child, child_rect, out);
+                    offset = offset.saturating_add(size);
+                }
+            }
+            Layout::Tabbed => {
+                // One header row of tabs, the focused child below it.
+                let header = if rect.height > 1 { 1 } else { 0 };
+                let body = Rect::new(
+                    rect.x,
+                    rect.y + header,
+                    rect.width,
+                    rect.height.saturating_sub(header),
+                );
+                let visible = self.visible_child(id);
+                for child in &c.children {
+                    let r = if Some(*child) == visible {
+                        body
+                    } else {
+                        Rect::new(body.x, body.y, 0, 0)
+                    };
+                    self.place(*child, r, out);
+                }
+            }
+            Layout::Stacked => {
+                // One title row per child, the focused child below them.
+                let header = (c.children.len() as u16).min(rect.height.saturating_sub(1));
+                let body = Rect::new(
+                    rect.x,
+                    rect.y + header,
+                    rect.width,
+                    rect.height.saturating_sub(header),
+                );
+                let visible = self.visible_child(id);
+                for child in &c.children {
+                    let r = if Some(*child) == visible {
+                        body
+                    } else {
+                        Rect::new(body.x, body.y, 0, 0)
+                    };
+                    self.place(*child, r, out);
+                }
+            }
+        }
+    }
+
+    /// Commit a computed layout into the cached rects, and report which leaves
+    /// actually changed size. That returned list is the engine's whole tmux
+    /// workload: a leaf whose rect is unchanged must never be resized again.
+    pub fn commit_layout(&mut self, rects: &SecondaryMap<NodeId, Rect>) -> Vec<NodeId> {
+        let mut changed = Vec::new();
+        for (id, rect) in rects.iter() {
+            match self.nodes.get_mut(id) {
+                Some(Node::Container(c)) => c.rect = *rect,
+                Some(Node::Leaf(l)) => {
+                    if l.rect != *rect {
+                        l.rect = *rect;
+                        changed.push(id);
+                    }
+                }
+                None => {}
+            }
+        }
+        changed
+    }
+}
+
+/// The area inside a leaf's chrome.
+///
+/// Every leaf is drawn in a one-cell border box, so the tmux window behind it
+/// is two cells narrower and shorter than the rect the layout handed out. The
+/// engine sizes tmux windows through this function and the renderer draws
+/// content through it too: if the two disagreed, every pane's content would be
+/// offset from its own frame.
+pub fn content_rect(rect: Rect) -> Rect {
+    if rect.width < MIN_LEAF || rect.height < MIN_LEAF {
+        return Rect::new(rect.x, rect.y, 0, 0);
+    }
+    Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+}
+
+/// Divide `total` cells among `weights`, exactly.
+///
+/// Rounding the running total rather than each share is what keeps the pieces
+/// summing to `total` with no drift, and every child is guaranteed at least one
+/// cell as long as there are enough cells to go around.
+pub fn split_sizes(weights: &[f32], total: u16) -> Vec<u16> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let sum: f32 = weights.iter().sum();
+    let sum = if sum > 0.0 && sum.is_finite() { sum } else { n as f32 };
+    let mut sizes = Vec::with_capacity(n);
+    let mut acc = 0.0f32;
+    let mut placed = 0u16;
+    for (i, w) in weights.iter().enumerate() {
+        let w = if w.is_finite() && *w > 0.0 { *w } else { 0.0 };
+        acc += w / sum;
+        let edge = if i + 1 == n { total } else { (acc * total as f32).round() as u16 };
+        let edge = edge.min(total);
+        let size = edge.saturating_sub(placed);
+        sizes.push(size);
+        placed = edge;
+    }
+    // Nobody gets zero while there is a cell to spare: take from the largest.
+    if total as usize >= n {
+        loop {
+            let Some(zero) = sizes.iter().position(|s| *s == 0) else { break };
+            let (big, _) = sizes
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| **s)
+                .map(|(i, s)| (i, *s))
+                .unwrap_or((0, 0));
+            if sizes[big] < 2 {
+                break;
+            }
+            sizes[big] -= 1;
+            sizes[zero] += 1;
+        }
+    }
+    sizes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(name: &str) -> Leaf {
+        Leaf::new(format!("@{name}"), format!("%{name}")).with_title(name)
+    }
+
+    fn tree2() -> (Tree, NodeId, NodeId) {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        (t, a, b)
+    }
+
+    fn windows_in_order(t: &Tree) -> Vec<String> {
+        t.leaves().iter().filter_map(|id| t.leaf(*id)).map(|l| l.window.clone()).collect()
+    }
+
+    #[test]
+    fn a_fresh_tree_holds_one_focused_leaf() {
+        let (t, a) = Tree::with_leaf(leaf("a"));
+        assert_eq!(t.leaves(), vec![a]);
+        assert_eq!(t.focused_leaf(), Some(a));
+        assert_eq!(t.parent(a), Some(t.root));
+    }
+
+    #[test]
+    fn splitting_along_the_parent_layout_inserts_a_sibling() {
+        let (t, a, b) = tree2();
+        assert_eq!(t.children(t.root), &[a, b]);
+        assert_eq!(t.focused_leaf(), Some(b));
+        // Weights stay normalized and the new pane took half of a's share.
+        let w = &t.container(t.root).unwrap().weights;
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!((w[0] - 0.5).abs() < 1e-5, "weights were {w:?}");
+    }
+
+    #[test]
+    fn splitting_across_the_parent_layout_wraps_in_a_new_container() {
+        let (mut t, _a, b) = tree2();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        // b and c now live in a vertical container that took b's slot.
+        let wrapper = t.parent(c).unwrap();
+        assert_ne!(wrapper, t.root);
+        assert_eq!(t.container(wrapper).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.children(wrapper), &[b, c]);
+        assert_eq!(t.container(t.root).unwrap().children.len(), 2);
+        // The wrapper inherited b's half, so a is untouched.
+        let w = &t.container(t.root).unwrap().weights;
+        assert!((w[0] - 0.5).abs() < 1e-5, "weights were {w:?}");
+    }
+
+    #[test]
+    fn every_equal_share_really_is_equal() {
+        // Weights are renormalized after each attach, so "equal" has to mean
+        // the average of the existing weights. Getting this wrong produced a
+        // 2:1 wrap that looked deliberate.
+        let (mut t, _a, b) = tree2();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        let wrapper = t.parent(c).unwrap();
+        let w = t.container(wrapper).unwrap().weights.clone();
+        assert!((w[0] - 0.5).abs() < 1e-5 && (w[1] - 0.5).abs() < 1e-5, "wrap gave {w:?}");
+        let rects = t.layout(Rect::new(0, 0, 100, 40));
+        assert_eq!(rects[b].height, 20);
+        assert_eq!(rects[c].height, 20);
+
+        // A third sibling makes even thirds, not a shrinking tail.
+        let d = t.push_leaf(t.root, leaf("d"));
+        let w = t.container(t.root).unwrap().weights.clone();
+        assert!(w.iter().all(|x| (x - 1.0 / 3.0).abs() < 1e-5), "thirds gave {w:?}");
+        let _ = d;
+
+        // And growing the workspace splits it down the middle.
+        let (mut t, a, _b) = tree2();
+        assert!(t.move_node(a, Direction::Up));
+        let w = t.container(t.root).unwrap().weights.clone();
+        assert!((w[0] - 0.5).abs() < 1e-5, "grow_root gave {w:?}");
+    }
+
+    #[test]
+    fn nesting_has_no_depth_limit() {
+        let (mut t, mut cur) = Tree::with_leaf(leaf("0"));
+        for i in 1..12 {
+            let layout = if i % 2 == 0 { Layout::SplitH } else { Layout::SplitV };
+            cur = t.split(cur, layout, leaf(&i.to_string())).unwrap();
+        }
+        assert_eq!(t.leaves().len(), 12);
+        // Every leaf is still reachable from the root and gets real screen.
+        let rects = t.layout(Rect::new(0, 0, 200, 60));
+        for id in t.leaves() {
+            assert!(rects.get(id).is_some(), "leaf {id:?} got no rect");
+        }
+    }
+
+    #[test]
+    fn focus_order_is_separate_from_display_order() {
+        let (mut t, a, b) = tree2();
+        t.focus(a);
+        assert_eq!(t.children(t.root), &[a, b], "display order must not move");
+        assert_eq!(t.container(t.root).unwrap().focus_order, vec![a, b]);
+        t.focus(b);
+        assert_eq!(t.container(t.root).unwrap().focus_order, vec![b, a]);
+        assert_eq!(t.children(t.root), &[a, b]);
+    }
+
+    #[test]
+    fn directional_focus_walks_up_to_a_matching_axis() {
+        // Layout: a | (b over c)
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        t.focus(c);
+        // Left from c has no horizontal sibling in c's own parent, so it
+        // bubbles to the root and lands on a.
+        assert_eq!(t.focus_target(c, Direction::Left), Some(a));
+        assert_eq!(t.focus_target(c, Direction::Up), Some(b));
+        assert_eq!(t.focus_target(c, Direction::Down), None);
+        // From a, right descends into the vertical container's focused child.
+        assert_eq!(t.focus_target(a, Direction::Right), Some(c));
+        t.focus(b);
+        assert_eq!(t.focus_target(a, Direction::Right), Some(b));
+    }
+
+    #[test]
+    fn focus_dir_reports_when_there_is_nowhere_to_go() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        assert!(!t.focus_dir(Direction::Right));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        assert!(t.focus_dir(Direction::Left));
+        assert_eq!(t.focused_leaf(), Some(a));
+        assert!(t.focus_dir(Direction::Right));
+        assert_eq!(t.focused_leaf(), Some(b));
+    }
+
+    #[test]
+    fn tabs_move_horizontally_and_stacks_vertically() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        t.retype(a, Layout::Tabbed);
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::Tabbed);
+        assert_eq!(t.focus_target(a, Direction::Right), Some(b));
+        assert_eq!(t.focus_target(a, Direction::Down), None);
+        t.retype(a, Layout::Stacked);
+        assert_eq!(t.focus_target(a, Direction::Down), Some(b));
+        assert_eq!(t.focus_target(a, Direction::Right), None);
+    }
+
+    #[test]
+    fn closing_a_leaf_returns_its_window_and_refocuses() {
+        let (mut t, a, b) = tree2();
+        t.focus(b);
+        let removed = t.close(b);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].window, "@b");
+        assert_eq!(t.leaves(), vec![a]);
+        assert_eq!(t.focused_leaf(), Some(a));
+    }
+
+    #[test]
+    fn closing_a_container_reports_every_window_under_it() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        let wrapper = t.parent(c).unwrap();
+        let removed = t.close(wrapper);
+        let mut windows: Vec<_> = removed.iter().map(|l| l.window.clone()).collect();
+        windows.sort();
+        assert_eq!(windows, vec!["@b", "@c"]);
+        assert_eq!(t.leaves(), vec![a]);
+        assert_eq!(t.focused_leaf(), Some(a));
+    }
+
+    #[test]
+    fn detaching_prunes_the_wrapper_it_leaves_behind() {
+        // a | (b over c): closing c must not leave a one-child vertical
+        // container wrapping b, or repeated splits would stack wrappers up.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        let before = t.len();
+        t.close(c);
+        assert_eq!(t.children(t.root), &[a, b]);
+        assert_eq!(t.parent(b), Some(t.root));
+        assert_eq!(t.len(), before - 2, "the wrapper container must be gone too");
+        let w = &t.container(t.root).unwrap().weights;
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn splitting_a_lone_child_reorients_its_parent() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        // The root held only `a`, so it changed orientation rather than
+        // growing a wrapper container around a single child.
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.children(t.root), &[a, b]);
+        assert_eq!(t.len(), 3);
+    }
+
+    #[test]
+    fn closing_the_last_leaf_empties_the_tree_without_losing_the_root() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        t.close(a);
+        assert!(t.is_empty());
+        assert!(t.nodes.contains_key(t.root));
+        assert_eq!(t.focused, t.root);
+    }
+
+    #[test]
+    fn moving_swaps_two_side_by_side_leaves() {
+        let (mut t, a, _b) = tree2();
+        assert!(t.move_node(a, Direction::Right));
+        assert_eq!(windows_in_order(&t), vec!["@b", "@a"]);
+        assert_eq!(t.focused_leaf(), Some(a));
+        assert!(!t.move_node(a, Direction::Right), "already at the edge");
+    }
+
+    #[test]
+    fn moving_into_a_neighboring_container_enters_from_the_near_side() {
+        // a | (b over c); moving a right should put it inside the vertical
+        // container, at the top.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        assert!(t.move_node(a, Direction::Right));
+        // Root was left holding only the vertical container, so it absorbed it:
+        // the result is one vertical workspace with a on top, not a workspace
+        // wrapping a container wrapping everything.
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.children(t.root), &[a, b, c]);
+        assert_eq!(t.focused_leaf(), Some(a));
+    }
+
+    #[test]
+    fn moving_out_of_a_container_bubbles_to_the_ancestor() {
+        // a | (b over c): moving c left should make it a's sibling at the root.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        assert!(t.move_node(c, Direction::Left));
+        assert_eq!(t.parent(c), Some(t.root));
+        assert_eq!(t.children(t.root), &[a, c, b]);
+        // b's wrapper was pruned on the way out.
+        assert_eq!(t.parent(b), Some(t.root));
+    }
+
+    #[test]
+    fn moving_against_every_axis_grows_the_workspace() {
+        let (mut t, a, _b) = tree2();
+        // Root is horizontal; moving a up has no vertical ancestor at all.
+        assert!(t.move_node(a, Direction::Up));
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.children(t.root).len(), 2);
+        assert_eq!(t.children(t.root)[0], a, "moved up means placed first");
+        assert_eq!(t.leaves().len(), 2);
+        assert_eq!(t.focused_leaf(), Some(a));
+    }
+
+    #[test]
+    fn a_single_leaf_reorients_the_workspace_instead_of_wrapping_it() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        assert!(t.move_node(a, Direction::Down));
+        assert_eq!(t.container(t.root).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn resize_moves_weight_between_neighbors_only() {
+        let (mut t, a, b) = tree2();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        let before: Vec<f32> = t.container(t.root).unwrap().weights.clone();
+        assert!(t.resize(b, Direction::Right, 0.1));
+        let after: Vec<f32> = t.container(t.root).unwrap().weights.clone();
+        assert!((after[0] - before[0]).abs() < 1e-5, "a must not move");
+        assert!(after[1] > before[1]);
+        assert!(after[2] < before[2]);
+        assert!((after.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert_eq!(t.leaves(), vec![a, b, c]);
+    }
+
+    #[test]
+    fn resize_never_collapses_a_pane_to_nothing() {
+        let (mut t, _a, b) = tree2();
+        for _ in 0..50 {
+            t.resize(b, Direction::Left, 0.5);
+        }
+        let w = &t.container(t.root).unwrap().weights;
+        assert!(w.iter().all(|x| *x >= MIN_WEIGHT * 0.9), "weights were {w:?}");
+    }
+
+    #[test]
+    fn resize_ignores_a_group_and_walks_further_up() {
+        // A tabbed container has no borders to resize, so a resize inside one
+        // must apply to the container's own parent instead.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        t.retype(c, Layout::Tabbed);
+        let wrapper = t.parent(c).unwrap();
+        assert!(t.resize(c, Direction::Left, 0.1));
+        let w = &t.container(t.root).unwrap().weights;
+        assert!(w[1] > w[0], "the tabbed container should have grown: {w:?}");
+        assert_eq!(t.container(wrapper).unwrap().layout, Layout::Tabbed);
+    }
+
+    #[test]
+    fn set_split_places_a_border_absolutely() {
+        let (mut t, _a, _b) = tree2();
+        assert!(t.set_split(t.root, 0, 0.25));
+        let w = &t.container(t.root).unwrap().weights;
+        assert!((w[0] - 0.25).abs() < 1e-5, "weights were {w:?}");
+        // Out-of-range clamps instead of inverting the panes.
+        assert!(t.set_split(t.root, 0, -5.0));
+        let w = &t.container(t.root).unwrap().weights;
+        assert!(w[0] > 0.0 && w[0] < 0.1, "weights were {w:?}");
+        assert!(!t.set_split(t.root, 9, 0.5));
+    }
+
+    #[test]
+    fn rects_come_out_of_weights_and_tile_the_area_exactly() {
+        let (mut t, _a, _b) = tree2();
+        t.set_split(t.root, 0, 0.3);
+        let area = Rect::new(0, 0, 100, 40);
+        let rects = t.layout(area);
+        let leaves = t.leaves();
+        let a = rects[leaves[0]];
+        let b = rects[leaves[1]];
+        assert_eq!(a.width + b.width, 100, "the split must consume the whole width");
+        assert_eq!(a.x, 0);
+        assert_eq!(b.x, a.width);
+        assert_eq!(a.height, 40);
+        assert_eq!(a.width, 30);
+    }
+
+    #[test]
+    fn split_sizes_never_drift_and_never_starve() {
+        for total in [1u16, 3, 7, 80, 97, 200] {
+            for n in 1..8usize {
+                let weights = vec![1.0 / n as f32; n];
+                let sizes = split_sizes(&weights, total);
+                assert_eq!(sizes.iter().sum::<u16>(), total, "n={n} total={total}");
+                if total as usize >= n {
+                    assert!(sizes.iter().all(|s| *s > 0), "n={n} total={total} -> {sizes:?}");
+                }
+            }
+        }
+        // Lopsided weights still add up.
+        let sizes = split_sizes(&[0.05, 0.9, 0.05], 37);
+        assert_eq!(sizes.iter().sum::<u16>(), 37);
+        assert!(sizes.iter().all(|s| *s > 0), "{sizes:?}");
+    }
+
+    #[test]
+    fn tabbed_shows_only_the_focused_child_under_a_header() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        t.retype(a, Layout::Tabbed);
+        t.focus(b);
+        let rects = t.layout(Rect::new(0, 0, 80, 24));
+        assert_eq!(rects[b], Rect::new(0, 1, 80, 23), "focused tab fills the body");
+        assert_eq!(rects[a].height, 0, "hidden tabs get no area");
+        t.focus(a);
+        let rects = t.layout(Rect::new(0, 0, 80, 24));
+        assert_eq!(rects[a], Rect::new(0, 1, 80, 23));
+        assert_eq!(rects[b].height, 0);
+    }
+
+    #[test]
+    fn stacked_reserves_a_title_row_per_child() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        t.retype(a, Layout::Stacked);
+        t.focus(c);
+        let rects = t.layout(Rect::new(0, 0, 80, 24));
+        assert_eq!(rects[c], Rect::new(0, 3, 80, 21));
+        assert_eq!(rects[a].height, 0);
+        assert_eq!(rects[b].height, 0);
+    }
+
+    #[test]
+    fn commit_layout_reports_only_leaves_that_actually_moved() {
+        let (mut t, a, b) = tree2();
+        let area = Rect::new(0, 0, 100, 40);
+        let rects = t.layout(area);
+        let changed = t.commit_layout(&rects);
+        assert_eq!(changed.len(), 2, "first pass moves both leaves off the default rect");
+        // Same area again: nothing changed, so the engine has no tmux work.
+        let rects = t.layout(area);
+        assert!(t.commit_layout(&rects).is_empty());
+        // Only one side of a border move is enough to make both neighbors dirty.
+        t.set_split(t.root, 0, 0.8);
+        let rects = t.layout(area);
+        let changed = t.commit_layout(&rects);
+        assert_eq!(changed.len(), 2);
+        assert!(changed.contains(&a) && changed.contains(&b));
+    }
+
+    #[test]
+    fn mutations_mark_the_tree_dirty_and_draining_clears_it() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let _ = t.take_dirty();
+        assert!(!t.is_dirty(), "a freshly drained tree is idle");
+        t.split(a, Layout::SplitV, leaf("b"));
+        assert!(t.is_dirty());
+        let d = t.take_dirty();
+        assert!(!d.is_empty());
+        assert!(!t.is_dirty());
+        // Focus is a mutation too: the chrome has to redraw.
+        t.focus(a);
+        assert!(t.is_dirty());
+    }
+
+    #[test]
+    fn dirty_entries_are_idempotent() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let _ = t.take_dirty();
+        t.mark_dirty(a);
+        t.mark_dirty(a);
+        t.mark_dirty(a);
+        assert_eq!(t.take_dirty(), vec![a]);
+    }
+
+    #[test]
+    fn reparent_beside_moves_an_existing_subtree() {
+        // a | b | c, then drop c to the left of a.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        assert!(t.reparent_beside(c, a, Layout::SplitH, false));
+        assert_eq!(windows_in_order(&t), vec!["@c", "@a", "@b"]);
+        assert_eq!(t.focused_leaf(), Some(c));
+    }
+
+    #[test]
+    fn reparent_beside_across_the_axis_wraps_the_target() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        // Drop c below a: a gets wrapped in a vertical container.
+        assert!(t.reparent_beside(c, a, Layout::SplitV, true));
+        let wrapper = t.parent(c).unwrap();
+        assert_eq!(t.container(wrapper).unwrap().layout, Layout::SplitV);
+        assert_eq!(t.children(wrapper), &[a, c]);
+        assert_eq!(t.children(t.root), &[wrapper, b]);
+    }
+
+    #[test]
+    fn reparent_into_group_creates_the_group_on_demand() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
+        assert!(t.reparent_into_group(c, a, Layout::Tabbed));
+        let group = t.parent(c).unwrap();
+        assert_eq!(t.container(group).unwrap().layout, Layout::Tabbed);
+        assert_eq!(t.children(group), &[a, c]);
+        assert_eq!(t.children(t.root), &[group, b]);
+        // Dropping onto a member of an existing group just joins it.
+        let d = t.split(b, Layout::SplitH, leaf("d")).unwrap();
+        assert!(t.reparent_into_group(d, a, Layout::Tabbed));
+        assert_eq!(t.children(group), &[a, c, d]);
+    }
+
+    #[test]
+    fn a_node_cannot_be_dropped_into_its_own_descendant() {
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        let wrapper = t.parent(c).unwrap();
+        assert!(!t.reparent_beside(wrapper, c, Layout::SplitH, true));
+        assert!(!t.reparent_into_group(wrapper, b, Layout::Tabbed));
+        // The tree survived the refusal intact.
+        assert_eq!(t.leaves().len(), 3);
+        assert_eq!(t.parent(c), Some(wrapper));
+    }
+
+    #[test]
+    fn content_sits_inside_the_chrome_and_vanishes_when_there_is_no_room() {
+        assert_eq!(content_rect(Rect::new(4, 2, 20, 10)), Rect::new(5, 3, 18, 8));
+        // Exactly at the minimum there is one cell of content left.
+        assert_eq!(content_rect(Rect::new(0, 0, 3, 3)), Rect::new(1, 1, 1, 1));
+        // Below it, and for a hidden tab, there is no content area at all.
+        assert_eq!(content_rect(Rect::new(7, 7, 2, 9)).width, 0);
+        assert_eq!(content_rect(Rect::new(7, 7, 0, 0)).height, 0);
+    }
+
+    #[test]
+    fn leaves_are_addressable_by_tmux_id() {
+        let (t, a, b) = tree2();
+        assert_eq!(t.leaf_by_window("@a"), Some(a));
+        assert_eq!(t.leaf_by_pane("%b"), Some(b));
+        assert_eq!(t.leaf_by_window("@nope"), None);
+    }
+
+    #[test]
+    fn a_tree_round_trips_through_serialization() {
+        // M3 persistence and M7's full-tree snapshot both depend on this.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        t.retype(b, Layout::Tabbed);
+        t.focus(a);
+        let json = serde_json::to_string(&t).unwrap();
+        let back: Tree = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.leaves().len(), 2);
+        assert_eq!(
+            back.focused_leaf().and_then(|id| back.leaf(id)).map(|l| l.window.clone()),
+            Some("@a".to_string())
+        );
+        assert_eq!(back.container(back.root).unwrap().layout, Layout::Tabbed);
+        assert_eq!(windows_in_order(&back), vec!["@a", "@b"]);
+    }
+}

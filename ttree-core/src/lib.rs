@@ -5,6 +5,8 @@
 
 pub mod actions;
 pub mod config;
+pub mod control_mode;
 pub mod input;
 pub mod theme;
 pub mod tmux_client;
+pub mod tmux_socket;

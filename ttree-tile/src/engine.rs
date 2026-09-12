@@ -1,0 +1,634 @@
+//! The tiling server: the one process that talks to tmux.
+//!
+//! Everything that mutates the workspace goes through [`Engine::apply`],
+//! whether it came from this instance's keyboard, from its mouse, or over the
+//! socket from a second instance. That single entry point is what makes "one
+//! authority, any number of clients" true rather than aspirational: there is
+//! exactly one place where a `resize-window` or a `send-keys` can originate.
+//!
+//! The performance rules from the spec live here as code, not as intentions:
+//! [`Engine::relayout`] recomputes every rect from the weights, and then issues
+//! tmux calls *only* for the leaves whose rect actually changed.
+
+use anyhow::Result;
+use ratatui::layout::Rect;
+use serde::{Deserialize, Serialize};
+use slotmap::SecondaryMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+use ttree_core::control_mode::{ControlClient, Notification};
+use ttree_core::tmux_socket::TmuxSocket;
+
+use crate::persist;
+use crate::terms::Terms;
+use crate::tmux_tile::{self, Session};
+use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
+
+/// Every way the workspace can change.
+///
+/// Serializable because a second instance sends these over the socket rather
+/// than mutating anything itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Action {
+    /// Focus a specific node (a mouse click, or a client's request).
+    FocusNode(NodeId),
+    FocusDir(Direction),
+    MoveDir(Direction),
+    /// Split the focused leaf and run `command` (or the shell) in the new one.
+    Split {
+        layout: Layout,
+        command: Option<String>,
+    },
+    Retype(Layout),
+    Close,
+    CloseNode(NodeId),
+    Resize {
+        dir: Direction,
+        frac: f32,
+    },
+    /// Put the border between two children of a container at an absolute
+    /// share. The border-drag path.
+    SetSplit {
+        container: NodeId,
+        index: usize,
+        share: f32,
+    },
+    ReparentBeside {
+        id: NodeId,
+        target: NodeId,
+        layout: Layout,
+        after: bool,
+    },
+    ReparentIntoGroup {
+        id: NodeId,
+        target: NodeId,
+        layout: Layout,
+    },
+    Respawn(NodeId),
+    /// Pull an existing window from elsewhere on the same tmux server in.
+    Import(String),
+    /// Bytes for the focused leaf's pane.
+    Input(Vec<u8>),
+    /// Bytes for a specific leaf, so a click-to-focus and the keystroke that
+    /// follows it cannot race.
+    InputTo {
+        node: NodeId,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Live,
+    /// The control connection is gone. The view shows a banner and the engine
+    /// retries with backoff.
+    Reconnecting {
+        attempts: u32,
+        reason: Option<String>,
+    },
+}
+
+pub struct Engine {
+    pub tree: Tree,
+    pub terms: Arc<Terms>,
+    pub session: Session,
+    pub socket: TmuxSocket,
+    ctl: Option<ControlClient>,
+    notes: mpsc::UnboundedReceiver<Notification>,
+    /// The last computed layout, kept allocated across frames.
+    pub rects: SecondaryMap<NodeId, Rect>,
+    pub area: Rect,
+    pub status: Status,
+    pub layout_file: Option<PathBuf>,
+    /// A structural change happened that the layout file does not have yet.
+    layout_unsaved: Option<Instant>,
+    /// When the next reconnect attempt is due.
+    retry_at: Option<Instant>,
+    /// A short-lived line for the status bar.
+    pub message: Option<(String, Instant)>,
+    /// Set when tmux told us a window's pane set changed, so the next tick
+    /// re-reads the window list instead of guessing.
+    windows_stale: bool,
+}
+
+impl Engine {
+    /// Bring up the session, the control connection, and the tree.
+    pub async fn start(
+        socket: TmuxSocket,
+        session_name: &str,
+        area: Rect,
+        restore: bool,
+    ) -> Result<Engine> {
+        let content = content_rect(area);
+        let session = Session::ensure(&socket, session_name, content.width, content.height).await?;
+        let terms = Terms::new();
+        let (ctl, notes) =
+            ControlClient::attach(&socket, &session.id, terms.clone() as Arc<_>).await?;
+
+        let layout_file = persist::layout_path(session_name, &socket.slug());
+        let saved = if restore {
+            layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
+        } else {
+            None
+        };
+
+        let live = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
+        let mut tree = match &saved {
+            Some(s) => persist::from_saved(s),
+            None => Tree::new(Layout::SplitH),
+        };
+        let plan = persist::reconcile(&mut tree, &live);
+
+        let mut engine = Engine {
+            tree,
+            terms,
+            session,
+            socket,
+            ctl: Some(ctl),
+            notes,
+            rects: SecondaryMap::new(),
+            area,
+            status: Status::Live,
+            layout_file,
+            layout_unsaved: None,
+            retry_at: None,
+            message: None,
+            windows_stale: false,
+        };
+
+        // Adopt what is alive, then bring back what is not.
+        for info in &live {
+            if let Some(id) = engine.tree.leaf_by_window(&info.window) {
+                engine.adopt(id, info);
+            }
+        }
+        for id in plan.respawn {
+            if let Err(e) = engine.respawn(id).await {
+                engine.note(format!("could not respawn a pane: {e}"));
+            }
+        }
+        // An empty workspace (no saved layout, nothing running) starts with one
+        // shell, because a tiling manager with nothing in it cannot be used.
+        if engine.tree.leaves().is_empty() {
+            engine.spawn_first_leaf().await?;
+        }
+        if engine.tree.focused_leaf().is_none() {
+            if let Some(first) = engine.tree.leaves().first().copied() {
+                engine.tree.focus(first);
+            }
+        }
+        Ok(engine)
+    }
+
+    fn adopt(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
+        let content = self
+            .tree
+            .leaf(id)
+            .map(|l| content_rect(l.rect))
+            .unwrap_or_else(|| content_rect(self.area));
+        if let Some(leaf) = self.tree.leaf_mut(id) {
+            leaf.window = info.window.clone();
+            leaf.pane = info.pane.clone();
+            leaf.panes = info.panes;
+            if leaf.title.is_empty() {
+                leaf.title = info.name.clone();
+            }
+            leaf.dead = None;
+        }
+        let rows = content.height.max(1);
+        let cols = content.width.max(1);
+        self.terms.ensure(&info.pane, rows, cols);
+        self.terms.resize(&info.pane, rows, cols);
+    }
+
+    async fn spawn_first_leaf(&mut self) -> Result<()> {
+        let (window, pane) = self.new_window(None).await?;
+        let root = self.tree.root;
+        let leaf = Leaf::new(window, pane.clone());
+        let id = self.tree.push_leaf(root, leaf);
+        let content = content_rect(self.area);
+        self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+        self.tree.focus(id);
+        self.layout_unsaved = Some(Instant::now());
+        Ok(())
+    }
+
+    async fn new_window(&self, command: Option<&str>) -> Result<(String, String)> {
+        let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+        tmux_tile::new_window(ctl, &self.session.id, command).await
+    }
+
+    /// Bring a leaf whose window died back to life, reusing its saved command.
+    pub async fn respawn(&mut self, id: NodeId) -> Result<()> {
+        let command = self.tree.leaf(id).and_then(|l| l.command.clone());
+        let (window, pane) = self.new_window(command.as_deref()).await?;
+        let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
+        if let Some(leaf) = self.tree.leaf_mut(id) {
+            leaf.window = window;
+            leaf.pane = pane.clone();
+            leaf.dead = None;
+            leaf.rect = Rect::default(); // force a resize on the next pass
+        }
+        self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+        self.layout_unsaved = Some(Instant::now());
+        Ok(())
+    }
+
+    /// The single mutation entry point.
+    pub async fn apply(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::FocusNode(id) => {
+                let target = self.tree.descend_focus(id).unwrap_or(id);
+                self.tree.focus(target);
+            }
+            Action::FocusDir(dir) => {
+                self.tree.focus_dir(dir);
+            }
+            Action::MoveDir(dir) => {
+                if let Some(focused) = self.tree.focused_leaf() {
+                    self.tree.move_node(focused, dir);
+                    self.layout_unsaved = Some(Instant::now());
+                }
+            }
+            Action::Split { layout, command } => {
+                let Some(target) = self.tree.focused_leaf().or(Some(self.tree.root)) else {
+                    return Ok(());
+                };
+                let (window, pane) = self.new_window(command.as_deref()).await?;
+                let mut leaf = Leaf::new(window, pane.clone());
+                leaf.command = command;
+                let content = content_rect(self.area);
+                self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+                if layout.is_group() {
+                    self.tree.add_to_group(target, layout, leaf);
+                } else {
+                    self.tree.split(target, layout, leaf);
+                }
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::Retype(layout) => {
+                if let Some(focused) = self.tree.focused_leaf() {
+                    self.tree.retype(focused, layout);
+                    self.layout_unsaved = Some(Instant::now());
+                }
+            }
+            Action::Close => {
+                if let Some(focused) = self.tree.focused_leaf() {
+                    self.close_node(focused);
+                }
+            }
+            Action::CloseNode(id) => self.close_node(id),
+            Action::Resize { dir, frac } => {
+                if let Some(focused) = self.tree.focused_leaf() {
+                    self.tree.resize(focused, dir, frac);
+                    self.layout_unsaved = Some(Instant::now());
+                }
+            }
+            Action::SetSplit { container, index, share } => {
+                self.tree.set_split(container, index, share);
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::ReparentBeside { id, target, layout, after } => {
+                self.tree.reparent_beside(id, target, layout, after);
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::ReparentIntoGroup { id, target, layout } => {
+                self.tree.reparent_into_group(id, target, layout);
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::Respawn(id) => self.respawn(id).await?,
+            Action::Import(window) => {
+                let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+                let info = tmux_tile::import_window(ctl, &self.session.id, &window).await?;
+                let target = self.tree.focused_leaf();
+                let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());
+                leaf.title = info.name.clone();
+                leaf.panes = info.panes;
+                let content = content_rect(self.area);
+                self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
+                match target {
+                    Some(t) => {
+                        self.tree.split(t, Layout::SplitH, leaf);
+                    }
+                    None => {
+                        let root = self.tree.root;
+                        let id = self.tree.push_leaf(root, leaf);
+                        self.tree.focus(id);
+                    }
+                }
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::Input(bytes) => {
+                if let Some(focused) = self.tree.focused_leaf() {
+                    self.send_input(focused, &bytes);
+                }
+            }
+            Action::InputTo { node, bytes } => self.send_input(node, &bytes),
+        }
+        Ok(())
+    }
+
+    fn close_node(&mut self, id: NodeId) {
+        let removed = self.tree.close(id);
+        for leaf in removed {
+            if !leaf.window.is_empty() {
+                if let Some(ctl) = &self.ctl {
+                    let _ = ctl.send(tmux_tile::kill_window_cmd(&leaf.window));
+                }
+            }
+            if !leaf.pane.is_empty() {
+                self.terms.remove(&leaf.pane);
+            }
+        }
+        self.layout_unsaved = Some(Instant::now());
+    }
+
+    /// Write bytes to a leaf's pane. Fire and forget: the reply carries nothing
+    /// and waiting for it would put a round trip in front of every keystroke.
+    pub fn send_input(&self, node: NodeId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(leaf) = self.tree.leaf(node) else { return };
+        if leaf.pane.is_empty() || leaf.is_dead() {
+            return;
+        }
+        if let Some(ctl) = &self.ctl {
+            let _ = ctl.send(tmux_tile::send_keys_cmd(&leaf.pane, bytes));
+        }
+    }
+
+    /// Recompute the layout and push only real changes to tmux.
+    pub async fn relayout(&mut self, area: Rect) {
+        self.area = area;
+        self.tree.layout_into(area, &mut self.rects);
+        let changed = self.tree.commit_layout(&self.rects);
+        if changed.is_empty() {
+            return;
+        }
+        for id in changed {
+            let Some(leaf) = self.tree.leaf(id) else { continue };
+            if leaf.window.is_empty() || leaf.is_dead() {
+                continue;
+            }
+            let inner = content_rect(leaf.rect);
+            // A hidden tab has no area: leaving it at its last size means
+            // switching to it does not have to wait for a resize round trip.
+            if inner.width == 0 || inner.height == 0 {
+                continue;
+            }
+            let (window, pane) = (leaf.window.clone(), leaf.pane.clone());
+            // Parser first, so the repaint tmux sends back already fits.
+            self.terms.resize(&pane, inner.height, inner.width);
+            if let Some(ctl) = &self.ctl {
+                let _ = ctl.send(tmux_tile::resize_window_cmd(&window, inner.width, inner.height));
+            }
+        }
+    }
+
+    /// Handle everything the control client has queued, without blocking.
+    pub fn drain_notifications(&mut self) -> bool {
+        let mut saw_any = false;
+        while let Ok(note) = self.notes.try_recv() {
+            saw_any = true;
+            self.handle_notification(note);
+        }
+        // Flow control: tmux paused a pane because we fell behind. Resume it,
+        // having by now consumed the backlog.
+        for pane in self.terms.take_paused() {
+            if let Some(ctl) = &self.ctl {
+                let _ = ctl.send(tmux_tile::resume_cmd(&pane));
+            }
+        }
+        saw_any
+    }
+
+    pub fn handle_notification(&mut self, note: Notification) {
+        match note {
+            Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
+                if let Some(id) = self.tree.leaf_by_window(&window) {
+                    self.mark_dead(id, "the window closed");
+                }
+            }
+            Notification::WindowRenamed { window, name } => {
+                if let Some(id) = self.tree.leaf_by_window(&window) {
+                    if let Some(leaf) = self.tree.leaf_mut(id) {
+                        leaf.title = name;
+                    }
+                    self.tree.mark_dirty(id);
+                }
+            }
+            Notification::WindowPaneChanged { window, pane } => {
+                if let Some(id) = self.tree.leaf_by_window(&window) {
+                    let content =
+                        self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
+                    if let Some(leaf) = self.tree.leaf_mut(id) {
+                        if leaf.pane != pane {
+                            leaf.pane = pane.clone();
+                        }
+                    }
+                    self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+                    self.tree.mark_dirty(id);
+                }
+                self.windows_stale = true;
+            }
+            Notification::LayoutChange { window, .. } => {
+                // Someone split or unsplit the window in plain tmux. The pane
+                // count is chrome-visible, so refresh it.
+                if self.tree.leaf_by_window(&window).is_some() {
+                    self.windows_stale = true;
+                }
+            }
+            Notification::WindowAdd { window } => {
+                // A window appeared in our session that we did not create.
+                if self.tree.leaf_by_window(&window).is_none() {
+                    self.windows_stale = true;
+                }
+            }
+            Notification::Exit { reason } => {
+                self.status = Status::Reconnecting { attempts: 0, reason };
+                self.ctl = None;
+                self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+            }
+            // Output never arrives here: it goes straight into the leaf's
+            // screen from the control client's reader task.
+            Notification::Output { .. }
+            | Notification::Pause { .. }
+            | Notification::Continue { .. }
+            | Notification::SessionChanged { .. }
+            | Notification::SessionWindowChanged { .. }
+            | Notification::SessionsChanged
+            | Notification::Other { .. } => {}
+        }
+    }
+
+    fn mark_dead(&mut self, id: NodeId, why: &str) {
+        let pane = self.tree.leaf(id).map(|l| l.pane.clone()).unwrap_or_default();
+        if let Some(leaf) = self.tree.leaf_mut(id) {
+            leaf.dead = Some(why.to_string());
+            leaf.window.clear();
+            leaf.pane.clear();
+        }
+        if !pane.is_empty() {
+            self.terms.remove(&pane);
+        }
+        self.tree.mark_dirty(id);
+    }
+
+    /// Re-read the window list when tmux told us it changed, adopting anything
+    /// new and marking anything gone.
+    pub async fn refresh_windows(&mut self) {
+        if !self.windows_stale {
+            return;
+        }
+        self.windows_stale = false;
+        let Some(ctl) = self.ctl.as_ref() else { return };
+        let live = match tmux_tile::list_windows(ctl, &self.session.id).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        for info in &live {
+            match self.tree.leaf_by_window(&info.window) {
+                Some(id) => {
+                    let changed = self
+                        .tree
+                        .leaf(id)
+                        .map(|l| l.pane != info.pane || l.panes != info.panes)
+                        .unwrap_or(false);
+                    if changed {
+                        self.adopt(id, info);
+                        self.tree.mark_dirty(id);
+                    }
+                }
+                None => {
+                    // Adopt the stranger rather than leave it invisible.
+                    let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());
+                    leaf.title = info.name.clone();
+                    leaf.panes = info.panes;
+                    let root = self.tree.root;
+                    let id = self.tree.push_leaf(root, leaf);
+                    let content = content_rect(self.area);
+                    self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
+                    self.tree.mark_dirty(id);
+                    self.note(format!("adopted {} from tmux", info.name));
+                    self.layout_unsaved = Some(Instant::now());
+                }
+            }
+        }
+        // Leaves whose window is no longer listed are dead, even if we somehow
+        // missed the %window-close for them.
+        for id in self.tree.leaves() {
+            let window = self.tree.leaf(id).map(|l| l.window.clone()).unwrap_or_default();
+            if window.is_empty() {
+                continue;
+            }
+            if !live.iter().any(|w| w.window == window) {
+                self.mark_dead(id, "the window closed");
+            }
+        }
+    }
+
+    /// Retry the control connection after it dropped. Backs off up to a few
+    /// seconds so a dead tmux server does not become a spin loop.
+    pub async fn tick_reconnect(&mut self) {
+        let Status::Reconnecting { attempts, reason } = self.status.clone() else { return };
+        match self.retry_at {
+            Some(at) if at > Instant::now() => return,
+            _ => {}
+        }
+        let content = content_rect(self.area);
+        let attempt = attempts.saturating_add(1);
+        let reconnected = async {
+            let session =
+                Session::ensure(&self.socket, &self.session.name, content.width, content.height)
+                    .await
+                    .ok()?;
+            let (ctl, notes) =
+                ControlClient::attach(&self.socket, &session.id, self.terms.clone() as Arc<_>)
+                    .await
+                    .ok()?;
+            Some((session, ctl, notes))
+        }
+        .await;
+
+        match reconnected {
+            Some((session, ctl, notes)) => {
+                self.session = session;
+                self.ctl = Some(ctl);
+                self.notes = notes;
+                self.status = Status::Live;
+                self.retry_at = None;
+                self.windows_stale = true;
+                // Every rect has to be pushed again: the new server knows
+                // nothing about the sizes the old one had.
+                for id in self.tree.leaves() {
+                    if let Some(leaf) = self.tree.leaf_mut(id) {
+                        leaf.rect = Rect::default();
+                    }
+                }
+                self.refresh_windows().await;
+                // Windows that did not survive come back from the layout.
+                let ids: Vec<NodeId> = self
+                    .tree
+                    .leaves()
+                    .into_iter()
+                    .filter(|id| self.tree.leaf(*id).map(|l| l.window.is_empty()).unwrap_or(false))
+                    .collect();
+                for id in ids {
+                    let _ = self.respawn(id).await;
+                }
+                self.note("reconnected to tmux".to_string());
+            }
+            None => {
+                let backoff = Duration::from_millis((250u64 << attempt.min(5)).min(4000));
+                self.retry_at = Some(Instant::now() + backoff);
+                self.status = Status::Reconnecting { attempts: attempt, reason };
+            }
+        }
+    }
+
+    /// Save the layout if it changed and has settled. Debounced so a drag does
+    /// not write the file on every frame.
+    pub fn save_layout_if_needed(&mut self, debounce: Duration) {
+        let Some(changed_at) = self.layout_unsaved else { return };
+        if changed_at.elapsed() < debounce {
+            return;
+        }
+        self.layout_unsaved = None;
+        self.save_layout_now();
+    }
+
+    pub fn save_layout_now(&mut self) {
+        let Some(path) = self.layout_file.clone() else { return };
+        let saved = persist::to_saved(&self.tree, &self.session.name);
+        if let Err(e) = persist::save(&path, &saved) {
+            self.note(format!("could not save the layout: {e}"));
+        }
+        self.layout_unsaved = None;
+    }
+
+    pub fn note(&mut self, text: String) {
+        self.message = Some((text, Instant::now()));
+    }
+
+    /// The message to show, if it has not aged out.
+    pub fn current_message(&self) -> Option<&str> {
+        match &self.message {
+            Some((text, at)) if at.elapsed() < Duration::from_secs(4) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.ctl.as_ref().map(|c| c.is_alive()).unwrap_or(false)
+    }
+
+    /// Put the session's `window-size` back and save the layout: the exit path.
+    pub fn shutdown(&mut self) {
+        self.save_layout_now();
+        self.session.restore_blocking(&self.socket);
+    }
+}

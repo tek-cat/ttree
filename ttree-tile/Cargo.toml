@@ -1,0 +1,25 @@
+[package]
+name = "ttree-tile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "An i3-style tiling manager for live tmux windows, driven through tmux control mode."
+repository = "https://gitlab.com/tek.cat/ttree"
+homepage = "https://ttree.tek.cat"
+keywords = ["tmux", "tui", "tiling", "ratatui", "i3"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui        = { workspace = true }
+crossterm      = { workspace = true }
+tokio          = { workspace = true }
+anyhow         = { workspace = true }
+clap           = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+toml           = { workspace = true }
+tui-term       = { workspace = true }
+vt100          = { workspace = true }
+slotmap        = { workspace = true }
+tachyonfx      = { workspace = true }
+ttree-core     = { workspace = true }
