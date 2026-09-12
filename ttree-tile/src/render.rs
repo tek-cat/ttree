@@ -435,7 +435,7 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane"),
         ),
         (Mode::Resize, _, _) => {
-            (" RESIZE ", "l/h grow/shrink width  j/k grow/shrink height  Esc done".to_string())
+            (" RESIZE ", "h/j/k/l move the border that way  Esc done".to_string())
         }
         (Mode::Prefix, _, _) => (
             " PREFIX ",

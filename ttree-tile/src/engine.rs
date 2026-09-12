@@ -26,7 +26,7 @@ use crate::persist;
 use crate::sidebar;
 use crate::terms::{Terms, Wake};
 use crate::tmux_tile::{self, Session};
-use crate::tree::{content_rect, Axis, Direction, Layout, Leaf, NodeId, Tree};
+use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
 
 /// Every way the workspace can change.
 ///
@@ -46,11 +46,11 @@ pub enum Action {
     Retype(Layout),
     Close,
     CloseNode(NodeId),
-    /// Grow (`frac` > 0) or shrink (`frac` < 0) the focused pane along an
-    /// axis, by that share of its split.
+    /// Move the focused pane's border `step` of its split in `dir`, the way
+    /// tmux's `resize-pane` does.
     Resize {
-        axis: Axis,
-        frac: f32,
+        dir: Direction,
+        step: f32,
     },
     /// Put the border between two children of a container at an absolute
     /// share. The border-drag path.
@@ -348,9 +348,9 @@ impl Engine {
                 }
             }
             Action::CloseNode(id) => self.close_node(id),
-            Action::Resize { axis, frac } => {
+            Action::Resize { dir, step } => {
                 if let Some(focused) = self.tree.focused_leaf() {
-                    self.tree.resize(focused, axis, frac);
+                    self.tree.resize(focused, dir, step);
                     self.layout_unsaved = Some(Instant::now());
                 }
             }

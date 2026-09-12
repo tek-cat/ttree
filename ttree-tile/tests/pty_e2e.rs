@@ -958,9 +958,10 @@ fn u_unpacks_the_focused_window_and_the_title_says_it_can() {
 }
 
 #[test]
-fn resize_mode_shrinks_and_grows_the_left_pane_and_the_right_one() {
-    // The reported bug: in resize mode a pane at the edge of its split could
-    // grow but not shrink. h/l now shrink/grow width on any pane.
+fn resize_mode_moves_the_shared_border_the_way_the_key_points() {
+    // Keys are spatial: h moves the border between the two panes left and l
+    // moves it right, whichever pane has focus. So from the left pane h
+    // shrinks it, and from the right pane h grows it.
     let (tmux, mut tile) = two_panes("resizekeys");
     let width_of = |tmux: &TestTmux, index: usize| widths(tmux, "e2e")[index].1;
     let settle = |tmux: &TestTmux, before: u16, index: usize| {
@@ -973,29 +974,28 @@ fn resize_mode_shrinks_and_grows_the_left_pane_and_the_right_one() {
             std::thread::sleep(Duration::from_millis(60));
         }
     };
+    let press = |tile: &mut TileProcess, key: &[u8], times: usize| {
+        for _ in 0..times {
+            tile.send(key);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    };
 
-    // Focus the left pane and shrink it.
+    // From the left pane: h shrinks it, l grows it back past the start.
     tile.send(b"h");
     std::thread::sleep(Duration::from_millis(200));
     let start = width_of(&tmux, 0);
     tile.send(b"r");
     assert!(tile.wait_for("RESIZE", Duration::from_secs(10)), "{}", tile.contents());
-    for _ in 0..3 {
-        tile.send(b"h");
-        std::thread::sleep(Duration::from_millis(80));
-    }
+    press(&mut tile, b"h", 3);
     let shrunk = settle(&tmux, start, 0);
-    assert!(shrunk < start, "h should shrink the left pane: {start} -> {shrunk}");
-
-    // And grow it back past where it started.
-    for _ in 0..6 {
-        tile.send(b"l");
-        std::thread::sleep(Duration::from_millis(80));
-    }
+    assert!(shrunk < start, "h from the left pane should shrink it: {start} -> {shrunk}");
+    press(&mut tile, b"l", 6);
     let grown = settle(&tmux, shrunk, 0);
-    assert!(grown > start, "l should grow the left pane: {shrunk} -> {grown}");
+    assert!(grown > start, "l from the left pane should grow it: {shrunk} -> {grown}");
 
-    // The right pane, the other edge, shrinks with the same key.
+    // From the right pane the same keys move the same border the same way,
+    // which now grows or shrinks the other side.
     tile.send(b"\x1b");
     assert!(tile.wait_for("NORMAL", Duration::from_secs(10)), "{}", tile.contents());
     tile.send(b"l");
@@ -1003,14 +1003,17 @@ fn resize_mode_shrinks_and_grows_the_left_pane_and_the_right_one() {
     let right_start = width_of(&tmux, 1);
     tile.send(b"r");
     assert!(tile.wait_for("RESIZE", Duration::from_secs(10)));
-    for _ in 0..3 {
-        tile.send(b"h");
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    let right_shrunk = settle(&tmux, right_start, 1);
+    press(&mut tile, b"h", 3);
+    let right_grown = settle(&tmux, right_start, 1);
+    assert!(
+        right_grown > right_start,
+        "h from the right pane moves the border left, growing it: {right_start} -> {right_grown}"
+    );
+    press(&mut tile, b"l", 6);
+    let right_shrunk = settle(&tmux, right_grown, 1);
     assert!(
         right_shrunk < right_start,
-        "h should shrink the right pane too: {right_start} -> {right_shrunk}"
+        "l from the right pane moves the border right, shrinking it: {right_grown} -> {right_shrunk}"
     );
     // Wait for Esc to land before quitting: an Esc followed at once by the
     // prefix reads as a single Alt+C-b chord to the terminal parser.
