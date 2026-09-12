@@ -506,10 +506,8 @@ async fn a_saturated_pane_keeps_streaming_without_stalling_the_engine() {
     // Polled rather than timed: the shell in the pane has to start the command
     // first, and a fixed sleep makes this flaky when the suite runs several
     // tmux servers at once.
-    let flooded = eventually(&mut engine, Duration::from_secs(15), |_| {
-        terms.write_count() > 200_000
-    })
-    .await;
+    let flooded =
+        eventually(&mut engine, Duration::from_secs(15), |_| terms.write_count() > 200_000).await;
     let written = terms.write_count();
     assert!(flooded, "expected a real flood, saw {written} bytes");
 

@@ -1,7 +1,9 @@
 # Design: i3-style tiling manager for ttree
 
 Date: 2026-09-12
-Status: approved for planning (design presented in chat; no changes requested)
+Status: **implemented** (M0-M7; see "Implementation notes" at the end for what
+shipped, what the spikes found, and the two places the code deliberately
+departs from the sketch below)
 Related: [`docs/explorations/2026-09-10-i3-tiling-direction.md`](../../explorations/2026-09-10-i3-tiling-direction.md) - the spike that produced the architecture decision below.
 
 ## Decisions carried in from the spike
@@ -282,6 +284,8 @@ spawning what's missing.
 The three spikes are the ones identified in the exploration doc; each is a cheap,
 throwaway probe (tens of minutes), not a milestone deliverable in itself.
 
+All eight milestones are implemented. See "Implementation notes" below.
+
 ## Testing strategy
 
 - Tree mutation (split / move / close / retype) and rect-from-weights: pure functions,
@@ -313,3 +317,86 @@ throwaway probe (tens of minutes), not a milestone deliverable in itself.
   execs it against the same session) versus the two being launched independently.
 - VT-parser choice if `vt100` proves too limited on scrollback (evaluate `avt` or
   `wezterm-term` - noted as risk 4 in the exploration doc).
+
+## Implementation notes
+
+Written after building it. Everything above is the design as approved; this
+section records what the spikes actually found, the two places the code departs
+from the sketch, and the parts of the problem that only showed up once real tmux
+was involved.
+
+### What the spikes found
+
+All three ran against a private tmux socket (tmux 3.7c), never the user's
+server.
+
+1. **Independent per-window sizing under one control client: confirmed.** Three
+   windows in one session with `window-size manual` held 80x24, 40x10 and
+   120x40 simultaneously, and the processes inside them saw exactly those sizes
+   (`stty size`). One control client received `%output` for all three, including
+   the windows that were not active. A separate client attaching at 300x90 did
+   not disturb any of them. This is the property the whole design rests on.
+2. **Input latency: a non-issue.** A keystroke's round trip through
+   `send-keys` and back as `%output` measured 0.26 ms at the median and 0.34 ms
+   at p90, against 0.01 ms for a direct PTY. Both are far inside one frame, so
+   the control-mode indirection costs nothing a person can feel.
+3. **Throughput: 25 MB/s and ~99k `%output` lines per second** from four
+   saturated panes, with the control client's memory flat at 6.8 MB. Flow
+   control (`refresh-client -f pause-after=N`) does throttle when asked. The
+   conclusion shaped the code: output is parsed on the reader task and written
+   straight into the matching pane's screen, with no intermediate queue, so a
+   burst cannot grow memory while the renderer is behind. `%pause` is handled
+   and resumed rather than left to tmux.
+
+### Where the code departs from the sketch above
+
+- **The VT parser and its `generation` counter are not fields on `Leaf`.** They
+  live in a side table keyed by pane id (`terms.rs`). The tree has to serialize
+  for the layout file and for the snapshot a follower receives, and a terminal
+  screen can travel in neither. The generation guard behaves as specified; only
+  its storage moved. It also earns a second job: a frozen frame is discarded the
+  moment its pane's generation moves, so a drag can never show stale output.
+- **Followers receive full tree snapshots, not diffs.** The spec says "a stream
+  of diffs". Structural changes are user-paced and a tree is a few kilobytes, so
+  a snapshot per mutation costs nothing measurable and cannot desynchronize,
+  which a hand-rolled diff format could. The stream that genuinely needed to be
+  incremental is pane output, and that has its own binary frame kind. A
+  follower that falls behind is repainted from `contents_formatted` rather than
+  being sent a byte stream with a hole in it.
+
+### Things only real tmux revealed
+
+- **Attaching is itself a command.** A control client receives an unsolicited
+  `%begin`/`%end` block before any command of its own. Matching replies FIFO
+  without accounting for it shifts every reply by one, which surfaced as
+  `new-window` returning what `list-windows` had been asked for. `attach` now
+  waits for that block to pass before returning.
+- **The control stream is bytes, not text.** tmux escapes only bytes below
+  `0x20` and the backslash itself (as `\ooo` octal); UTF-8 continuation bytes
+  and `0x7f` pass through raw. Reading lines as `String` corrupts any non-ASCII
+  output, so the client parses `[u8]` throughout.
+- **A control client's stdin must stay open.** Closing it ends the client
+  immediately, which is easy to miss when driving one from a script.
+- **`%output` is keyed by pane, not window**, so the engine keeps a pane-to-leaf
+  mapping even though the tree is one window per leaf.
+- **An application's mouse-mode request does reach a control client**, live,
+  which is what makes forwarding clicks to the program in a pane work at all.
+
+### Testing
+
+Three layers, described in `CLAUDE.md`: pure unit tests for the tree, layout,
+hit testing, keymap, protocol and persistence; live-tmux tests driving the
+engine; and PTY tests driving the real binary, which is the only way to check
+the compositor, the mouse and multi-instance following. Every tmux-touching
+test runs on its own private socket and cleans up after itself.
+
+### Left undone, deliberately
+
+- **Multiple named workspaces** remain the stretch goal the spec called them.
+  `--session` gives one workspace per tmux session, which covers the same need
+  more coarsely.
+- **A leaf whose tmux window holds more than one pane** (someone split it with
+  plain tmux) composites only the active pane, and says so in the leaf's title
+  rather than pretending otherwise.
+- **`ttree` gaining a key that execs `ttree-tile`** is still open; the two are
+  launched independently.

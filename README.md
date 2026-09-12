@@ -24,6 +24,41 @@ Built to solve a specific problem: driving many concurrent AI agent sessions run
 - Works on any tmux socket, including `tmux -L name` and `tmux -S /path`
 - Real-time sync with tmux every 200ms, in a single tmux invocation per tick
 
+## ttree-tile: i3-style tiling over tmux
+
+The workspace also builds `ttree-tile`, a second binary that tiles **live tmux
+windows** the way i3 tiles application windows: arbitrarily nested splits, tabs
+and stacks, all on one screen, with tmux still doing the actual terminal work.
+
+```bash
+cargo install --path ttree-tile
+ttree-tile                       # a workspace in the `ttree-tile` tmux session
+ttree-tile --session work         # a different workspace
+ttree-tile --import @4            # pull an existing window in, still running
+```
+
+- One tmux **control-mode** client streams every pane's output at once, which is
+  what makes compositing many tmux windows onto one screen possible.
+- Panes are real tmux windows, so they survive ttree-tile exiting, and any plain
+  tmux client can still attach to one.
+- `Alt` plus a direction focuses, `Alt+Shift` moves, `Alt+Enter` opens a pane,
+  `Alt+w`/`Alt+s` make a container tabbed or stacked, `Alt+r` is resize mode,
+  `Alt+?` lists the rest. Everything ttree-tile does not claim goes to the pane.
+  Your tmux prefix works as a second trigger if your terminal eats `Alt`.
+- Mouse: click to focus, click a tab, drag a border to resize, drag a pane by
+  its frame (or with `Alt` held) to re-parent it, with a preview of where it will
+  land. A plain drag inside a pane still belongs to the program running there.
+- The layout is saved to `~/.config/ttree/tile-layout-<session>.toml` and
+  reconciled on start: windows still alive are adopted, missing ones respawned,
+  and anything someone else added to the session is picked up.
+- Start it a second time in another terminal and it follows the first, rendering
+  the same tree at its own size rather than fighting over window sizes.
+
+It runs on your normal tmux server (so `move-window` can import work that is
+already running) but keeps to one dedicated session, which is the only session
+whose `window-size` it sets, and it puts that back on exit. `-L name` / `-S
+/path` point it at another server.
+
 ## Stack
 
 - **Rust 2021** + Cargo
@@ -33,6 +68,7 @@ Built to solve a specific problem: driving many concurrent AI agent sessions run
 - [portable-pty](https://docs.rs/portable-pty): PTY spawning for the live preview
 - [vt100](https://docs.rs/vt100) + [tui-term](https://docs.rs/tui-term): VT100 parsing and rendering
 - [indexmap](https://docs.rs/indexmap): ordered session, window, and pane collections
+- [slotmap](https://docs.rs/slotmap) + [tachyonfx](https://docs.rs/tachyonfx): the tiling manager's container arena and its transitions
 
 ## Install
 

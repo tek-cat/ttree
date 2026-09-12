@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo build                  # debug build
 cargo build --release        # release build
-cargo install --path .       # install binary to ~/.cargo/bin/ttree (do this after every code change)
+cargo install --path .       # install ~/.cargo/bin/ttree (do this after every code change)
+cargo install --path ttree-tile   # install ~/.cargo/bin/ttree-tile (same rule)
 cargo check                  # fast type-check without linking
 cargo test --workspace        # unit tests
 cargo fmt --check             # what CI runs (formatting gate)
@@ -17,26 +18,77 @@ cargo clippy --workspace --all-targets --locked -- -D warnings   # what CI runs
 Lint with that exact clippy line. A bare `cargo clippy` skips test code, so it
 passes on things CI fails.
 
-Tests are `#[cfg(test)]` modules beside the code they cover: the input layer
-(SGR mouse encoding, the forwarding gate, the OSC 52 scanner, key encoding) in
-`ttree-core/src/input.rs`, tree flattening and selection in `src/state.rs`,
-style parsing in `ttree-core/src/theme.rs`. They are pure functions and need no
-tmux. Everything else does require a live tmux server, and the preview in
-particular can only be checked by driving a real PTY.
+Tests come in three layers.
+
+**Pure unit tests**, `#[cfg(test)]` beside the code they cover and needing no
+tmux: the input layer (SGR mouse encoding, the forwarding gate, the OSC 52
+scanner, key encoding) in `ttree-core/src/input.rs`, the control-mode protocol
+in `ttree-core/src/control_mode.rs`, tree flattening and selection in
+`src/state.rs`, style parsing in `ttree-core/src/theme.rs`, and most of
+`ttree-tile`: the container tree, layout arithmetic, hit testing, the keymap,
+persistence, IPC framing, and the input handling in `app.rs` (driven through a
+fake workspace, so clicks and keys are tested without a terminal).
+
+**Live-tmux tests** in `ttree-tile/tests/live_tmux.rs`, which drive the engine
+against a real tmux server.
+
+**PTY tests** in `ttree-tile/tests/pty_e2e.rs`, which run the real binary inside
+a `portable-pty` pair and read its screen back through a vt100 parser. This is
+the only way to check the compositor, the mouse, and multi-instance following;
+ttree's own preview has the same limitation.
+
+> **Never test against the user's tmux server.** Every tmux-touching test
+> creates its own private socket (`tmux -L ttree-tile-test-…`), kills that
+> server when it finishes, and removes the socket file. They also point
+> `XDG_CONFIG_HOME` at a temp dir so saved layouts and coordination sockets stay
+> out of the real `~/.config/ttree`. Follow that pattern for anything new:
+> resizing or killing a window on the ambient socket would disturb work the user
+> has running.
 
 ## Architecture
 
-ttree is a Cargo workspace: a shared `ttree-core` library crate, and the `ttree`
-binary (`src/`) built on ratatui + tokio. `ttree-core` holds the tmux client,
-the tmux-status-bar theme, config-directory resolution, and the terminal
-input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
-scanner, key encoding, the tmux-prefix matcher) - everything a second binary
-(the i3-style tiling manager planned in
-`docs/superpowers/specs/2026-09-12-i3-tiling-design.md`) needs without
-duplicating it. `ttree` itself holds everything specific to the tree-browser
-UI: the main loop, app state, and rendering.
+ttree is a Cargo workspace with three crates, all on ratatui + tokio:
 
-### Data flow
+- **`ttree-core`** (lib): the tmux client, a tmux **control-mode** client
+  (`control_mode.rs`), socket selection (`tmux_socket.rs`), the
+  tmux-status-bar theme, config-directory resolution, and the terminal
+  input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
+  scanner, key encoding, the tmux-prefix matcher).
+- **`ttree`** (`src/`): the tree browser with its live embedded-PTY preview.
+- **`ttree-tile`**: an i3-style tiling manager for live tmux windows, built to
+  `docs/superpowers/specs/2026-09-12-i3-tiling-design.md`.
+
+### ttree-tile
+
+tmux stays the terminal engine; ttree-tile is a compositor over it. One
+control-mode client streams `%output` for every pane in the dedicated session
+at once, an in-memory container tree decides where each pane goes, and
+`resize-window` is the only thing that changes a pane's shape. Panes therefore
+outlive ttree-tile, and any plain tmux client can still attach to one.
+
+- **`tree.rs`** - the container tree: a slotmap arena with typed keys, display
+  order separate from focus order, weights as the persisted truth with rects
+  recomputed top-down every pass, and a flat dirty list. Splits, moves, closes,
+  retypes, resizes, drag re-parenting and wrapper pruning are pure functions.
+- **`engine.rs`** - the one place that talks to tmux. `Engine::apply` is the
+  single mutation entry point, and `push_sizes` issues `resize-window` only for
+  leaves whose rect actually changed.
+- **`terms.rs`** - per-pane vt100 screens keyed by pane id, fed straight from
+  the control client's reader task, plus the `Wake` the render loop waits on.
+- **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
+  strips and stacks, and the shared geometry the mouse hit-tests against.
+- **`app.rs`** - terminal setup and the event loop, with input handling written
+  once for both roles.
+- **`ipc.rs`** - ttree-tile's own Unix socket: the first instance for a session
+  is the authority and holds the only control connection; later instances follow
+  it, rendering the shared tree at their own terminal size.
+- **`fx.rs`** - tachyonfx transitions and the frozen frames that keep a drag
+  from resizing live PTYs per frame.
+
+`ttree-tile` is a library plus a thin binary so the engine can be driven
+directly by tests.
+
+### Data flow (the tree browser)
 
 1. **`ttree-core/src/tmux_client.rs`** - thin async wrapper around `tmux` CLI. All three queries (`list-sessions`, `list-windows`, `list-panes`) use U+001F as a field separator and return raw strings.
 2. **`src/state.rs`** - parses those strings into `AppState` (IndexMaps of `Session`, `Window`, `Pane`). Also owns focus/scroll/input state and persists a subset to `~/.config/ttree/state.toml` via serde+toml (through `ttree_core::config::config_dir`).
@@ -51,3 +103,27 @@ UI: the main loop, app state, and rendering.
 - **Input modes** (`TuiNormal`, `Renaming`, `NewSession`) are an enum in `state.rs`; the main loop checks the active mode before dispatching key events.
 - **Mouse**: separator drag has highest priority, then sidebar clicks (work in both Tree and Preview panel focus), then passthrough to the embedded PTY for events in the preview area.
 - **`public/`** is a static GitLab Pages site. It's deployed by `.gitlab-ci.yml` and is not related to the Rust build.
+
+### Key design decisions (ttree-tile)
+
+- **One authority.** Only the first instance for a session holds a tmux control
+  connection, so only one process ever calls `resize-window` or `send-keys`. A
+  tmux window has exactly one size at a time, so two instances computing layouts
+  would fight; later instances connect over `~/.config/ttree/tile-<session>.sock`
+  and send requests instead. Input focus doubles as size authority.
+- **Ambient socket, dedicated session.** ttree-tile runs on the user's normal
+  tmux server so `move-window` can import already-running work, and isolates
+  itself at the session level with `window-size manual` (restored on exit,
+  including from the panic hook). `-L`/`-S` are the escape hatch.
+- **Weights, not rects.** Weights are the state; rects are recomputed from them
+  top-down every pass, and the equality guard on each leaf's cached rect is what
+  keeps tmux calls proportional to real change rather than to frames.
+- **Chrome geometry lives in one function.** `tree::content_rect` is what both
+  the engine (sizing tmux windows) and the renderer (drawing content) use; if
+  they disagreed, every pane's content would be offset from its own frame.
+- **Deferred resize.** A border drag updates weights and draws frozen frames,
+  and tmux hears one `resize-window` per pane on release. A frozen snapshot is
+  discarded as soon as its pane writes, so it can never show stale output.
+- **A tab strip is not a pane.** Tabbed and stacked containers give the whole
+  body to one child; hidden children get a zero-size rect, which is also why
+  they cannot be clicked or resized.
