@@ -762,7 +762,7 @@ async fn run_server(
     let mut authority: Option<u64> = None;
     let mut last_snapshot = Instant::now();
 
-    ws.engine.relayout(body(term_area));
+    let _ = ws.engine.relayout(body(term_area));
 
     loop {
         if ws.engine.drain_notifications() {
@@ -789,6 +789,10 @@ async fn run_server(
                 crate::ipc::ClientRequest::Connected { id, area } => {
                     registry.set_area(id, area);
                     structural = true;
+                    // A follower's screens start empty, and output only tells it
+                    // what happens next. Repaint every pane so it shows the
+                    // workspace as it already is, not as it becomes.
+                    repaint_for(&registry, &terms, &ws.engine.tree, id);
                     ws.engine
                         .note(format!("another ttree-tile joined ({} watching)", registry.count()));
                 }
@@ -817,28 +821,7 @@ async fn run_server(
         // A follower that fell behind gets a full repaint per pane rather than
         // a stream it can no longer interpret.
         for id in registry.take_desynced() {
-            for leaf in ws.engine.tree.leaves() {
-                let Some(pane) = ws.engine.tree.leaf(leaf).map(|l| l.pane.clone()) else {
-                    continue;
-                };
-                if pane.is_empty() {
-                    continue;
-                }
-                if let Some(term) = terms.get(&pane) {
-                    if let Ok(t) = term.lock() {
-                        let (rows, cols) = t.parser.screen().size();
-                        registry.send_json_to(
-                            id,
-                            &crate::ipc::ToClient::Resync {
-                                pane: pane.clone(),
-                                screen: t.parser.screen().contents_formatted(),
-                                rows,
-                                cols,
-                            },
-                        );
-                    }
-                }
-            }
+            repaint_for(&registry, &terms, &ws.engine.tree, id);
         }
 
         // The size authority's area is what tmux is sized to; this terminal's
@@ -850,7 +833,7 @@ async fn run_server(
             .unwrap_or_else(|| body(term_area));
         ws.engine.compute_layout(sizing_area);
         if ui.drag.is_none() {
-            ws.engine.push_sizes();
+            let _ = ws.engine.push_sizes();
         }
         ui.rects.clear();
         ws.engine.tree.layout_into(body(term_area), &mut ui.rects);
@@ -893,6 +876,35 @@ async fn run_server(
     ws.engine.shutdown();
     drop(guard);
     Ok(())
+}
+
+/// Send one follower a full repaint of every pane.
+///
+/// Used when a follower connects, and when one fell so far behind that
+/// continuing its byte stream would leave a hole in it. `contents_formatted`
+/// renders a whole screen as escape sequences, which is exactly what a fresh
+/// parser on the other end needs.
+fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
+    for leaf in tree.leaves() {
+        let Some(pane) = tree.leaf(leaf).map(|l| l.pane.clone()) else { continue };
+        if pane.is_empty() {
+            continue;
+        }
+        if let Some(term) = terms.get(&pane) {
+            if let Ok(t) = term.lock() {
+                let (rows, cols) = t.parser.screen().size();
+                registry.send_json_to(
+                    id,
+                    &crate::ipc::ToClient::Resync {
+                        pane: pane.clone(),
+                        screen: t.parser.screen().contents_formatted(),
+                        rows,
+                        cols,
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Whether an action changes the layout, as opposed to just feeding a pane.
@@ -1219,5 +1231,309 @@ async fn sleep_until(deadline: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         // Nothing scheduled: never wake on our own account.
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hit::Zone;
+    use crate::tree::{Layout, Leaf};
+    use crossterm::event::KeyCode;
+
+    /// A workspace with no tmux behind it: enough to drive the input handling
+    /// and see what it asks for.
+    struct TestWs {
+        tree: Tree,
+        terms: Arc<Terms>,
+        asked: Vec<Action>,
+    }
+
+    impl Workspace for TestWs {
+        fn tree(&self) -> &Tree {
+            &self.tree
+        }
+        fn terms(&self) -> &Arc<Terms> {
+            &self.terms
+        }
+        fn request(&mut self, action: Action) {
+            self.asked.push(action);
+        }
+        fn session(&self) -> &str {
+            "test"
+        }
+        fn status(&self) -> Status {
+            Status::Live
+        }
+        fn message(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// Two panes side by side in a 100x30 terminal, with a UI state whose rects
+    /// match what would be on screen.
+    fn two_panes() -> (TestWs, UiState, NodeId, NodeId) {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("left"));
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("right")).unwrap();
+        let terms = Terms::new();
+        terms.ensure("%1", 27, 48);
+        terms.ensure("%2", 27, 48);
+        let mut ui = UiState::new(Theme::default(), Prefix::default(), false);
+        tree.layout_into(body(Rect::new(0, 0, 100, 30)), &mut ui.rects);
+        (TestWs { tree, terms, asked: Vec::new() }, ui, a, b)
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+    }
+
+    /// Tell a pane's parser that the program in it turned mouse reporting on,
+    /// which is what tmux forwards when an application asks.
+    fn wants_mouse(ws: &TestWs, pane: &str) {
+        OutputSink::output(&*ws.terms, pane, b"\x1b[?1000h");
+    }
+
+    #[test]
+    fn a_click_focuses_the_pane_it_landed_in() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 10, 10));
+        assert_eq!(ws.asked, vec![Action::FocusNode(a)]);
+    }
+
+    #[test]
+    fn a_click_reaches_a_program_that_asked_for_the_mouse_in_its_own_coordinates() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        // Nothing asked for the mouse yet: the click only focuses.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+
+        // Now the program in the right pane turns mouse reporting on.
+        wants_mouse(&ws, "%2");
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+
+        // The pane's content starts at column 51, row 1, so the program is told
+        // about column 20, row 10 (SGR is 1-based).
+        let expected = b"\x1b[<0;20;10M".to_vec();
+        assert_eq!(
+            ws.asked,
+            vec![Action::FocusNode(b), Action::InputTo { node: b, bytes: expected }],
+            "the click should arrive in pane-local coordinates"
+        );
+    }
+
+    #[test]
+    fn a_wheel_scroll_reaches_the_program_too() {
+        let (mut ws, mut ui, a, _b) = two_panes();
+        wants_mouse(&ws, "%1");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert_eq!(ws.asked.len(), 1);
+        match &ws.asked[0] {
+            Action::InputTo { node, bytes } => {
+                assert_eq!(*node, a);
+                assert_eq!(bytes, b"\x1b[<64;10;5M");
+            }
+            other => panic!("expected the scroll to be forwarded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_drag_on_the_boundary_resizes_instead_of_reaching_a_pane() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        wants_mouse(&ws, "%1");
+        wants_mouse(&ws, "%2");
+        let root = ws.tree.root;
+
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 50, 12));
+        assert!(
+            matches!(ui.drag, Some(Drag::Border { container, index: 0, .. }) if container == root)
+        );
+        assert!(ws.asked.is_empty(), "grabbing a border must not touch a pane");
+        // The panes either side are queued to be frozen, so the drag animates
+        // captured cells instead of resizing live PTYs.
+        assert_eq!(ui.freeze.len(), 2);
+
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 30, 12));
+        match ws.asked.last() {
+            Some(Action::SetSplit { container, index, share }) => {
+                assert_eq!(*container, root);
+                assert_eq!(*index, 0);
+                assert!((*share - 0.3).abs() < 0.05, "share was {share}");
+            }
+            other => panic!("expected a split change, got {other:?}"),
+        }
+
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 30, 12));
+        assert!(ui.drag.is_none(), "the drag should be over");
+        assert!(ui.freeze.is_empty());
+    }
+
+    #[test]
+    fn dragging_a_pane_by_its_chrome_re_parents_it() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        // The right pane's top border is chrome, so it is the drag handle.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 75, 0));
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+        assert!(matches!(ui.drag, Some(Drag::Pane { id, over: None }) if id == b));
+        ws.asked.clear();
+
+        // Over the middle of the left pane: join its group.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 25, 15));
+        assert!(
+            matches!(ui.drag, Some(Drag::Pane { over: Some((target, Zone::Center)), .. }) if target == a)
+        );
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 25, 15));
+        assert_eq!(
+            ws.asked,
+            vec![Action::ReparentIntoGroup { id: b, target: a, layout: Layout::Tabbed }]
+        );
+        assert!(ui.drag.is_none());
+    }
+
+    #[test]
+    fn dropping_on_an_edge_splits_that_way_instead() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 75, 0));
+        ws.asked.clear();
+        // The bottom third of the left pane.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 25, 27));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 25, 27));
+        assert_eq!(
+            ws.asked,
+            vec![Action::ReparentBeside { id: b, target: a, layout: Layout::SplitV, after: true }]
+        );
+    }
+
+    #[test]
+    fn alt_drag_inside_a_pane_moves_it_but_a_plain_drag_does_not() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        wants_mouse(&ws, "%2");
+        // Plain press inside the pane: a selection for the program, not a move.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        assert!(ui.drag.is_none(), "a plain drag inside a pane belongs to the program");
+
+        // With Alt held, the same press starts a re-parent, as in i3.
+        let mut m = mouse(MouseEventKind::Down(MouseButton::Left), 70, 10);
+        m.modifiers = KeyModifiers::ALT;
+        on_mouse(&mut ws, &mut ui, m);
+        assert!(matches!(ui.drag, Some(Drag::Pane { id, .. }) if id == b));
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        ws.tree.retype(a, Layout::Tabbed);
+        ui.rects.clear();
+        ws.tree.layout_into(body(Rect::new(0, 0, 100, 30)), &mut ui.rects);
+        // The second tab's label is in the right half of the strip.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 0));
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+    }
+
+    #[test]
+    fn keys_the_tiler_does_not_claim_go_to_the_focused_pane() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"x".to_vec() }]);
+        ws.asked.clear();
+        // Control keys too: C-c has to kill the program in the pane.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: vec![0x03] }]);
+    }
+
+    #[test]
+    fn the_prefix_turns_the_next_key_into_a_command() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        // The default prefix is C-b.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(ui.mode, Mode::Prefix);
+        assert!(ws.asked.is_empty());
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(ws.asked, vec![Action::FocusDir(crate::tree::Direction::Left)]);
+    }
+
+    #[test]
+    fn a_doubled_prefix_sends_one_through_to_the_pane() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(
+            ws.asked,
+            vec![Action::InputTo { node: b, bytes: vec![0x02] }],
+            "a nested tmux needs its prefix to get through"
+        );
+    }
+
+    #[test]
+    fn the_import_prompt_collects_a_window_and_asks_for_it() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(ui.prompt.is_some());
+        for c in "@7".chars() {
+            on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(ws.asked.is_empty(), "nothing should happen until it is confirmed");
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
+        assert!(ui.prompt.is_none());
+
+        // Escape abandons it.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.prompt.is_none());
+    }
+
+    #[test]
+    fn resize_mode_is_entered_and_left() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        assert_eq!(ui.mode, Mode::Resize);
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(matches!(ws.asked.last(), Some(Action::Resize { .. })));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(ui.mode, Mode::Normal);
+        // And ordinary typing resumes.
+        ws.asked.clear();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(matches!(ws.asked.last(), Some(Action::InputTo { .. })));
+    }
+
+    #[test]
+    fn toggling_the_split_flips_the_focused_container() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
+        assert_eq!(ws.asked, vec![Action::Retype(Layout::SplitV)]);
+    }
+
+    #[test]
+    fn help_opens_and_the_next_key_closes_it_without_reaching_a_pane() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT));
+        assert!(ui.show_help);
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(!ui.show_help);
+        assert!(ws.asked.is_empty(), "the key that closed help must not also be typed");
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_focused_pane_in_one_piece() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        handle_event(&mut ws, &mut ui, Event::Paste("two words".into()), &mut area);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"two words".to_vec() }]);
+    }
+
+    #[test]
+    fn a_resize_event_updates_the_area_the_tree_is_laid_out_in() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        handle_event(&mut ws, &mut ui, Event::Resize(60, 20), &mut area);
+        assert_eq!(area, Rect::new(0, 0, 60, 20));
+        assert_eq!(body(area), Rect::new(0, 0, 60, 19));
     }
 }

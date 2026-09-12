@@ -77,11 +77,17 @@ pub fn resolve(mode: Mode, key: &KeyEvent) -> Command {
     match mode {
         Mode::Resize => resolve_resize(key),
         Mode::Prefix => {
-            // After the prefix, the same letters work without Alt. A second
-            // prefix press means "send one prefix through", matching how
-            // ttree's preview already treats a doubled prefix.
-            let stripped = KeyEvent::new(key.code, key.modifiers.difference(KeyModifiers::CONTROL));
-            match command_for(&stripped) {
+            // After the prefix, the same letters work without Alt.
+            //
+            // A control-modified key is never a tiling command here: that is
+            // how a doubled prefix reaches a nested tmux, and forwarding
+            // encodes exactly the byte the prefix itself is. Matching on the
+            // bare letter instead would turn `prefix prefix` into whatever
+            // that letter is bound to.
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Command::Forward;
+            }
+            match command_for(key) {
                 Command::Ignore => Command::Forward,
                 cmd => cmd,
             }
@@ -287,11 +293,10 @@ mod tests {
             resolve(Mode::Prefix, &key('q', KeyModifiers::NONE)),
             Command::Do(Action::Close)
         );
-        // A doubled prefix sends one through to the pane, for nested tmux.
-        assert_eq!(
-            resolve(Mode::Prefix, &key('b', KeyModifiers::CONTROL)),
-            Command::Do(Action::Split { layout: Layout::SplitH, command: None })
-        );
+        // A doubled prefix sends one through to the pane, for nested tmux,
+        // rather than running whatever that letter happens to be bound to.
+        assert_eq!(resolve(Mode::Prefix, &key('b', KeyModifiers::CONTROL)), Command::Forward);
+        assert_eq!(resolve(Mode::Prefix, &key('a', KeyModifiers::CONTROL)), Command::Forward);
         // An unbound key after the prefix goes to the pane rather than
         // vanishing.
         assert_eq!(resolve(Mode::Prefix, &key('z', KeyModifiers::NONE)), Command::Forward);

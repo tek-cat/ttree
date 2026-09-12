@@ -18,6 +18,13 @@
 //!   command number, and tmux answers in the order it was asked. Replies are
 //!   therefore matched FIFO against a queue of waiters rather than by parsing
 //!   the number back out.
+//!
+//! One wrinkle makes that FIFO matching subtle: **attaching is itself a
+//! command**, so tmux sends an unsolicited `%begin`/`%end` pair before any
+//! command of ours. Letting that block pop the first waiter shifts every reply
+//! by one, which shows up as `new-window` returning what `list-windows` was
+//! asked for. [`ControlClient::attach`] therefore does not return until that
+//! first block has gone by, so no waiter can ever be queued in front of it.
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -189,6 +196,7 @@ impl ControlClient {
         let stdout = child.stdout.take().context("control client stdout")?;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Job>();
         let (note_tx, note_rx) = mpsc::unbounded_channel::<Notification>();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
         // One task owns both directions. Writing and reading in the same
         // `select!` is what makes the FIFO reply queue safe without a mutex:
@@ -198,6 +206,9 @@ impl ControlClient {
             let mut lines = BufReader::new(stdout).split(b'\n');
             let mut pending: VecDeque<Option<oneshot::Sender<Reply>>> = VecDeque::new();
             let mut block: Option<Reply> = None;
+            // Held until tmux has acknowledged the attach, so the block that
+            // acknowledgement comes in cannot be mistaken for a reply.
+            let mut ready = Some(ready_tx);
             loop {
                 tokio::select! {
                     job = cmd_rx.recv() => {
@@ -222,7 +233,10 @@ impl ControlClient {
                             ref line @ (ControlLine::End(_) | ControlLine::Error(_)) => {
                                 let mut reply = block.take().unwrap_or_default();
                                 reply.error = matches!(line, ControlLine::Error(_));
-                                if let Some(Some(waiter)) = pending.pop_front() {
+                                if let Some(ready) = ready.take() {
+                                    // The attach acknowledgement: not ours.
+                                    let _ = ready.send(());
+                                } else if let Some(Some(waiter)) = pending.pop_front() {
                                     let _ = waiter.send(reply);
                                 }
                             }
@@ -254,6 +268,11 @@ impl ControlClient {
             let _ = note_tx.send(Notification::Exit { reason: None });
             let _ = child.start_kill();
         });
+
+        // Wait for the attach to be acknowledged. A tmux that somehow sends no
+        // such block still starts after the timeout rather than hanging: the
+        // worst case is one shifted reply, not a dead process.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx).await;
 
         Ok((ControlClient { cmd_tx }, note_rx))
     }

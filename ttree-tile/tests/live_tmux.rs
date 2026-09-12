@@ -1,0 +1,598 @@
+//! Tests that need a real tmux server.
+//!
+//! **Every test here runs on its own private tmux socket** (`tmux -L
+//! ttree-tile-test-…`), created in the test and killed when it finishes. None
+//! of them can see, resize, or otherwise disturb the sessions the person
+//! running the suite is actually working in. The same goes for on-disk state:
+//! `XDG_CONFIG_HOME` is pointed at a temporary directory, so saved layouts and
+//! coordination sockets never land in the real `~/.config/ttree`.
+//!
+//! What is covered here is precisely what cannot be unit tested: that the
+//! control-mode client really streams a pane's output, that `resize-window`
+//! really gives each window its own size, that killing a window out of band is
+//! noticed, that an imported window keeps its process, that a saved layout
+//! reattaches to the windows that are still alive, and that a dropped
+//! connection recovers.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+
+use ratatui::layout::Rect;
+use ttree_core::control_mode::OutputSink;
+use ttree_core::tmux_socket::{self, TmuxSocket};
+use ttree_tile::engine::{Action, Engine, Status};
+use ttree_tile::persist;
+use ttree_tile::terms::Terms;
+use ttree_tile::tree::{content_rect, Layout, NodeId};
+
+static CONFIG_ONCE: Once = Once::new();
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Keep the suite's config and socket files out of the real ones.
+fn isolate_config() {
+    CONFIG_ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("ttree-tile-test-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+    });
+}
+
+/// A private tmux server that dies with the test.
+struct TestTmux {
+    socket: TmuxSocket,
+}
+
+impl TestTmux {
+    fn new(tag: &str) -> Self {
+        isolate_config();
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("ttree-tile-test-{}-{tag}-{n}", std::process::id());
+        TestTmux { socket: TmuxSocket::Name(name) }
+    }
+
+    async fn run(&self, args: &[&str]) -> String {
+        tmux_socket::run(&self.socket, args).await.unwrap_or_default()
+    }
+
+    async fn windows_of(&self, session: &str) -> Vec<String> {
+        self.run(&[
+            "list-windows",
+            "-t",
+            session,
+            "-F",
+            "#{window_id} #{window_width}x#{window_height}",
+        ])
+        .await
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+}
+
+impl Drop for TestTmux {
+    fn drop(&mut self) {
+        // Only ever this socket's server: never the user's.
+        let _ = self
+            .socket
+            .std_command()
+            .arg("kill-server")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        // A dead server leaves its socket file behind, and a suite that ran a
+        // few times would litter the tmux socket directory the user has to
+        // look at. Take it with us.
+        if let TmuxSocket::Name(name) = &self.socket {
+            let uid = unsafe { libc_getuid() };
+            let path = std::path::PathBuf::from(format!("/tmp/tmux-{uid}")).join(name);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// tmux names its socket directory after the real uid; there is no std call for
+/// it, and pulling in a crate for one number is not worth it.
+unsafe fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    getuid()
+}
+
+/// Start an engine on a private server.
+async fn start(tmux: &TestTmux, session: &str, area: Rect, restore: bool) -> (Engine, Arc<Terms>) {
+    let terms = Terms::new();
+    let sink: Arc<dyn OutputSink> = terms.clone();
+    let engine = Engine::start(tmux.socket.clone(), session, area, restore, terms.clone(), sink)
+        .await
+        .expect("starting the engine");
+    (engine, terms)
+}
+
+/// Poll a condition until it holds, pumping the engine as we go.
+///
+/// tmux is a separate process: everything here is eventually-consistent, and a
+/// fixed sleep would be both slower and flakier than this.
+async fn eventually<F>(engine: &mut Engine, timeout: Duration, mut done: F) -> bool
+where
+    F: FnMut(&mut Engine) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        engine.drain_notifications();
+        engine.refresh_windows().await;
+        if done(engine) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn first_leaf(engine: &Engine) -> NodeId {
+    engine.tree.leaves().first().copied().expect("at least one leaf")
+}
+
+fn screen_of(terms: &Terms, pane: &str) -> String {
+    terms
+        .get(pane)
+        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().contents()))
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_fresh_workspace_creates_its_session_and_one_pane() {
+    let tmux = TestTmux::new("fresh");
+    let (mut engine, _terms) = start(&tmux, "tile", Rect::new(0, 0, 120, 40), false).await;
+
+    // One leaf, backed by a real tmux window.
+    assert_eq!(engine.tree.leaves().len(), 1);
+    let leaf = first_leaf(&engine);
+    let (window, pane) = {
+        let l = engine.tree.leaf(leaf).unwrap();
+        (l.window.clone(), l.pane.clone())
+    };
+    assert!(window.starts_with('@'), "window was {window:?}");
+    assert!(pane.starts_with('%'), "pane was {pane:?}");
+    assert_eq!(tmux.windows_of("tile").await.len(), 1);
+
+    // The session is in manual sizing, which is what lets each window hold its
+    // own size. Nothing else on the server is touched.
+    let mode = tmux.run(&["show-options", "-t", "tile", "-v", "window-size"]).await;
+    assert_eq!(mode.trim(), "manual");
+
+    engine.shutdown();
+    // Shutting down puts the option back rather than leaving the session
+    // pinned for whoever attaches next.
+    let after = tmux.run(&["show-options", "-t", "tile", "-v", "window-size"]).await;
+    assert_ne!(after.trim(), "manual", "window-size should have been restored");
+}
+
+#[tokio::test]
+async fn splitting_gives_each_pane_its_own_tmux_window_and_size() {
+    let tmux = TestTmux::new("split");
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 3);
+    engine.relayout(area);
+
+    // What the tree computed is what tmux was told, chrome subtracted. This is
+    // the assertion that the whole resize path is real.
+    let mut expected: Vec<String> = engine
+        .tree
+        .leaves()
+        .into_iter()
+        .filter_map(|id| engine.tree.leaf(id))
+        .map(|leaf| {
+            let c = content_rect(leaf.rect);
+            format!("{} {}x{}", leaf.window, c.width, c.height)
+        })
+        .collect();
+    expected.sort();
+
+    let ok = eventually(&mut engine, Duration::from_secs(3), |_| true).await;
+    assert!(ok);
+    let mut actual = tmux.windows_of("tile").await;
+    actual.sort();
+    assert_eq!(actual, expected, "tmux window sizes must match the computed layout");
+
+    // Three windows, three distinct sizes: independent per-window sizing is the
+    // property the whole design rests on.
+    assert_eq!(actual.len(), 3);
+    let sizes: std::collections::HashSet<&str> =
+        actual.iter().map(|l| l.split(' ').nth(1).unwrap()).collect();
+    assert!(sizes.len() >= 2, "windows should not all be the same size: {actual:?}");
+}
+
+#[tokio::test]
+async fn an_unchanged_layout_sends_no_resizes_at_all() {
+    let tmux = TestTmux::new("guard");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+
+    // The first pass has work to do.
+    assert!(engine.relayout(area) > 0);
+    // Every pass after it, with nothing moved, must be silent. This is the
+    // spec's "never issue a resize-window for a leaf whose rect is unchanged",
+    // and it is where the cost of this design actually lives.
+    for _ in 0..10 {
+        assert_eq!(engine.relayout(area), 0, "an idle relayout must not touch tmux");
+    }
+
+    // Moving a border makes exactly the two affected panes dirty.
+    let root = engine.tree.root;
+    engine.apply(Action::SetSplit { container: root, index: 0, share: 0.7 }).await.unwrap();
+    assert_eq!(engine.relayout(area), 2);
+    assert_eq!(engine.relayout(area), 0);
+}
+
+#[tokio::test]
+async fn a_pane_that_writes_shows_up_on_its_own_screen() {
+    let tmux = TestTmux::new("output");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.relayout(area);
+
+    let leaves = engine.tree.leaves();
+    let panes: Vec<String> =
+        leaves.iter().filter_map(|id| engine.tree.leaf(*id)).map(|l| l.pane.clone()).collect();
+
+    // Type into the second pane through the engine's own input path.
+    engine.send_input(leaves[1], b"printf 'MARKER-TWO\\n'\n");
+
+    let found = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &panes[1]).contains("MARKER-TWO")
+    })
+    .await;
+    assert!(found, "the pane's output never arrived: {:?}", screen_of(&terms, &panes[1]));
+
+    // And it went to that pane only: output is routed by pane id, not
+    // broadcast.
+    assert!(
+        !screen_of(&terms, &panes[0]).contains("MARKER-TWO"),
+        "output leaked into the other pane"
+    );
+}
+
+#[tokio::test]
+async fn a_window_killed_out_of_band_becomes_a_dead_pane_and_can_respawn() {
+    let tmux = TestTmux::new("dead");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.relayout(area);
+
+    let victim = engine.tree.leaves()[1];
+    let window = engine.tree.leaf(victim).unwrap().window.clone();
+    // Someone else, with plain tmux, kills the window.
+    tmux.run(&["kill-window", "-t", &window]).await;
+
+    let noticed = eventually(&mut engine, Duration::from_secs(5), |e| {
+        e.tree.leaf(victim).map(|l| l.is_dead()).unwrap_or(false)
+    })
+    .await;
+    assert!(noticed, "the engine never noticed the window going away");
+    // The pane is still in the layout, holding its place, with no stale ids.
+    assert_eq!(engine.tree.leaves().len(), 2);
+    let leaf = engine.tree.leaf(victim).unwrap();
+    assert!(leaf.window.is_empty() && leaf.pane.is_empty());
+
+    // Respawning brings it back to a live window that produces output again.
+    engine.apply(Action::Respawn(victim)).await.unwrap();
+    engine.relayout(area);
+    let pane = engine.tree.leaf(victim).unwrap().pane.clone();
+    assert!(!pane.is_empty());
+    engine.send_input(victim, b"printf 'BACK-AGAIN\\n'\n");
+    let alive = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &pane).contains("BACK-AGAIN")
+    })
+    .await;
+    assert!(alive, "the respawned pane produced nothing: {:?}", screen_of(&terms, &pane));
+}
+
+#[tokio::test]
+async fn closing_a_pane_kills_its_window() {
+    let tmux = TestTmux::new("close");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    assert_eq!(tmux.windows_of("tile").await.len(), 2);
+
+    engine.apply(Action::Close).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 1);
+    let gone = eventually(&mut engine, Duration::from_secs(3), |_| true).await;
+    assert!(gone);
+    // Give tmux a moment to actually reap it, then check.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(tmux.windows_of("tile").await.len(), 1, "the closed pane's window should be gone");
+}
+
+#[tokio::test]
+async fn importing_a_window_keeps_the_process_that_was_running_in_it() {
+    let tmux = TestTmux::new("import");
+    let area = Rect::new(0, 0, 100, 30);
+    // A window doing real work somewhere else on the same server, exactly the
+    // case sharing the ambient socket exists for.
+    tmux.run(&["new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "cat"]).await;
+    let window = tmux.run(&["list-windows", "-t", "other", "-F", "#{window_id}"]).await;
+    let window = window.trim().to_string();
+    let pid_before = tmux.run(&["display-message", "-p", "-t", &window, "#{pane_pid}"]).await;
+
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Import(window.clone())).await.unwrap();
+    engine.relayout(area);
+
+    // The window is ours now.
+    let ids: Vec<String> = tmux
+        .windows_of("tile")
+        .await
+        .iter()
+        .map(|l| l.split(' ').next().unwrap().to_string())
+        .collect();
+    assert!(ids.contains(&window), "imported window missing from the session: {ids:?}");
+    let leaf = engine.tree.leaf_by_window(&window).expect("a leaf for the imported window");
+
+    // Same process, not a fresh one: importing must not restart anything.
+    let pid_after = tmux.run(&["display-message", "-p", "-t", &window, "#{pane_pid}"]).await;
+    assert_eq!(pid_before.trim(), pid_after.trim(), "the imported window was respawned");
+
+    // And it is live in the tiling view: `cat` echoes what we type at it.
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+    engine.send_input(leaf, b"STILL-RUNNING\n");
+    let echoed = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &pane).contains("STILL-RUNNING")
+    })
+    .await;
+    assert!(echoed, "the imported process is not responding: {:?}", screen_of(&terms, &pane));
+}
+
+#[tokio::test]
+async fn a_saved_layout_comes_back_and_reattaches_to_the_same_windows() {
+    let tmux = TestTmux::new("persist");
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    let root = engine.tree.root;
+    engine.apply(Action::SetSplit { container: root, index: 0, share: 0.25 }).await.unwrap();
+    engine.relayout(area);
+
+    let before: Vec<String> = engine
+        .tree
+        .leaves()
+        .into_iter()
+        .filter_map(|id| engine.tree.leaf(id))
+        .map(|l| l.window.clone())
+        .collect();
+    let shape_before = describe(&engine);
+    engine.save_layout_now();
+    let path = engine.layout_file.clone().expect("a layout path");
+    assert!(path.exists(), "the layout file was not written");
+    // Leave the windows running, as quitting ttree-tile does.
+    drop(engine);
+
+    let (mut engine2, terms2) = start(&tmux, "tile", area, true).await;
+    let after: Vec<String> = engine2
+        .tree
+        .leaves()
+        .into_iter()
+        .filter_map(|id| engine2.tree.leaf(id))
+        .map(|l| l.window.clone())
+        .collect();
+    assert_eq!(after, before, "the same windows should have been adopted, in the same order");
+    assert_eq!(describe(&engine2), shape_before, "the nesting and proportions should come back");
+
+    // The adopted panes are live, not just remembered.
+    let leaf = engine2.tree.leaves()[2];
+    let pane = engine2.tree.leaf(leaf).unwrap().pane.clone();
+    engine2.relayout(area);
+    engine2.send_input(leaf, b"printf 'RESTORED\\n'\n");
+    let live = eventually(&mut engine2, Duration::from_secs(5), |_| {
+        screen_of(&terms2, &pane).contains("RESTORED")
+    })
+    .await;
+    assert!(live, "a restored pane is not live: {:?}", screen_of(&terms2, &pane));
+}
+
+/// A stable description of the tree's shape, for comparing across a restart.
+fn describe(engine: &Engine) -> String {
+    fn walk(engine: &Engine, id: NodeId, out: &mut String) {
+        if engine.tree.leaf(id).is_some() {
+            out.push('L');
+            return;
+        }
+        let Some(c) = engine.tree.container(id) else { return };
+        out.push('(');
+        out.push_str(c.layout.label());
+        for (child, weight) in c.children.iter().zip(c.weights.iter()) {
+            out.push_str(&format!(" {:.2}:", weight));
+            walk(engine, *child, out);
+        }
+        out.push(')');
+    }
+    let mut out = String::new();
+    walk(engine, engine.tree.root, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn losing_the_tmux_server_reconnects_and_brings_the_panes_back() {
+    let tmux = TestTmux::new("reconnect");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.relayout(area);
+    assert_eq!(engine.tree.leaves().len(), 2);
+
+    // The server goes away underneath us: the harshest version of the
+    // connection dropping.
+    tmux.run(&["kill-server"]).await;
+
+    let noticed = eventually(&mut engine, Duration::from_secs(5), |e| {
+        matches!(e.status, Status::Reconnecting { .. })
+    })
+    .await;
+    assert!(noticed, "the engine did not notice the connection dropping");
+
+    // It retries with backoff and rebuilds the workspace from the layout it
+    // holds in memory.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && engine.status != Status::Live {
+        engine.tick_reconnect().await;
+        engine.drain_notifications();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(engine.status, Status::Live, "never reconnected");
+    assert_eq!(engine.tree.leaves().len(), 2, "the layout should have survived");
+
+    for id in engine.tree.leaves() {
+        let leaf = engine.tree.leaf(id).unwrap();
+        assert!(!leaf.window.is_empty(), "a pane came back without a window");
+        assert!(!leaf.is_dead(), "a pane came back dead");
+    }
+    engine.relayout(area);
+    let leaf = engine.tree.leaves()[0];
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+    engine.send_input(leaf, b"printf 'AFTER-RECONNECT\\n'\n");
+    let live = eventually(&mut engine, Duration::from_secs(6), |_| {
+        screen_of(&terms, &pane).contains("AFTER-RECONNECT")
+    })
+    .await;
+    assert!(live, "panes are not live after reconnecting: {:?}", screen_of(&terms, &pane));
+}
+
+#[tokio::test]
+async fn a_window_added_with_plain_tmux_is_adopted_rather_than_hidden() {
+    let tmux = TestTmux::new("adopt");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+
+    // Someone runs `tmux new-window` against our session from elsewhere.
+    tmux.run(&["new-window", "-d", "-t", "tile:", "-n", "stranger"]).await;
+
+    let adopted = eventually(&mut engine, Duration::from_secs(5), |e| {
+        e.tree
+            .leaves()
+            .iter()
+            .any(|id| e.tree.leaf(*id).map(|l| l.title == "stranger").unwrap_or(false))
+    })
+    .await;
+    assert!(adopted, "a window added behind our back stayed invisible");
+    assert_eq!(engine.tree.leaves().len(), 2);
+}
+
+#[tokio::test]
+async fn a_saturated_pane_keeps_streaming_without_stalling_the_engine() {
+    let tmux = TestTmux::new("throughput");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.relayout(area);
+    let leaf = first_leaf(&engine);
+
+    // The throughput spike said a few busy panes push tens of megabytes a
+    // second. The point of this test is that the engine stays usable while
+    // that happens, since output is parsed on the reader task rather than
+    // queued.
+    engine.send_input(leaf, b"cat /dev/urandom | base64\n");
+    // Polled rather than timed: the shell in the pane has to start the command
+    // first, and a fixed sleep makes this flaky when the suite runs several
+    // tmux servers at once.
+    let flooded = eventually(&mut engine, Duration::from_secs(15), |_| {
+        terms.write_count() > 200_000
+    })
+    .await;
+    let written = terms.write_count();
+    assert!(flooded, "expected a real flood, saw {written} bytes");
+
+    // Still responsive: a layout pass and a tmux round trip both complete.
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    assert!(engine.relayout(area) > 0);
+    assert_eq!(engine.tree.leaves().len(), 2);
+    let windows = tmux.windows_of("tile").await;
+    assert_eq!(windows.len(), 2, "tmux stopped answering under load: {windows:?}");
+
+    engine.send_input(leaf, &[0x03]); // Ctrl-C, so the test tears down quickly.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn the_layout_file_is_readable_and_survives_a_rewrite() {
+    let tmux = TestTmux::new("layoutfile");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    engine.apply(Action::Retype(Layout::Tabbed)).await.unwrap();
+    engine.save_layout_now();
+
+    let path = engine.layout_file.clone().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // It is meant to be human-readable TOML, not an arena dump.
+    assert!(text.contains("version = 1"), "{text}");
+    assert!(text.contains("tabbed"), "{text}");
+    assert!(text.contains("kind = \"leaf\""), "{text}");
+
+    let reloaded = persist::load(&path).unwrap().expect("a layout");
+    let tree = persist::from_saved(&reloaded);
+    assert_eq!(tree.leaves().len(), 2);
+    assert_eq!(tree.container(tree.root).unwrap().layout, Layout::Tabbed);
+
+    // Saving again replaces it atomically, leaving no temp file behind.
+    engine.save_layout_now();
+    assert!(!path.with_extension("toml.tmp").exists());
+}
+
+#[tokio::test]
+async fn a_program_asking_for_the_mouse_is_heard_through_control_mode() {
+    // Mouse forwarding is gated on what the program in the pane asked for, and
+    // that request arrives as an escape sequence in the pane's own output. If
+    // tmux did not pass it through, every click would be silently swallowed,
+    // so this checks the gate's input rather than trusting it.
+    let tmux = TestTmux::new("mousemode");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    engine.relayout(area);
+    let leaf = first_leaf(&engine);
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+
+    // No program has asked for the mouse yet.
+    let mode = terms
+        .get(&pane)
+        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_mode()))
+        .unwrap();
+    assert_eq!(mode, vt100::MouseProtocolMode::None);
+
+    // Run something that turns mouse reporting on. `sh -c` rather than the
+    // user's shell, so the escape is interpreted the same way everywhere.
+    engine.send_input(leaf, b"sh -c 'printf \"\\033[?1000h\"; cat -v'\n");
+    let heard = eventually(&mut engine, Duration::from_secs(8), |_| {
+        terms
+            .get(&pane)
+            .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_mode()))
+            .map(|m| m != vt100::MouseProtocolMode::None)
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(
+        heard,
+        "the pane's mouse-mode request never reached the parser; screen was {:?}",
+        screen_of(&terms, &pane)
+    );
+
+    // And a click encoded for that pane reaches the program running in it.
+    engine.send_input(leaf, b"\x1b[<0;3;3M");
+    let echoed = eventually(&mut engine, Duration::from_secs(8), |_| {
+        screen_of(&terms, &pane).contains("[<0;3;3M")
+    })
+    .await;
+    engine.send_input(leaf, &[0x03]);
+    assert!(echoed, "the click never reached the program: {:?}", screen_of(&terms, &pane));
+}

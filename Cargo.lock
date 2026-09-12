@@ -1981,6 +1981,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm 0.28.1",
+ "portable-pty",
  "ratatui",
  "serde",
  "serde_json",

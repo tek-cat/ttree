@@ -448,9 +448,9 @@ impl Engine {
     }
 
     /// Recompute the layout and push the result to tmux.
-    pub fn relayout(&mut self, area: Rect) {
+    pub fn relayout(&mut self, area: Rect) -> usize {
         self.compute_layout(area);
-        self.push_sizes();
+        self.push_sizes()
     }
 
     /// Tell tmux about the sizes it does not know yet.
@@ -459,11 +459,15 @@ impl Engine {
     /// drag the new rects are drawn every frame from frozen content, and this
     /// runs once when the drag ends. Coalescing falls out of the design, since
     /// only the latest computed rect is ever compared against the cache.
-    pub fn push_sizes(&mut self) {
+    /// Returns how many `resize-window` calls it actually issued, which is
+    /// what the tests assert on: the guard is only real if an unchanged layout
+    /// issues zero.
+    pub fn push_sizes(&mut self) -> usize {
         let changed = self.tree.commit_layout(&self.rects);
         if changed.is_empty() {
-            return;
+            return 0;
         }
+        let mut sent = 0;
         for id in changed {
             let Some(leaf) = self.tree.leaf(id) else { continue };
             if leaf.window.is_empty() || leaf.is_dead() {
@@ -480,8 +484,10 @@ impl Engine {
             self.terms.resize(&pane, inner.height, inner.width);
             if let Some(ctl) = &self.ctl {
                 let _ = ctl.send(tmux_tile::resize_window_cmd(&window, inner.width, inner.height));
+                sent += 1;
             }
         }
+        sent
     }
 
     /// Handle everything the control client has queued, without blocking.
