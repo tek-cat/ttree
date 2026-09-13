@@ -62,6 +62,7 @@ pub fn sidebar_title(view: View, filter: Option<&str>, typing: bool) -> String {
             View::Workspace => " Workspace ",
             View::Sessions => " Sessions ",
             View::Snapshots => " Snapshots ",
+            View::Workspaces => " Workspaces ",
         }
         .to_string(),
     }
@@ -528,7 +529,11 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
         (Mode::Normal, View::Snapshots, true) => {
             "j/k select  Enter restore  x delete  / filter  Esc back  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  / filter  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, View::Workspaces, true) => {
+            "j/k select  Enter switch  1-9 switch  n new  / filter  Esc back  ? help  q quit"
+                .to_string()
+        }
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  W workspaces  m send  / filter  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
@@ -602,7 +607,10 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
         let marker = match (&row.kind, row.expanded) {
             (RowKind::Container(_), _) | (RowKind::Session(_), true) => "▾ ",
             (RowKind::Session(_), false) => "▸ ",
-            (RowKind::Leaf(_), _) | (RowKind::Window { .. }, _) | (RowKind::Snapshot(_), _) => "• ",
+            (RowKind::Leaf(_), _)
+            | (RowKind::Window { .. }, _)
+            | (RowKind::Snapshot(_), _)
+            | (RowKind::Workspace { .. }, _) => "• ",
         };
         let tiled = matches!(row.kind, RowKind::Window { tiled: true, .. });
         let indent = "  ".repeat(row.depth as usize);
@@ -1186,6 +1194,7 @@ mod tests {
     fn a_filter_takes_the_place_of_the_sidebar_title() {
         use sidebar::View;
         assert_eq!(sidebar_title(View::Sessions, None, false), " Sessions ");
+        assert_eq!(sidebar_title(View::Workspaces, None, false), " Workspaces ");
         // While typing, a cursor shows where the next letter goes, as in
         // ttree's own filter line.
         assert_eq!(sidebar_title(View::Sessions, Some("bui"), true), " /bui█");
