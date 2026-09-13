@@ -46,6 +46,14 @@ impl Wake {
     }
 }
 
+/// The smallest screen a pane is parsed at.
+///
+/// vt100 0.16 underflows in `Grid::col_wrap` when a wrap scrolls a one-row
+/// screen, which panics the reader task and freezes every pane. Panes get a
+/// placeholder screen before their first layout (a respawned pane's rect is
+/// still empty), so a shell prompt alone was enough to hit it.
+const MIN_SCREEN: u16 = 2;
+
 /// One leaf's screen.
 pub struct LeafTerm {
     pub parser: vt100::Parser,
@@ -104,7 +112,7 @@ impl LeafTerm {
         // still the terminal engine here, and a per-leaf copy of it would
         // multiply memory by the number of leaves for nothing.
         LeafTerm {
-            parser: vt100::Parser::new(rows.max(1), cols.max(1), 0),
+            parser: vt100::Parser::new(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN), 0),
             generation: 0,
             paused: false,
             sync: SyncScan::default(),
@@ -174,14 +182,14 @@ impl LeafTerm {
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let screen = self.parser.screen();
-        if screen.size() == (rows.max(1), cols.max(1)) {
+        if screen.size() == (rows.max(MIN_SCREEN), cols.max(MIN_SCREEN)) {
             return;
         }
         // Held output was laid out for the old size; let it land first.
         if self.held_since.is_some() {
             self.release();
         }
-        self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
+        self.parser.screen_mut().set_size(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN));
         self.generation += 1;
     }
 }
@@ -456,6 +464,22 @@ mod tests {
         let t = terms.get("%1").unwrap();
         let shown = t.lock().unwrap().parser.screen().contents();
         assert_eq!(shown.trim(), "one", "the second frame is still open");
+    }
+
+    #[test]
+    fn text_that_wraps_on_a_one_row_screen_does_not_panic() {
+        // vt100 0.16 underflows in `col_wrap` when a wrap scrolls a screen
+        // with a single row, and the reader task dies with it. A pane is
+        // given a placeholder screen before its first layout, so this is the
+        // first thing a respawned shell's prompt did.
+        let terms = Terms::new();
+        terms.ensure("%1", 1, 1);
+        terms.output("%1", b"user@host ~ $ ");
+        terms.ensure("%2", 1, 80);
+        terms.output("%2", &[b'x'; 200]);
+        terms.ensure("%3", 0, 0);
+        terms.resize("%3", 0, 0);
+        terms.output("%3", "wide \u{754c}\u{754c} chars".as_bytes());
     }
 
     #[test]
