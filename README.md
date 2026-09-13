@@ -59,8 +59,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   inside a pane, if your compositor lets `Alt` reach the terminal.
 - A **sidebar** on the left shows the workspace's container tree, and `Tab`
   swaps it for every session and window on the tmux server, where `Enter` pulls
-  the selected window in with its process still running. `t` hides it; drag its
-  edge to resize it. Nested stacks indent their title rows by nesting level.
+  the selected window in with its process still running. `t` shows or hides it;
+  `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
+  stacks indent their title rows by nesting level.
 - Mouse: click to focus, click a tab or a sidebar row, drag a border to resize,
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program

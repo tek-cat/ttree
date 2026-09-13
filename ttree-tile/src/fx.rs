@@ -2,8 +2,8 @@
 //!
 //! Effects come from tachyonfx and are applied to the finished frame, so no
 //! widget has to know it is being animated: opening a pane coalesces, closing
-//! one dissolves, a tab switch slides, and a drop zone pulses while a drag is
-//! live.
+//! one dissolves, the pane a tab or stack switch reveals forms in place, and a
+//! drop zone pulses while a drag is live.
 //!
 //! The frozen-frame rule from the spec lives here too. Animating a pane by
 //! resizing its PTY every frame would mean a `resize-window` round trip per
@@ -20,7 +20,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use std::collections::HashMap;
 use std::time::Instant;
-use tachyonfx::{fx, Duration as FxDuration, EffectManager, EffectTimer, Interpolation, Motion};
+use tachyonfx::{fx, Duration as FxDuration, EffectManager, EffectTimer, Interpolation};
 
 use crate::tree::NodeId;
 
@@ -59,7 +59,7 @@ pub struct Animations {
 /// a wait: a tiling manager is a tool, not a slideshow.
 const OPEN_MS: u32 = 180;
 const CLOSE_MS: u32 = 140;
-const SLIDE_MS: u32 = 160;
+const SWITCH_MS: u32 = 120;
 
 impl Default for Animations {
     fn default() -> Self {
@@ -110,26 +110,19 @@ impl Animations {
         );
     }
 
-    /// A tab or stack selection changing: the new child slides in from the side
-    /// the selection moved towards.
-    pub fn switched(&mut self, group: NodeId, area: Rect, forward: bool, vertical: bool) {
+    /// A tab or stack selection changing: the child it reveals forms in place,
+    /// the way a new pane does.
+    ///
+    /// `area` is that child's content only. The tab strip and stack titles are
+    /// how the eye keeps its place, so they never move. Nothing here blends
+    /// colors either: tachyonfx reads a terminal-default background as black,
+    /// so a slide or fade smears black across every pane that uses the default.
+    pub fn switched(&mut self, group: NodeId, area: Rect) {
         if !self.enabled || area.width == 0 || area.height == 0 {
             return;
         }
-        let motion = match (vertical, forward) {
-            (false, true) => Motion::RightToLeft,
-            (false, false) => Motion::LeftToRight,
-            (true, true) => Motion::DownToUp,
-            (true, false) => Motion::UpToDown,
-        };
-        let effect = fx::slide_in(
-            motion,
-            10,
-            0,
-            Color::Reset,
-            EffectTimer::from_ms(SLIDE_MS, Interpolation::QuadOut),
-        )
-        .with_area(area);
+        let effect =
+            fx::coalesce(EffectTimer::from_ms(SWITCH_MS, Interpolation::QuadOut)).with_area(area);
         let unique = self.manager.unique(FxKey::Group(group), effect);
         self.manager.add_effect(unique);
     }
@@ -319,7 +312,7 @@ mod tests {
         let mut fx = Animations::new();
         fx.opened(node(), Rect::new(0, 0, 0, 0));
         fx.closed(Rect::new(3, 3, 10, 0));
-        fx.switched(node(), Rect::new(0, 0, 0, 5), true, false);
+        fx.switched(node(), Rect::new(0, 0, 0, 5));
         assert!(!fx.is_running());
     }
 
@@ -386,14 +379,34 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_never_touches_colors() {
+        // The regression: a slide painted terminal-default backgrounds black.
+        let mut fx = Animations::new();
+        let area = Rect::new(0, 0, 24, 6);
+        fx.switched(node(), area);
+        let mut buf = filled(area, "x");
+        let mut changed = false;
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fx.process(&mut buf, area);
+            for cell in buf.content() {
+                assert_eq!(cell.bg, Color::Reset, "a switch must not paint backgrounds");
+                assert_eq!(cell.fg, Color::Reset, "a switch must not tint text");
+                changed |= cell.symbol() != "x";
+            }
+        }
+        assert!(changed, "the switch should visibly do something mid-animation");
+    }
+
+    #[test]
     fn a_second_switch_replaces_the_first_instead_of_stacking() {
         let mut fx = Animations::new();
         let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1"));
         let _b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2"));
         let group = tree.root;
         let area = Rect::new(0, 0, 30, 8);
-        fx.switched(group, area, true, false);
-        fx.switched(group, area, false, false);
+        fx.switched(group, area);
+        fx.switched(group, area);
         let mut buf = filled(area, "x");
         // Both were queued under one key, so the pair finishes in one
         // effect's worth of time rather than two.

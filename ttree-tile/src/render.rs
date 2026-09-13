@@ -152,7 +152,7 @@ pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
     }
 
     // Effects paint over the finished frame, so an animation can dissolve or
-    // slide whatever was just drawn without any widget knowing about it.
+    // reform whatever was just drawn without any widget knowing about it.
     fx.process(frame.buffer_mut(), body);
 }
 
@@ -440,7 +440,7 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
         (Mode::Normal, View::Sessions, true) => {
             "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  t/Tab sidebar  ? help  q quit"
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")

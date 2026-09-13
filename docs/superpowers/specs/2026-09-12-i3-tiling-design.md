@@ -239,8 +239,10 @@ strip, or a stacked title list). Each leaf blits its VT parser's screen into its
 tui-term. Chrome (borders, headers, focus ring) reuses `theme.rs`'s existing style
 parsing so it matches the user's tmux status-bar colors like the rest of ttree does.
 
-Effects are layered on top with **tachyonfx** (`ratatui/tachyonfx`): slide for tab
-switches, dissolve/coalesce for close/open, a pulse for the drag drop-zone overlay. Any
+Effects are layered on top with **tachyonfx** (`ratatui/tachyonfx`): dissolve/coalesce
+for close/open, a short coalesce over the revealed pane's content for tab and stack
+switches (as built: a slide moved the titles and painted default backgrounds black, since
+tachyonfx blends `Color::Reset` as black), a pulse for the drag drop-zone overlay. Any
 animation that would otherwise require resizing a live PTY every frame instead animates
 a per-leaf **frozen buffer** (a `Vec<Cell>` + rect snapshot taken before the animation
 starts); the real `resize-window` is sent once, when the animation settles.

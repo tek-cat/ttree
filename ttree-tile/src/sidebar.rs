@@ -26,6 +26,8 @@ const MIRROR_SESSION_PREFIX: &str = "ttree-mirror-";
 
 pub const DEFAULT_WIDTH: u16 = 28;
 pub const MIN_WIDTH: u16 = 12;
+/// How far one `<` or `>` moves the sidebar's edge.
+pub const STEP: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +63,22 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// Widen (`delta` > 0) or narrow the sidebar from the keyboard.
+    ///
+    /// Starts from the width actually on screen and stays inside the same
+    /// bounds the mouse drag uses. Storing past the maximum would mean presses
+    /// that change nothing now and have to be undone later before `<` visibly
+    /// does anything. A hidden sidebar is shown instead, at its saved width.
+    pub fn nudge(&mut self, delta: i16, terminal_width: u16) {
+        if !self.visible {
+            self.visible = true;
+            return;
+        }
+        let current = self.clamped_width(terminal_width) as i32;
+        let max = terminal_width.saturating_sub(20).max(MIN_WIDTH) as i32;
+        self.width = (current + delta as i32).clamp(MIN_WIDTH as i32, max) as u16;
+    }
+
     /// The width actually used for a terminal this wide: never so narrow the
     /// tree is unreadable, never so wide the panes have nowhere to go. Mirrors
     /// the bounds ttree puts on its own sidebar drag.
@@ -412,6 +430,42 @@ mod tests {
         assert_eq!(scroll(Some(8), 10, 5, 30), 5);
         // Never past the end.
         assert_eq!(scroll(Some(29), 10, 25, 30), 20);
+    }
+
+    #[test]
+    fn nudging_moves_the_edge_and_stops_at_both_ends() {
+        let mut p = Prefs::default();
+        p.nudge(STEP as i16, 120);
+        assert_eq!(p.width, DEFAULT_WIDTH + STEP);
+        p.nudge(-(STEP as i16) * 2, 120);
+        assert_eq!(p.width, DEFAULT_WIDTH - STEP);
+
+        // Pressed many times at the maximum, a single step back is visible at
+        // once rather than working through invisible surplus.
+        for _ in 0..200 {
+            p.nudge(STEP as i16, 120);
+        }
+        assert_eq!(p.width, 100, "at most the terminal less twenty columns");
+        p.nudge(-(STEP as i16), 120);
+        assert_eq!(p.width, 98);
+
+        for _ in 0..200 {
+            p.nudge(-(STEP as i16), 120);
+        }
+        assert_eq!(p.width, MIN_WIDTH);
+
+        // A width saved on a wide terminal starts from what fits this one.
+        let mut wide = Prefs { width: 150, ..Prefs::default() };
+        wide.nudge(-(STEP as i16), 100);
+        assert_eq!(wide.width, 78);
+    }
+
+    #[test]
+    fn nudging_a_hidden_sidebar_brings_it_back_unchanged() {
+        let mut p = Prefs { visible: false, width: 40, view: View::Workspace };
+        p.nudge(STEP as i16, 120);
+        assert!(p.visible);
+        assert_eq!(p.width, 40);
     }
 
     #[test]

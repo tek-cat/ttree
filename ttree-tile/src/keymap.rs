@@ -64,6 +64,8 @@ pub enum Command {
     /// Ask for a new name for the focused pane's tmux window.
     PromptRename,
     ToggleSidebar,
+    NarrowSidebar,
+    WidenSidebar,
     /// Swap the sidebar between the workspace tree and the server tree.
     SwitchSidebarView,
     Quit,
@@ -167,6 +169,8 @@ fn command_for(key: &KeyEvent) -> Command {
         // tmux's own rename-window binding.
         KeyCode::Char(',') => Command::PromptRename,
         KeyCode::Char('t') => Command::ToggleSidebar,
+        KeyCode::Char('<') => Command::NarrowSidebar,
+        KeyCode::Char('>') => Command::WidenSidebar,
         KeyCode::Tab => Command::SwitchSidebarView,
         KeyCode::Char('?') => Command::ToggleHelp,
         KeyCode::Char('q') | KeyCode::Char('Q') => Command::Quit,
@@ -249,6 +253,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("i", "import a window from elsewhere on this tmux server"),
     (",", "rename the pane (its tmux window; empty restores automatic naming)"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
+    ("< / >", "narrow / widen the sidebar"),
     ("q / C-c", "quit (panes keep running in tmux)"),
     ("", ""),
     ("Interactive mode", ""),
@@ -309,6 +314,10 @@ mod tests {
         assert_eq!(resolve(Mode::Prefix, &plain(',')), Command::PromptRename);
         assert_eq!(resolve(Mode::Normal, &plain('u')), Command::Do(Action::Unpack));
         assert_eq!(resolve(Mode::Normal, &plain('t')), Command::ToggleSidebar);
+        assert_eq!(resolve(Mode::Normal, &plain('<')), Command::NarrowSidebar);
+        assert_eq!(resolve(Mode::Normal, &plain('>')), Command::WidenSidebar);
+        // Some terminals report these with Shift held; they still count.
+        assert_eq!(resolve(Mode::Normal, &key('>', KeyModifiers::SHIFT)), Command::WidenSidebar);
         assert_eq!(
             resolve(Mode::Normal, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             Command::SwitchSidebarView

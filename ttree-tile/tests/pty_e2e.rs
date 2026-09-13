@@ -1083,3 +1083,131 @@ fn comma_renames_a_pane_and_clicking_the_mode_label_switches_modes() {
 
     tile.quit();
 }
+
+#[test]
+fn the_sidebar_width_and_visibility_change_from_the_keyboard() {
+    let (tmux, mut tile) = two_panes("sidebarkeys");
+    let total = |tmux: &TestTmux| -> u16 { widths(tmux, "e2e").iter().map(|(_, w)| w).sum() };
+    let settle = |tmux: &TestTmux, before: u16| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = total(tmux);
+            if now != before || Instant::now() > deadline {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    };
+    let divider_column = |tile: &TileProcess| {
+        tile.contents().lines().nth(5).and_then(|l| l.chars().position(|c| c == '█'))
+    };
+    let step = ttree_tile::sidebar::STEP;
+    assert_eq!(divider_column(&tile), Some(SIDEBAR as usize - 1));
+    let before = total(&tmux);
+
+    // `>` three times: the edge moves right and the panes lose those columns.
+    for _ in 0..3 {
+        tile.send(b">");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let moved = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if divider_column(&tile) == Some((SIDEBAR + 3 * step) as usize - 1) {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    assert!(moved, "the sidebar edge should have moved right:\n{}", tile.contents());
+    let narrower = settle(&tmux, before);
+    assert_eq!(narrower + 3 * step, before, "the panes give up exactly what the sidebar took");
+
+    // `<` gives it back.
+    for _ in 0..3 {
+        tile.send(b"<");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let restored = settle(&tmux, narrower);
+    assert_eq!(restored, before);
+
+    // `t` hides it and the panes take the whole width; `t` again brings it back.
+    tile.send(b"t");
+    assert!(
+        tile.wait_until(Duration::from_secs(5), |s| !s.contains(" Workspace")),
+        "{}",
+        tile.contents()
+    );
+    let full = settle(&tmux, restored);
+    assert_eq!(full, restored + SIDEBAR, "hidden, the sidebar's columns go to the panes");
+    tile.send(b"t");
+    assert!(tile.wait_for(" Workspace", Duration::from_secs(5)), "{}", tile.contents());
+    tile.quit();
+}
+
+#[test]
+fn clicking_a_stack_title_shows_that_pane() {
+    let tmux = TestTmux::new("stackclick");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    let rename = |tile: &mut TileProcess, name: &str| {
+        tile.send(b",");
+        assert!(tile.wait_for("Rename pane", Duration::from_secs(10)), "{}", tile.contents());
+        tile.send(&[0x7f; 40]);
+        tile.send(format!("{name}\r").as_bytes());
+        let frame = format!("┌ {name}");
+        assert!(tile.wait_for(&frame, Duration::from_secs(10)), "{}", tile.contents());
+    };
+    rename(&mut tile, "alpha");
+    tile.send(b"%");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "{}",
+        tile.contents()
+    );
+    rename(&mut tile, "beta");
+
+    // A marker in each pane, printed rather than echoed so only output matches.
+    tile.type_in_pane(b"printf 'BETA-%s\\n' OK");
+    assert!(tile.wait_for("BETA-OK", Duration::from_secs(20)), "{}", tile.contents());
+    tile.leave_pane();
+    tile.send(b"h");
+    std::thread::sleep(Duration::from_millis(250));
+    tile.type_in_pane(b"printf 'ALPHA-%s\\n' OK");
+    assert!(tile.wait_for("ALPHA-OK", Duration::from_secs(20)), "{}", tile.contents());
+    tile.leave_pane();
+
+    // Stacked, the focused pane shows and the other is only a title row.
+    tile.send(b"s");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.contains("ALPHA-OK")
+            && !s.contains("BETA-OK")),
+        "{}",
+        tile.contents()
+    );
+    let row = tile
+        .panes()
+        .lines()
+        .position(|l| l.contains("beta") && !l.contains('┌'))
+        .expect("a title row for the hidden pane") as u16;
+    tile.send(&press(SIDEBAR + 30, row));
+    tile.send(&release(SIDEBAR + 30, row));
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.contains("BETA-OK")
+            && !s.contains("ALPHA-OK")),
+        "clicking the title should show that pane:\n{}",
+        tile.contents()
+    );
+
+    // Once the effect settles, the revealed pane is whole and both titles stay.
+    std::thread::sleep(Duration::from_millis(400));
+    let panes = tile.panes();
+    assert!(panes.contains("BETA-OK") && panes.contains("┌ beta"), "{panes}");
+    assert!(panes.lines().any(|l| l.contains("alpha") && !l.contains('┌')), "{panes}");
+    tile.quit();
+}

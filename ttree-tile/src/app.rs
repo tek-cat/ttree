@@ -298,6 +298,10 @@ struct UiState {
     /// frame, so the panes either side of the boundary are captured once and
     /// their frozen cells are what moves until the drag ends.
     freeze: Vec<NodeId>,
+    /// A clicked tab or stack title: (group, child, when). Its effect waits for
+    /// the layout that actually shows the child, because until then there is
+    /// no rect to animate, and animating the old one would flash the wrong pane.
+    switching: Option<(NodeId, NodeId, Instant)>,
     /// Something happened that the screen does not show yet.
     dirty: bool,
     last_writes: u64,
@@ -336,6 +340,7 @@ impl UiState {
             dragging_divider: false,
             divider_grab: 0,
             freeze: Vec::new(),
+            switching: None,
             followers: 0,
             quit: false,
             dirty: true,
@@ -556,6 +561,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             })
         }
         Command::ToggleSidebar => ui.sidebar.visible = !ui.sidebar.visible,
+        Command::NarrowSidebar => ui.sidebar.nudge(-(sidebar::STEP as i16), ui.areas.bar.width),
+        Command::WidenSidebar => ui.sidebar.nudge(sidebar::STEP as i16, ui.areas.bar.width),
         Command::SwitchSidebarView => {
             ui.sidebar.visible = true;
             ui.sidebar.view = match ui.sidebar.view {
@@ -690,18 +697,10 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
                 }
                 Hit::Tab { container, index } => {
                     if let Some(child) = ws.tree().children(container).get(index).copied() {
-                        let vertical = ws
-                            .tree()
-                            .container(container)
-                            .map(|c| c.layout == Layout::Stacked)
-                            .unwrap_or(false);
-                        let forward = ws
-                            .tree()
-                            .index_in_parent(ws.tree().focused_leaf().unwrap_or(child))
-                            .map(|from| index >= from)
-                            .unwrap_or(true);
-                        if let Some(rect) = ui.rects.get(container).copied() {
-                            ui.fx.switched(container, rect, forward, vertical);
+                        // Clicking the title already showing changes nothing,
+                        // so it animates nothing.
+                        if !is_shown(&ui.rects, child) {
+                            ui.switching = Some((container, child, Instant::now()));
                         }
                         ws.request(Action::FocusNode(child));
                     }
@@ -1635,10 +1634,33 @@ fn maybe_draw<W: Workspace>(
             ui.fx.freeze(id, content_rect(rect), &buffer, generation);
         }
     }
+    land_switch(ws, ui);
     draw(terminal, ws, ui)?;
     ui.last_draw = Instant::now();
     ui.dirty = false;
     Ok(true)
+}
+
+/// How long a clicked switch may take to reach the layout before its effect is
+/// dropped. A follower waits on the authority, so this is not instant.
+const SWITCH_WAIT: Duration = Duration::from_millis(500);
+
+fn is_shown(rects: &SecondaryMap<NodeId, Rect>, id: NodeId) -> bool {
+    rects.get(id).is_some_and(|r| r.width > 0 && r.height > 0)
+}
+
+/// Start a clicked switch's effect once the layout shows its child.
+fn land_switch<W: Workspace>(ws: &W, ui: &mut UiState) {
+    let Some((group, child, since)) = ui.switching else { return };
+    if since.elapsed() > SWITCH_WAIT {
+        ui.switching = None;
+    } else if is_shown(&ui.rects, child) {
+        let rect = ui.rects[child];
+        // A pane's own frame is chrome too; a nested container has none.
+        let area = if ws.tree().is_leaf(child) { content_rect(rect) } else { rect };
+        ui.fx.switched(group, area);
+        ui.switching = None;
+    }
 }
 
 /// When the loop should wake on its own: only while something is in flight.
@@ -1873,6 +1895,46 @@ mod tests {
         // The second tab's label is in the right half of the strip.
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+    }
+
+    #[test]
+    fn a_clicked_switch_animates_the_revealed_pane_once_it_is_laid_out() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        ui.fx = Animations::new();
+        ws.tree.retype(a, Layout::Tabbed);
+        ui.rects.clear();
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
+        let (hidden, column) = if is_shown(&ui.rects, a) { (b, 70) } else { (a, 10) };
+        let visible = if hidden == a { b } else { a };
+
+        // The title already showing: nothing to animate.
+        let other_column = if column == 70 { 10 } else { 70 };
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), other_column, 0));
+        assert_eq!(ws.asked, vec![Action::FocusNode(visible)]);
+        assert!(ui.switching.is_none());
+
+        // The hidden one waits for a layout that shows it, and only then runs.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), column, 0));
+        assert!(matches!(ui.switching, Some((_, child, _)) if child == hidden));
+        land_switch(&ws, &mut ui);
+        assert!(!ui.fx.is_running(), "the old layout must not be animated");
+        assert!(ui.switching.is_some());
+
+        ws.tree.focus(hidden);
+        ui.rects.clear();
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
+        land_switch(&ws, &mut ui);
+        assert!(ui.switching.is_none());
+        assert!(ui.fx.is_running());
+    }
+
+    #[test]
+    fn a_switch_that_never_lands_is_dropped() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        ws.tree.retype(a, Layout::Tabbed);
+        ui.switching = Some((ws.tree.root, b, Instant::now() - SWITCH_WAIT * 2));
+        land_switch(&ws, &mut ui);
+        assert!(ui.switching.is_none());
     }
 
     #[test]
@@ -2189,6 +2251,39 @@ mod tests {
         ui.sidebar.visible = false;
         press(&mut ws, &mut ui, KeyCode::Tab);
         assert!(ui.sidebar.visible);
+    }
+
+    #[test]
+    fn less_and_greater_than_narrow_and_widen_the_sidebar() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        let start = ui.sidebar.width;
+        press(&mut ws, &mut ui, KeyCode::Char('>'));
+        press(&mut ws, &mut ui, KeyCode::Char('>'));
+        assert_eq!(ui.sidebar.width, start + 2 * sidebar::STEP);
+        press(&mut ws, &mut ui, KeyCode::Char('<'));
+        assert_eq!(ui.sidebar.width, start + sidebar::STEP);
+        assert!(ws.asked.is_empty(), "the sidebar is local view state, not a workspace change");
+
+        // The panes' area follows once the view is placed again.
+        ui.place(Rect::new(0, 0, 100, 30));
+        assert_eq!(ui.areas.body.x, start + sidebar::STEP);
+
+        // Hidden, either key brings it back rather than resizing blind.
+        press(&mut ws, &mut ui, KeyCode::Char('t'));
+        assert!(!ui.sidebar.visible);
+        press(&mut ws, &mut ui, KeyCode::Char('<'));
+        assert!(ui.sidebar.visible);
+        assert_eq!(ui.sidebar.width, start + sidebar::STEP);
+    }
+
+    #[test]
+    fn sidebar_width_keys_are_typing_inside_a_pane() {
+        let (mut ws, mut ui, _a, b) = with_sidebar(shown(View::Workspace));
+        ui.mode = Mode::Interactive;
+        let start = ui.sidebar.width;
+        press(&mut ws, &mut ui, KeyCode::Char('>'));
+        assert_eq!(ui.sidebar.width, start);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b">".to_vec() }]);
     }
 
     #[test]
