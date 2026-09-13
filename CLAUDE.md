@@ -191,6 +191,12 @@ directly by tests.
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
   The real cursor is placed only for the focused pane in interactive mode.
+- **Pastes follow the pane's own mode.** A pane whose program enabled
+  bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
+  `\e[200~` ... `\e[201~`, with any markers already in the text removed so a
+  paste cannot close the bracket and inject keys; nvim autoindented every
+  pasted line without them. Other panes get `\r\n` and `\r` as `\n`, as ttree
+  sends them, because Claude Code submits on `\r`.
 - **Synchronized updates are honored.** vt100 ignores `?2026h`/`?2026l`, and
   tmux passes them through `%output` untouched, so `terms.rs` holds a pane's
   bytes between the markers and parses them together (drawn anyway after

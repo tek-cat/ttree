@@ -1294,6 +1294,34 @@ fn page_keys_reach_the_pane_from_normal_mode() {
 }
 
 #[test]
+fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
+    // Pasting into nvim without the markers autoindented every line, because
+    // to nvim the paste looked typed.
+    let (tmux, mut tile) = two_panes("paste");
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'printf \"\\033[?2004h\"; exec cat -v'");
+    assert!(wait_tmux(&tmux, &window, "#{bracket_paste_flag}", "1", Duration::from_secs(20)));
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+
+    // The terminal's own bracketed paste, which ttree-tile turned on. Pasted
+    // again until the markers show, because a paste that lands before the
+    // program's request has come back through tmux is correctly sent bare.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got = false;
+    while Instant::now() < deadline {
+        tile.send(b"\x1b[200~PASTED\x1b[201~");
+        if tile.wait_until(Duration::from_millis(500), |s| s.contains("^[[200~PASTED^[[201~")) {
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "the paste did not arrive bracketed:\n{}", tile.contents());
+    tile.send(&[0x03]);
+    tile.quit();
+}
+
+#[test]
 fn a_half_drawn_synchronized_frame_never_reaches_the_screen() {
     let (tmux, mut tile) = two_panes("syncupdate");
     // Each pass opens an update, draws half a frame, waits well inside the

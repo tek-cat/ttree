@@ -33,7 +33,7 @@ use crate::sidebar::{self, RowKind, View};
 use crate::terms::{Terms, Wake};
 use crate::tree::{content_rect, Layout, NodeId, Tree};
 use ttree_core::control_mode::OutputSink;
-use ttree_core::input::{encode_key, encode_mouse, should_forward_mouse, Prefix};
+use ttree_core::input::{encode_key, encode_mouse, encode_paste, should_forward_mouse, Prefix};
 use ttree_core::theme::Theme;
 use ttree_core::tmux_socket::{self, TmuxSocket};
 
@@ -1315,9 +1315,11 @@ async fn run_server(
 /// Send one follower a full repaint of every pane.
 ///
 /// Used when a follower connects, and when one fell so far behind that
-/// continuing its byte stream would leave a hole in it. `contents_formatted`
+/// continuing its byte stream would leave a hole in it. `state_formatted`
 /// renders a whole screen as escape sequences, which is exactly what a fresh
-/// parser on the other end needs.
+/// parser on the other end needs, along with the input modes the program set:
+/// without them a follower sent pastes and clicks as if nobody had asked for
+/// bracketed paste or the mouse.
 fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
     for leaf in tree.leaves() {
         let Some(pane) = tree.leaf(leaf).map(|l| l.pane.clone()) else { continue };
@@ -1331,7 +1333,7 @@ fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
                     id,
                     &crate::ipc::ToClient::Resync {
                         pane: pane.clone(),
-                        screen: t.parser.screen().contents_formatted(),
+                        screen: t.parser.screen().state_formatted(),
                         rows,
                         cols,
                     },
@@ -1634,7 +1636,13 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
                 // A paste is typing, so it follows the same rule keys do: it
                 // reaches a pane only in interactive mode.
                 if let Some(node) = ws.tree().focused_leaf() {
-                    ws.request(Action::InputTo { node, bytes: text.into_bytes() });
+                    let bracketed = ws
+                        .tree()
+                        .leaf(node)
+                        .and_then(|l| ws.terms().get(&l.pane))
+                        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().bracketed_paste()))
+                        .unwrap_or(false);
+                    ws.request(Action::InputTo { node, bytes: encode_paste(&text, bracketed) });
                 }
             }
         }
@@ -2359,6 +2367,27 @@ mod tests {
         handle_event(&mut ws, &mut ui, Event::Paste("@12".into()), &mut area);
         assert_eq!(ui.prompt.as_ref().unwrap().input, "@12");
         assert!(ws.asked.is_empty());
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_only_for_a_program_that_enabled_it() {
+        // Pasting into nvim without the markers autoindented every line into a
+        // staircase.
+        let (mut ws, mut ui, a, b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        ui.mode = Mode::Interactive;
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?2004h");
+        handle_event(&mut ws, &mut ui, Event::Paste("if x:\r\n    y".into()), &mut area);
+        assert_eq!(
+            ws.asked,
+            vec![Action::InputTo { node: b, bytes: b"\x1b[200~if x:\r\n    y\x1b[201~".to_vec() }]
+        );
+
+        // The other pane never asked, so line breaks arrive as newlines.
+        ws.asked.clear();
+        ws.tree.focus(a);
+        handle_event(&mut ws, &mut ui, Event::Paste("one\r\ntwo\r".into()), &mut area);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: a, bytes: b"one\ntwo\n".to_vec() }]);
     }
 
     #[test]
