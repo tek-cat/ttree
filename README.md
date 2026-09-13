@@ -63,7 +63,8 @@ ttree-tile --import @4            # pull an existing window in, still running
   the selected window in with its process still running. `t` shows or hides it;
   `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
   stacks indent their title rows by nesting level.
-- Mouse: click to focus, click a tab or a sidebar row, drag a border to resize,
+- Mouse: click to focus, click a tab or a sidebar row, scroll over any header
+  to scroll the focused pane, drag a border to resize,
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program
   running there.

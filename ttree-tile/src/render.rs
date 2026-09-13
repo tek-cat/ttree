@@ -275,9 +275,15 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     if screen.size() != (content.height, content.width) {
         frame.render_widget(Clear, content);
     }
-    frame.render_widget(tui_term::widget::PseudoTerminal::new(screen), content);
+    // One cursor, the terminal's own. tui-term would also paint a reversed
+    // cell at every pane's cursor, and under the terminal's block cursor that
+    // cell inverts back, so the cursor you are typing at disappears.
+    let cursor = tui_term::widget::Cursor::default().visibility(false);
+    frame.render_widget(tui_term::widget::PseudoTerminal::new(screen).cursor(cursor), content);
 
-    if focused && !screen.hide_cursor() {
+    // And only where keys actually go: in normal mode they are commands.
+    let typing = matches!(ctx.mode, Mode::Interactive | Mode::Prefix);
+    if focused && typing && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
         if row < content.height && col < content.width {
             frame.set_cursor_position((content.x + col, content.y + row));
@@ -669,7 +675,8 @@ fn truncate(s: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::tree::Leaf;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::backend::{Backend, TestBackend};
+    use ratatui::Terminal;
 
     fn theme() -> Theme {
         Theme::default()
@@ -708,6 +715,32 @@ mod tests {
         selected: Option<usize>,
         confirm: Option<&str>,
     ) -> String {
+        let terminal = render_to(h, area, mode, drag, help, prefs, rows, selected, confirm);
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The terminal after one frame, for tests that need more than the text:
+    /// cell styles, or where the real cursor was left.
+    #[allow(clippy::too_many_arguments)]
+    fn render_to(
+        h: &Harness,
+        area: Rect,
+        mode: Mode,
+        drag: Option<Drag>,
+        help: bool,
+        prefs: sidebar::Prefs,
+        rows: &[sidebar::Row],
+        selected: Option<usize>,
+        confirm: Option<&str>,
+    ) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         let rects = h.tree.layout(body_area(area, &prefs));
         let theme = theme();
@@ -735,15 +768,46 @@ mod tests {
                 render(frame, &ctx, &mut fx);
             })
             .unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        terminal
+    }
+
+    #[test]
+    fn there_is_one_cursor_and_it_marks_where_typing_goes() {
+        let (h, a, b) = harness();
+        let area = Rect::new(0, 0, 80, 24);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let rects = h.tree.layout(body_area(area, &hidden));
+        assert_eq!(h.tree.focused_leaf(), Some(b));
+        // Both programs leave their cursor over a character.
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"abc\x1b[2D");
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%2", b"typed\x1b[3D");
+        let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
+        let frame = |mode| render_to(&h, area, mode, None, false, hidden, &[], None, None);
+        let reversed = |t: &Terminal<TestBackend>, x, y| {
+            t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED)
+        };
+
+        // No pane paints a cursor of its own: stacked under the terminal's real
+        // block cursor, a reversed cell inverts back and the cursor vanishes.
+        let normal = frame(Mode::Normal);
+        assert!(!reversed(&normal, left.x + 1, left.y), "unfocused pane drew a cursor");
+        assert!(!reversed(&normal, right.x + 2, right.y), "focused pane drew a second cursor");
+        // In normal mode keys are commands, so no cursor claims they go anywhere.
+        assert!(!normal.backend().cursor_visible(), "normal mode showed a cursor");
+
+        // Interacting, the terminal's own cursor sits on the program's.
+        let mut typing = frame(Mode::Interactive);
+        assert!(!reversed(&typing, right.x + 2, right.y));
+        assert!(typing.backend().cursor_visible(), "interactive mode hid the cursor");
+        assert_eq!(
+            typing.backend_mut().get_cursor_position().unwrap(),
+            ratatui::layout::Position::new(right.x + 2, right.y)
+        );
+
+        // A program that hides its cursor gets no cursor.
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%2", b"\x1b[?25l");
+        let hiding = frame(Mode::Interactive);
+        assert!(!hiding.backend().cursor_visible());
     }
 
     #[test]

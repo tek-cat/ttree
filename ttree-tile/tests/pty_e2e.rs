@@ -13,7 +13,7 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -72,6 +72,9 @@ struct TileProcess {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     screen: Arc<RwLock<vt100::Parser>>,
+    /// Everything ttree-tile wrote to its terminal, for requests a screen
+    /// cannot show (terminal modes it asked for).
+    raw: Arc<Mutex<Vec<u8>>>,
     _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
@@ -97,14 +100,21 @@ impl TileProcess {
         drop(pair.slave);
 
         let screen = Arc::new(RwLock::new(vt100::Parser::new(rows, cols, 0)));
+        let raw = Arc::new(Mutex::new(Vec::new()));
         let mut reader = pair.master.try_clone_reader().expect("pty reader");
         {
             let screen = screen.clone();
+            let raw = raw.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 while let Ok(n) = reader.read(&mut buf) {
                     if n == 0 {
                         break;
+                    }
+                    if let Ok(mut raw) = raw.lock() {
+                        if raw.len() < 8 << 20 {
+                            raw.extend_from_slice(&buf[..n]);
+                        }
                     }
                     if let Ok(mut screen) = screen.write() {
                         screen.process(&buf[..n]);
@@ -113,7 +123,11 @@ impl TileProcess {
             });
         }
         let writer = pair.master.take_writer().expect("pty writer");
-        TileProcess { child, writer, screen, _master: pair.master }
+        TileProcess { child, writer, screen, raw, _master: pair.master }
+    }
+
+    fn wrote(&self, needle: &[u8]) -> bool {
+        self.raw.lock().map(|r| r.windows(needle.len()).any(|w| w == needle)).unwrap_or(false)
     }
 
     fn contents(&self) -> String {
@@ -678,6 +692,35 @@ fn widths(tmux: &TestTmux, session: &str) -> Vec<(String, u16)> {
 }
 
 /// A 100x30 workspace with two panes side by side, focus on the right one.
+/// Run `command` in a window's pane through tmux instead of typing it at the
+/// shell there. Typed keys race the shell's startup: under heavy load a shell
+/// still initializing drops them, which showed up as the typed line echoed but
+/// never run, with tmux still reporting `bash` as the pane's command.
+fn run_in_window(tmux: &TestTmux, window: &str, command: &str) {
+    tmux.tmux(&["respawn-pane", "-k", "-t", window, command]);
+}
+
+/// The session's newest window: the pane a split just made, which is the one
+/// ttree-tile focuses.
+fn newest_window(tmux: &TestTmux, session: &str) -> String {
+    let windows = tmux.tmux(&["list-windows", "-t", session, "-F", "#{window_id}"]);
+    windows.lines().last().unwrap_or_default().to_string()
+}
+
+/// Wait until a tmux format, expanded for `target`, reads `want`.
+fn wait_tmux(tmux: &TestTmux, target: &str, format: &str, want: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if tmux.tmux(&["display-message", "-p", "-t", target, format]).trim() == want {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn two_panes(tag: &str) -> (TestTmux, TileProcess) {
     let tmux = TestTmux::new(tag);
     let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
@@ -848,14 +891,20 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
     assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
 
-    // A program that turns on mouse reporting and prints what it receives.
-    // Both run inside one `sh -c`, not as two commands typed at the user's
-    // shell: an interactive shell restores terminal modes between commands,
-    // and fish in particular turns mouse reporting straight back off when it
-    // redraws its prompt. Stay in the pane, so the Ctrl-C at the end reaches
-    // the program rather than quitting ttree-tile.
-    tile.type_in_pane(b"sh -c 'printf \"\\033[?1000h\"; cat -v'");
-    std::thread::sleep(Duration::from_millis(600));
+    // A program that turns on mouse reporting and prints what it receives,
+    // started by tmux rather than typed (see `run_in_window`). One `sh -c`,
+    // not a shell session: an interactive shell restores terminal modes
+    // between commands, and fish turns mouse reporting straight back off.
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'printf \"\\033[?1000h\"; cat -v'");
+    assert!(
+        wait_tmux(&tmux, &window, "#{mouse_standard_flag}", "1", Duration::from_secs(20)),
+        "the program never turned mouse reporting on"
+    );
+    // Into the pane, so the Ctrl-C at the end reaches the program rather than
+    // quitting ttree-tile.
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
 
     // The pane's content starts one cell inside its frame, just right of the
     // sidebar: a click at column SIDEBAR+3, row 3 is local column 3, row 3.
@@ -873,8 +922,21 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
             break;
         }
     }
+    // What tmux itself thinks, so a failure says which side dropped the click.
+    let pane = tmux.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &window,
+        "command=#{pane_current_command} mouse_standard=#{mouse_standard_flag} \
+         mouse_any=#{mouse_any_flag} in_mode=#{pane_in_mode}",
+    ]);
     tile.send(&[0x03]);
-    assert!(got, "a mouse click never reached the program in the pane:\n{}", tile.contents());
+    assert!(
+        got,
+        "a mouse click never reached the program in the pane\ntmux: {pane}\n{}",
+        tile.contents()
+    );
     tile.quit();
 }
 
@@ -1214,11 +1276,11 @@ fn clicking_a_stack_title_shows_that_pane() {
 
 #[test]
 fn page_keys_reach_the_pane_from_normal_mode() {
-    let (_tmux, mut tile) = two_panes("pagekeys");
-    // `cat -v` echoes what arrives, escape sequences spelled out.
-    tile.type_in_pane(b"cat -v");
-    std::thread::sleep(Duration::from_millis(400));
-    tile.leave_pane();
+    let (tmux, mut tile) = two_panes("pagekeys");
+    // The terminal echoes what `cat -v` is sent, escape sequences spelled out.
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "cat -v");
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
 
     tile.send(b"\x1b[5~");
     tile.send(b"\x1b[6~");
@@ -1228,5 +1290,91 @@ fn page_keys_reach_the_pane_from_normal_mode() {
         tile.contents()
     );
     assert!(tile.contents().contains("NORMAL"), "paging must not leave normal mode");
+    tile.quit();
+}
+
+#[test]
+fn a_half_drawn_synchronized_frame_never_reaches_the_screen() {
+    let (tmux, mut tile) = two_panes("syncupdate");
+    // Each pass opens an update, draws half a frame, waits well inside the
+    // timeout, then finishes it. `exec cat` keeps the pane open afterwards.
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(
+        &tmux,
+        &window,
+        "sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf \"\\033[?2026h\\rSYNC-HALF\"; sleep 0.08; printf \"\\r\\033[2KSYNC-DONE\\033[?2026l\"; sleep 0.03; done; printf \"\\nSYNC-END\\n\"; exec cat'",
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut samples = 0;
+    loop {
+        let screen = tile.contents();
+        samples += 1;
+        assert!(!screen.contains("SYNC-HALF"), "a half-drawn frame was shown:\n{screen}");
+        if screen.contains("SYNC-END") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the loop never finished:\n{screen}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(samples > 50, "sampled too rarely to mean anything: {samples}");
+    tile.quit();
+}
+
+#[test]
+fn the_real_cursor_shows_only_while_typing_into_a_pane() {
+    let (_tmux, mut tile) = two_panes("cursor");
+    let cursor = |tile: &TileProcess| {
+        let parser = tile.screen.read().unwrap();
+        let s = parser.screen();
+        let (row, col) = s.cursor_position();
+        // A painted cursor is a reversed cell over text, or a block glyph over
+        // an empty cell (a prompt's cursor usually sits on an empty one).
+        let painted = s.cell(row, col).map(|c| c.inverse() || c.contents() == "█").unwrap_or(false);
+        (s.hide_cursor(), row, col, painted)
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let (hidden, ..) = cursor(&tile);
+    assert!(hidden, "normal mode should not show a cursor");
+
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (hidden, row, col, painted) = loop {
+        let c = cursor(&tile);
+        if !c.0 || Instant::now() > deadline {
+            break c;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert!(!hidden, "typing into a pane should show the terminal's cursor");
+    // The focused pane is the right one, below its frame's top edge.
+    assert!(col as usize > SIDEBAR as usize + 36 && row >= 1, "cursor at {row},{col}");
+    assert!(!painted, "a second, painted cursor would cancel the real one");
+    tile.quit();
+}
+
+#[test]
+fn shift_enter_reaches_a_pane_as_a_newline() {
+    let (tmux, mut tile) = two_panes("shiftenter");
+    // The request that makes a terminal tell Shift+Enter apart from Enter.
+    assert!(tile.wrote(b"\x1b[>1u"), "ttree-tile never asked for disambiguated keys");
+
+    // Echo off and carriage returns left alone, so what `cat -v` prints is
+    // exactly what arrived: a newline ends a line, a carriage return is `^M`.
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'stty -icrnl -echo; exec cat -v'");
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+
+    // In that mode a terminal sends Shift+Enter as `CSI 13;2u`.
+    tile.send(b"one\x1b[13;2utwo\rthree\x1b[13;2u");
+    assert!(tile.wait_for("two^Mthree", Duration::from_secs(10)), "{}", tile.contents());
+    let screen = tile.contents();
+    let row = |needle: &str| screen.lines().position(|l| l.contains(needle));
+    assert!(
+        row("one") < row("two^Mthree"),
+        "Shift+Enter should have ended the line after `one`:\n{screen}"
+    );
     tile.quit();
 }

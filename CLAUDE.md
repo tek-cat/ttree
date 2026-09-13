@@ -170,3 +170,13 @@ directly by tests.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.
+- **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
+  it paints a reversed cell at every pane's cursor, and under the terminal's
+  block cursor that cell inverts back, so the cursor being typed at vanishes.
+  The real cursor is placed only for the focused pane in interactive mode.
+- **Synchronized updates are honored.** vt100 ignores `?2026h`/`?2026l`, and
+  tmux passes them through `%output` untouched, so `terms.rs` holds a pane's
+  bytes between the markers and parses them together (drawn anyway after
+  `SYNC_TIMEOUT`). Without it, frames caught mid-redraw show half-erased rows
+  and the cursor at the write position. Bytes are held, not screen copies,
+  because a busy program opens an update every frame.

@@ -6,8 +6,9 @@ use clap::Parser;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
-        MouseEvent, MouseEventKind,
+        EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -117,6 +118,14 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+        // Ask the terminal to report modified keys unambiguously, as ttree
+        // does. Without it Shift+Enter arrives as a plain `\r`, and Claude Code
+        // in a pane submits instead of starting a new line. A terminal that
+        // does not know the request ignores it.
+        let _ = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
         Ok(TerminalGuard)
     }
 }
@@ -131,6 +140,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste,
@@ -728,10 +738,21 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         MouseEventKind::ScrollUp
         | MouseEventKind::ScrollDown
         | MouseEventKind::ScrollLeft
-        | MouseEventKind::ScrollRight
-        | MouseEventKind::Down(_)
-        | MouseEventKind::Up(_)
-        | MouseEventKind::Drag(_) => {
+        | MouseEventKind::ScrollRight => match hit {
+            Hit::Leaf { id, local } => forward_mouse(ws, id, local, m),
+            // A header has nothing of its own to scroll, so the wheel there
+            // scrolls the pane in use, as if over the middle of it.
+            Hit::Tab { .. } | Hit::Chrome { .. } => {
+                if let Some(id) = ws.tree().focused_leaf() {
+                    if let Some(content) = ui.rects.get(id).map(|r| content_rect(*r)) {
+                        let local = (content.width / 2, content.height / 2);
+                        forward_mouse(ws, id, local, m);
+                    }
+                }
+            }
+            Hit::Border { .. } | Hit::None => {}
+        },
+        MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_) => {
             if let Hit::Leaf { id, local } = hit {
                 forward_mouse(ws, id, local, m);
             }
@@ -1250,7 +1271,7 @@ async fn run_server(
 
         // Wait for the next thing to do. With nothing in flight this blocks
         // outright: an idle tiling view costs nothing.
-        let deadline = next_deadline(&ui);
+        let deadline = next_deadline(&ui, ws.terms());
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_event(&mut ws, &mut ui, ev, &mut term_area);
@@ -1502,7 +1523,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
             break;
         }
 
-        let deadline = next_deadline(&ui);
+        let deadline = next_deadline(&ui, ws.terms());
         tokio::select! {
             Some(ev) = input.recv() => handle_event(&mut ws, &mut ui, ev, &mut term_area),
             _ = wake.wait() => {}
@@ -1614,6 +1635,9 @@ fn maybe_draw<W: Workspace>(
     if ui.fx.is_running() {
         ui.dirty = true;
     }
+    if ws.terms().release_expired() {
+        ui.dirty = true;
+    }
     if !ui.dirty {
         return Ok(false);
     }
@@ -1664,14 +1688,20 @@ fn land_switch<W: Workspace>(ws: &W, ui: &mut UiState) {
 }
 
 /// When the loop should wake on its own: only while something is in flight.
-fn next_deadline(ui: &UiState) -> Option<Instant> {
-    if ui.fx.is_running() || ui.dirty {
+fn next_deadline(ui: &UiState, terms: &Terms) -> Option<Instant> {
+    let own = if ui.fx.is_running() || ui.dirty {
         Some(ui.last_draw + FRAME)
     } else if ui.sessions_view() {
         // The sessions view is the one thing that polls, and only while shown.
         Some(ui.server_fetched.map(|at| at + SERVER_REFRESH).unwrap_or_else(Instant::now))
     } else {
         None
+    };
+    // A synchronized update left open is drawn when it times out, even if the
+    // pane says nothing more.
+    match (own, terms.sync_deadline()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1802,6 +1832,30 @@ mod tests {
             }
             other => panic!("expected the scroll to be forwarded, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_wheel_over_any_header_scrolls_the_focused_pane() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        wants_mouse(&ws, "%1");
+        wants_mouse(&ws, "%2");
+        assert_eq!(ws.tree.focused_leaf(), Some(b));
+        let wheel_went_to = |ws: &TestWs| match ws.asked.as_slice() {
+            [Action::InputTo { node, bytes }] if bytes.starts_with(b"\x1b[<64;") => Some(*node),
+            _ => None,
+        };
+
+        // The unfocused pane's own title row.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
+        assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
+        ws.asked.clear();
+
+        // A tab strip.
+        ws.tree.retype(a, Layout::Tabbed);
+        ui.rects.clear();
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
+        assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
     }
 
     #[test]
@@ -1948,6 +2002,21 @@ mod tests {
             vec![
                 Action::InputTo { node: b, bytes: b"\x1b[5~".to_vec() },
                 Action::InputTo { node: b, bytes: b"\x1b[6~".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_enter_inside_a_pane_is_a_newline_not_a_submit() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ui.mode = Mode::Interactive;
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\n".to_vec() },
+                Action::InputTo { node: b, bytes: b"\r".to_vec() },
             ]
         );
     }
@@ -2458,15 +2527,15 @@ mod tests {
     fn only_the_sessions_view_ever_polls() {
         // The idle workspace view must not schedule any wake-up of its own,
         // which is the performance rule; browsing sessions refreshes slowly.
-        let (_ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        let (ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
         ui.dirty = false;
-        assert!(next_deadline(&ui).is_none());
+        assert!(next_deadline(&ui, &ws.terms).is_none());
         assert!(!ui.wants_server());
         ui.sidebar.view = View::Sessions;
         assert!(ui.wants_server());
         ui.server_stale = false;
         ui.server_fetched = Some(Instant::now());
         assert!(!ui.wants_server(), "a fresh copy is trusted for a while");
-        assert!(next_deadline(&ui).is_some());
+        assert!(next_deadline(&ui, &ws.terms).is_some());
     }
 }

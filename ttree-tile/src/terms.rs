@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use ttree_core::control_mode::OutputSink;
 use ttree_core::input::Osc52Relay;
 
@@ -54,6 +55,47 @@ pub struct LeafTerm {
     /// Set when tmux paused this pane for flow control, cleared when it
     /// resumes. Shown as a hint in the leaf's chrome.
     pub paused: bool,
+    sync: SyncScan,
+    /// Output inside an open synchronized update, not yet parsed.
+    held: Vec<u8>,
+    /// When the open update began, or None when there is none.
+    held_since: Option<Instant>,
+}
+
+/// How long an open synchronized update may hold a pane's output back before
+/// it is drawn anyway, so a program that never closes one cannot freeze its
+/// pane.
+pub const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Past this much held output, draw as it comes rather than keep buffering.
+const SYNC_MAX: usize = 1 << 20;
+
+/// Finds `\e[?2026h` (begin synchronized update) and `\e[?2026l` (end) in a
+/// byte stream whose chunks can split them anywhere.
+#[derive(Default)]
+struct SyncScan {
+    matched: usize,
+}
+
+impl SyncScan {
+    const INTRO: &'static [u8] = b"\x1b[?2026";
+
+    /// Some(true) when a begin marker ends at this byte, Some(false) for an end.
+    fn step(&mut self, b: u8) -> Option<bool> {
+        if self.matched == Self::INTRO.len() {
+            self.matched = 0;
+            match b {
+                b'h' => return Some(true),
+                b'l' => return Some(false),
+                _ => {}
+            }
+        } else if b == Self::INTRO[self.matched] {
+            self.matched += 1;
+            return None;
+        }
+        self.matched = usize::from(b == Self::INTRO[0]);
+        None
+    }
 }
 
 impl LeafTerm {
@@ -65,6 +107,68 @@ impl LeafTerm {
             parser: vt100::Parser::new(rows.max(1), cols.max(1), 0),
             generation: 0,
             paused: false,
+            sync: SyncScan::default(),
+            held: Vec::new(),
+            held_since: None,
+        }
+    }
+
+    /// Parse output, holding back whatever is inside a synchronized update.
+    ///
+    /// Programs such as Claude Code wrap each redraw in `?2026h` ... `?2026l`
+    /// so a terminal never shows a half-drawn frame. vt100 does not know the
+    /// mode, and a frame drawn mid-update shows rows already erased but not yet
+    /// rewritten, with the cursor at the write position instead of the input.
+    /// Holding the bytes rather than a copy of the screen keeps this as cheap
+    /// as the output itself.
+    fn feed(&mut self, data: &[u8]) {
+        let mut start = 0;
+        for (i, &b) in data.iter().enumerate() {
+            match self.sync.step(b) {
+                Some(true) if self.held_since.is_none() => {
+                    self.parser.process(&data[start..=i]);
+                    self.held_since = Some(Instant::now());
+                    start = i + 1;
+                }
+                Some(false) if self.held_since.is_some() => {
+                    self.held.extend_from_slice(&data[start..=i]);
+                    self.release();
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let rest = &data[start..];
+        if self.held_since.is_some() {
+            self.held.extend_from_slice(rest);
+            if self.held.len() > SYNC_MAX {
+                self.release();
+            }
+        } else {
+            self.parser.process(rest);
+        }
+        self.generation += 1;
+    }
+
+    /// Parse everything held and close the update.
+    fn release(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        self.parser.process(&held);
+        // Keep the allocation: a busy program opens an update every frame.
+        self.held = held;
+        self.held.clear();
+        self.held_since = None;
+    }
+
+    /// Draw an update that has been open too long. Returns whether it did.
+    fn release_if_expired(&mut self, now: Instant) -> bool {
+        match self.held_since {
+            Some(since) if now.duration_since(since) >= SYNC_TIMEOUT => {
+                self.release();
+                self.generation += 1;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -72,6 +176,10 @@ impl LeafTerm {
         let screen = self.parser.screen();
         if screen.size() == (rows.max(1), cols.max(1)) {
             return;
+        }
+        // Held output was laid out for the old size; let it land first.
+        if self.held_since.is_some() {
+            self.release();
         }
         self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
         self.generation += 1;
@@ -163,6 +271,30 @@ impl Terms {
         self.paused.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
     }
 
+    /// Draw every synchronized update that has been open longer than
+    /// [`SYNC_TIMEOUT`]. Returns whether any screen changed.
+    pub fn release_expired(&self) -> bool {
+        let now = Instant::now();
+        let Ok(map) = self.terms.read() else { return false };
+        let mut any = false;
+        for term in map.values() {
+            if let Ok(mut term) = term.lock() {
+                any |= term.release_if_expired(now);
+            }
+        }
+        any
+    }
+
+    /// When the oldest open synchronized update times out, so an otherwise
+    /// quiet loop wakes to draw it.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        let map = self.terms.read().ok()?;
+        map.values()
+            .filter_map(|t| t.lock().ok().and_then(|t| t.held_since))
+            .min()
+            .map(|since| since + SYNC_TIMEOUT)
+    }
+
     /// The screen's generation, for the renderer's skip check.
     pub fn generation(&self, pane: &str) -> u64 {
         self.get(pane).and_then(|t| t.lock().ok().map(|t| t.generation)).unwrap_or(0)
@@ -178,8 +310,7 @@ impl OutputSink for Terms {
                 clipboard.feed(data);
             }
             if let Ok(mut term) = term.lock() {
-                term.parser.process(data);
-                term.generation += 1;
+                term.feed(data);
                 term.paused = false;
             }
             self.writes.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -274,6 +405,57 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), wake.wait())
             .await
             .expect("output should have woken the loop");
+    }
+
+    #[test]
+    fn a_synchronized_update_is_shown_only_when_it_is_complete() {
+        // Claude Code and other Ink apps wrap each redraw in `?2026h` ... `?2026l`.
+        // Drawing the middle of one shows half-erased rows and the cursor at the
+        // write position instead of the input.
+        let terms = Terms::new();
+        terms.ensure("%1", 4, 40);
+        terms.output("%1", b"before");
+        terms.output("%1", b"\r\x1b[2K\x1b[?2026hhalf");
+        let shown = |terms: &Terms| {
+            let t = terms.get("%1").unwrap();
+            let t = t.lock().unwrap();
+            t.parser.screen().contents()
+        };
+        assert!(
+            !shown(&terms).contains("half"),
+            "an open update must not be drawn: {:?}",
+            shown(&terms)
+        );
+        terms.output("%1", b"-done\x1b[?20");
+        assert!(!shown(&terms).contains("done"), "a marker split across chunks still holds");
+        terms.output("%1", b"26l");
+        assert_eq!(shown(&terms).trim(), "half-done");
+    }
+
+    #[test]
+    fn an_update_that_never_closes_is_drawn_after_the_timeout() {
+        let terms = Terms::new();
+        terms.ensure("%1", 4, 40);
+        assert!(terms.sync_deadline().is_none());
+        terms.output("%1", b"\x1b[?2026hstuck");
+        assert!(terms.sync_deadline().is_some(), "the loop has to wake for it");
+        assert!(!terms.release_expired(), "not yet");
+        std::thread::sleep(SYNC_TIMEOUT + Duration::from_millis(20));
+        assert!(terms.release_expired());
+        let t = terms.get("%1").unwrap();
+        assert!(t.lock().unwrap().parser.screen().contents().contains("stuck"));
+        drop(t);
+        assert!(terms.sync_deadline().is_none());
+    }
+
+    #[test]
+    fn two_frames_in_one_chunk_show_the_finished_one() {
+        let terms = Terms::new();
+        terms.ensure("%1", 4, 40);
+        terms.output("%1", b"\x1b[?2026hone\x1b[?2026l\r\x1b[?2026htwo");
+        let t = terms.get("%1").unwrap();
+        let shown = t.lock().unwrap().parser.screen().contents();
+        assert_eq!(shown.trim(), "one", "the second frame is still open");
     }
 
     #[test]
