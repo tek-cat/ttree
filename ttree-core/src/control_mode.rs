@@ -25,6 +25,10 @@
 //! by one, which shows up as `new-window` returning what `list-windows` was
 //! asked for. [`ControlClient::attach`] therefore does not return until that
 //! first block has gone by, so no waiter can ever be queued in front of it.
+//!
+//! And inside a block, lines are the command's output verbatim, which for
+//! `capture-pane` is whatever a pane shows. Only the block's own `%end` or
+//! `%error` closes it; see [`parse_line_in`].
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -152,6 +156,11 @@ pub trait OutputSink: Send + Sync + 'static {
     /// Flow control: tmux paused a pane because the client fell behind. The
     /// engine decides whether to resume it.
     fn paused(&self, _pane: &str) {}
+    /// Replace a pane's screen with `screen`: escape sequences that draw a
+    /// whole screen, from scratch, at `rows` x `cols`. Called on the reader
+    /// task when a seed read with [`ControlClient::command_then`] comes back,
+    /// so it lands at the right point between the pane's output.
+    fn reset(&self, _pane: &str, _rows: u16, _cols: u16, _screen: &[u8]) {}
 }
 
 /// A no-op sink, for tests that only care about notifications.
@@ -160,9 +169,46 @@ impl OutputSink for NullSink {
     fn output(&self, _pane: &str, _data: &[u8]) {}
 }
 
+/// One write to tmux: a command, or several on consecutive lines, and who is
+/// waiting for what comes back.
 struct Job {
     cmd: String,
-    reply: Option<oneshot::Sender<Reply>>,
+    waiter: Waiter,
+}
+
+enum Waiter {
+    /// Nobody wants the reply.
+    Ignore,
+    Reply(oneshot::Sender<Reply>),
+    /// A job of `expect` commands, one reply each, handed to `then` on the
+    /// reader task when the last one arrives.
+    Then {
+        expect: usize,
+        replies: Vec<Reply>,
+        then: Box<dyn FnOnce(Vec<Reply>) + Send>,
+    },
+}
+
+/// Give a finished reply to the job at the front of the queue. A multi-command
+/// job stays at the front until it has every reply it is owed, which keeps the
+/// FIFO matching exact.
+fn deliver(pending: &mut VecDeque<Waiter>, reply: Reply) {
+    if let Some(Waiter::Then { expect, replies, .. }) = pending.front_mut() {
+        if replies.len() + 1 < *expect {
+            replies.push(reply);
+            return;
+        }
+    }
+    match pending.pop_front() {
+        Some(Waiter::Reply(tx)) => {
+            let _ = tx.send(reply);
+        }
+        Some(Waiter::Then { mut replies, then, .. }) => {
+            replies.push(reply);
+            then(replies);
+        }
+        Some(Waiter::Ignore) | None => {}
+    }
 }
 
 /// A live `tmux -C` client.
@@ -204,8 +250,9 @@ impl ControlClient {
         // arrive before its waiter is in the queue.
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).split(b'\n');
-            let mut pending: VecDeque<Option<oneshot::Sender<Reply>>> = VecDeque::new();
-            let mut block: Option<Reply> = None;
+            let mut pending: VecDeque<Waiter> = VecDeque::new();
+            // The reply being read, with the command number that closes it.
+            let mut block: Option<(u64, Reply)> = None;
             // Held until tmux has acknowledged the attach, so the block that
             // acknowledgement comes in cannot be mistaken for a reply.
             let mut ready = Some(ready_tx);
@@ -219,7 +266,7 @@ impl ControlClient {
                             break;
                         }
                         let _ = stdin.flush().await;
-                        pending.push_back(job.reply);
+                        pending.push_back(job.waiter);
                     }
                     line = lines.next_segment() => {
                         let Ok(Some(mut raw)) = line else { break };
@@ -228,16 +275,16 @@ impl ControlClient {
                         if raw.last() == Some(&b'\r') {
                             raw.pop();
                         }
-                        match parse_line(&raw) {
-                            ControlLine::Begin(_) => block = Some(Reply::default()),
+                        match parse_line_in(&raw, block.as_ref().map(|(n, _)| *n)) {
+                            ControlLine::Begin(n) => block = Some((n, Reply::default())),
                             ref line @ (ControlLine::End(_) | ControlLine::Error(_)) => {
-                                let mut reply = block.take().unwrap_or_default();
+                                let mut reply = block.take().map(|(_, r)| r).unwrap_or_default();
                                 reply.error = matches!(line, ControlLine::Error(_));
                                 if let Some(ready) = ready.take() {
                                     // The attach acknowledgement: not ours.
                                     let _ = ready.send(());
-                                } else if let Some(Some(waiter)) = pending.pop_front() {
-                                    let _ = waiter.send(reply);
+                                } else {
+                                    deliver(&mut pending, reply);
                                 }
                             }
                             ControlLine::Notification(Notification::Output { pane, data }) => {
@@ -255,7 +302,7 @@ impl ControlClient {
                                 }
                             }
                             ControlLine::Data(d) => {
-                                if let Some(b) = block.as_mut() {
+                                if let Some((_, b)) = block.as_mut() {
                                     b.lines.push(d);
                                 }
                             }
@@ -280,18 +327,55 @@ impl ControlClient {
     /// Queue a command, ignoring its reply. Used for the hot path
     /// (`resize-window`, `send-keys`) where the reply carries nothing.
     pub fn send(&self, cmd: impl Into<String>) -> Result<()> {
+        let cmd = cmd.into();
+        check_command(&cmd)?;
         self.cmd_tx
-            .send(Job { cmd: cmd.into(), reply: None })
+            .send(Job { cmd, waiter: Waiter::Ignore })
             .map_err(|_| anyhow::anyhow!("control client is gone"))
     }
 
     /// Run a command and wait for its `%begin`/`%end` block.
     pub async fn command(&self, cmd: impl Into<String>) -> Result<Reply> {
+        let cmd = cmd.into();
+        check_command(&cmd)?;
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Job { cmd: cmd.into(), reply: Some(tx) })
+            .send(Job { cmd, waiter: Waiter::Reply(tx) })
             .map_err(|_| anyhow::anyhow!("control client is gone"))?;
         rx.await.map_err(|_| anyhow::anyhow!("control client closed before replying"))
+    }
+
+    /// Run commands back to back and hand every reply to `then`, on the
+    /// reader task, at the exact point in the stream where the last reply
+    /// arrives.
+    ///
+    /// That point is the reason this exists. tmux parses a pane's bytes into
+    /// its grid and queues the same bytes for this client in one step, and
+    /// writes command replies into the same ordered stream, so `%output` read
+    /// before the reply is already reflected in what the commands saw and
+    /// output after it is not. Whatever `then` does to a screen lands between
+    /// the two. The commands go out in one write, so tmux reads and runs them
+    /// together, each on its own line so one failing cannot swallow the
+    /// others' replies. `then` must be quick: no output is read while it runs.
+    pub fn command_then(
+        &self,
+        cmds: &[String],
+        then: impl FnOnce(Vec<Reply>) + Send + 'static,
+    ) -> Result<()> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        for cmd in cmds {
+            check_command(cmd)?;
+        }
+        let waiter = Waiter::Then {
+            expect: cmds.len(),
+            replies: Vec::with_capacity(cmds.len()),
+            then: Box::new(then),
+        };
+        self.cmd_tx
+            .send(Job { cmd: cmds.join("\n"), waiter })
+            .map_err(|_| anyhow::anyhow!("control client is gone"))
     }
 
     /// Whether the reader task is still running.
@@ -408,6 +492,36 @@ pub fn parse_line(line: &[u8]) -> ControlLine {
         }),
         _ => ControlLine::Notification(Notification::Other { kind: kind_str, rest: rest_str }),
     }
+}
+
+/// Classify a line, knowing which reply (if any) is open.
+///
+/// Inside a reply every line is data except the `%end` or `%error` carrying
+/// that reply's own command number. tmux writes command output verbatim, and
+/// `capture-pane` output is whatever a pane shows: read as notifications, a
+/// pane displaying `%exit` at the start of a line ended the connection, one
+/// displaying `%end 1 2 0` cut its own reply short, and `%output %1 ...` was
+/// fed to a pane as output.
+pub fn parse_line_in(line: &[u8], open: Option<u64>) -> ControlLine {
+    let Some(number) = open else { return parse_line(line) };
+    if line.starts_with(b"%end ") || line.starts_with(b"%error ") {
+        match parse_line(line) {
+            ControlLine::End(n) if n == number => return ControlLine::End(n),
+            ControlLine::Error(n) if n == number => return ControlLine::Error(n),
+            _ => {}
+        }
+    }
+    ControlLine::Data(line.to_vec())
+}
+
+/// Refuse a command that is not exactly one line. Control mode reads one
+/// command per line, so a line break inside an argument (a window name typed
+/// or passed in) would run whatever follows it as a command of its own.
+fn check_command(cmd: &str) -> Result<()> {
+    if cmd.contains(['\n', '\r']) {
+        anyhow::bail!("a tmux command cannot contain a line break: {cmd:?}");
+    }
+    Ok(())
 }
 
 /// Undo tmux's control-mode escaping: bytes below `0x20` and `\` itself arrive
@@ -573,6 +687,37 @@ mod tests {
             note("%paste-buffer-changed buffer0"),
             Notification::Other { kind: "%paste-buffer-changed".into(), rest: "buffer0".into() }
         );
+    }
+
+    #[test]
+    fn inside_a_reply_only_its_own_end_closes_it() {
+        // capture-pane replies carry pane text verbatim. A pane showing `%exit`
+        // at the start of a line ended the connection, one showing `%end ...`
+        // cut the reply short, and a line like `%output %1 ...` was fed to a
+        // pane as its output.
+        for line in ["%exit", "%end 1 2 0", "%begin 1 7 1", "%output %1 hi", "% prompt"] {
+            assert_eq!(
+                parse_line_in(line.as_bytes(), Some(294)),
+                ControlLine::Data(line.as_bytes().to_vec()),
+                "{line}"
+            );
+        }
+        assert_eq!(parse_line_in(b"%end 1789318625 294 1", Some(294)), ControlLine::End(294));
+        assert_eq!(parse_line_in(b"%error 1789318625 294 1", Some(294)), ControlLine::Error(294));
+        // Outside a reply, lines mean what they say.
+        assert_eq!(
+            parse_line_in(b"%exit", None),
+            ControlLine::Notification(Notification::Exit { reason: None })
+        );
+    }
+
+    #[test]
+    fn a_command_has_to_fit_on_one_line() {
+        // Control mode reads one command per line, so a line break inside an
+        // argument (a window name, say) would run what follows as a command.
+        assert!(check_command("rename-window -t @1 -- 'a b'").is_ok());
+        assert!(check_command("rename-window -t @1 -- 'a\nkill-server'").is_err());
+        assert!(check_command("x\ry").is_err());
     }
 
     #[test]

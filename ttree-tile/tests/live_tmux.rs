@@ -406,6 +406,117 @@ fn describe(engine: &Engine) -> String {
     out
 }
 
+/// Wait until tmux itself shows `needle` in a pane, so a test knows a program
+/// has finished printing before ttree-tile ever looks at it.
+async fn wait_capture(tmux: &TestTmux, target: &str, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tmux.run(&["capture-pane", "-p", "-t", target]).await.contains(needle) {
+        assert!(Instant::now() < deadline, "{target} never printed {needle}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn adopted_and_imported_windows_show_what_they_printed_before() {
+    // A pane's screen started empty and stayed blank until its program wrote
+    // again, so a restored, imported or reconnected pane looked dead: an
+    // editor or an idle prompt showed nothing at all.
+    let tmux = TestTmux::new("seed");
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "tile",
+        "-x",
+        "80",
+        "-y",
+        "24",
+        "sh -c 'printf \"PRIOR-OUTPUT\\n\\033[31mIN-RED\\033[0m\\n\"; exec cat'",
+    ])
+    .await;
+    // A full-screen program: what shows is its alternate screen.
+    tmux.run(&[
+        "new-window",
+        "-d",
+        "-t",
+        "tile:",
+        "sh -c 'printf \"UNDERNEATH\\n\\033[?1049h\\033[5;3HFULL-SCREEN\"; exec cat'",
+    ])
+    .await;
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "other",
+        "sh -c 'printf \"FROM-ELSEWHERE\\n\"; exec cat'",
+    ])
+    .await;
+    // By id: the server reads the user's tmux config, whose base-index is not
+    // necessarily 0.
+    let ids = tmux.run(&["list-windows", "-t", "tile", "-F", "#{window_id}"]).await;
+    let ids: Vec<&str> = ids.lines().collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    wait_capture(&tmux, ids[0], "IN-RED").await;
+    wait_capture(&tmux, ids[1], "FULL-SCREEN").await;
+    wait_capture(&tmux, "other:", "FROM-ELSEWHERE").await;
+
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    let panes: Vec<String> =
+        engine.tree.leaves().iter().map(|id| engine.tree.leaf(*id).unwrap().pane.clone()).collect();
+    assert_eq!(panes.len(), 2);
+
+    let seeded = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &panes[0]).contains("IN-RED")
+            && screen_of(&terms, &panes[1]).contains("FULL-SCREEN")
+    })
+    .await;
+    assert!(
+        seeded,
+        "adopted panes stayed blank: {:?} / {:?}",
+        screen_of(&terms, &panes[0]),
+        screen_of(&terms, &panes[1])
+    );
+    {
+        let term = terms.get(&panes[0]).unwrap();
+        let term = term.lock().unwrap();
+        let screen = term.parser.screen();
+        assert!(screen.contents().contains("PRIOR-OUTPUT"));
+        // Colors and the cursor come across, not just the text.
+        let red = screen.contents().lines().position(|l| l.contains("IN-RED")).unwrap() as u16;
+        assert_eq!(screen.cell(red, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(screen.cursor_position(), (red + 1, 0));
+    }
+    {
+        let term = terms.get(&panes[1]).unwrap();
+        let term = term.lock().unwrap();
+        let screen = term.parser.screen();
+        assert!(screen.alternate_screen(), "the program is on its alternate screen");
+        assert_eq!(screen.cell(4, 2).unwrap().contents(), "F");
+        assert!(!screen.contents().contains("UNDERNEATH"));
+    }
+
+    // Imported from another session, the same.
+    let window = tmux.run(&["list-windows", "-t", "other", "-F", "#{window_id}"]).await;
+    engine.apply(Action::Import(window.trim().to_string())).await.unwrap();
+    let leaf = engine.tree.leaf_by_window(window.trim()).unwrap();
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+    let imported = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &pane).contains("FROM-ELSEWHERE")
+    })
+    .await;
+    assert!(imported, "the imported pane stayed blank: {:?}", screen_of(&terms, &pane));
+
+    // And a pane keeps what it gets next, after the seed.
+    engine.send_input(leaf, b"AFTER-SEED\n");
+    let live = eventually(&mut engine, Duration::from_secs(5), |_| {
+        let s = screen_of(&terms, &pane);
+        s.contains("FROM-ELSEWHERE") && s.contains("AFTER-SEED")
+    })
+    .await;
+    assert!(live, "{:?}", screen_of(&terms, &pane));
+}
+
 #[tokio::test]
 async fn a_window_added_with_plain_tmux_is_adopted_rather_than_hidden() {
     let tmux = TestTmux::new("adopt");

@@ -202,6 +202,22 @@ directly by tests.
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
   The real cursor is placed only for the focused pane in interactive mode.
+- **A new screen is seeded from tmux, once.** `Engine::open_screen` is the one
+  place a pane's vt100 screen is created (adopt, import, unpack, split,
+  respawn, a pane change), and it reads what tmux shows through the existing
+  control connection: `capture-pane -a` (the screen under an alternate one),
+  `display-message` (size, cursor, alternate state, input modes), then
+  `capture-pane -e -N`. A reconnect seeds every pane again. The screen is
+  replaced on the reader task at the last reply (`command_then` +
+  `OutputSink::reset`), because tmux queues pane output and replies in one
+  ordered stream: output before the reply is in the capture and output after
+  it is not, so replacing it there neither loses nor replays bytes. Without
+  it an adopted pane stayed blank until its program wrote again.
+- **Inside a reply, only its own `%end` counts.** Command output is verbatim,
+  and a captured pane showing `%exit` or `%end ...` at a line start used to end
+  the connection or cut the reply short; `parse_line_in` treats every other
+  line as data. Commands containing a line break are refused, since control
+  mode would run the rest of the line as a second command.
 - **Pastes follow the pane's own mode.** A pane whose program enabled
   bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
   `\e[200~` ... `\e[201~`, with any markers already in the text removed so a

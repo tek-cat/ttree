@@ -1191,6 +1191,27 @@ impl OutputSink for Relay {
     fn paused(&self, pane: &str) {
         self.terms.paused(pane);
     }
+    fn reset(&self, pane: &str, rows: u16, cols: u16, screen: &[u8]) {
+        self.terms.reset(pane, rows, cols, screen);
+        if self.registry.count() == 0 {
+            return;
+        }
+        // A follower's copy was built from output alone, so a seeded screen
+        // reaches it whole, as the same repaint a joining follower gets.
+        let Some(term) = self.terms.get(pane) else { return };
+        let repaint = term.lock().ok().map(|t| {
+            let (rows, cols) = t.parser.screen().size();
+            (t.parser.screen().state_formatted(), rows, cols)
+        });
+        if let Some((screen, rows, cols)) = repaint {
+            self.registry.broadcast_json(&crate::ipc::ToClient::Resync {
+                pane: pane.to_string(),
+                screen,
+                rows,
+                cols,
+            });
+        }
+    }
 }
 
 async fn run_server(
@@ -1723,7 +1744,10 @@ fn apply_frame(ws: &mut ClientWs, terms: &Arc<Terms>, frame: crate::ipc::Frame) 
                 Ok(crate::ipc::ToClient::Resync { pane, screen, rows, cols }) => {
                     terms.ensure(&pane, rows, cols);
                     terms.resize(&pane, rows, cols);
-                    terms.output(&pane, &screen);
+                    // A whole screen replaces the old one rather than being
+                    // drawn over it, so no mode or held update survives from
+                    // before.
+                    terms.reset(&pane, rows, cols, &screen);
                 }
                 Ok(crate::ipc::ToClient::PaneGone { pane }) => terms.remove(&pane),
                 Ok(crate::ipc::ToClient::Message(text)) => ws.note = Some((text, Instant::now())),

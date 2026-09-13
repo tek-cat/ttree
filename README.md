@@ -74,7 +74,9 @@ ttree-tile --import @4            # pull an existing window in, still running
 - The layout and the sidebar's state are saved to
   `~/.config/ttree/tile-layout-<session>.toml` and reconciled on start: windows
   still alive are adopted, missing ones respawned, and anything someone else
-  added to the session is picked up.
+  added to the session is picked up. An adopted or imported pane shows what
+  was already on its screen straight away, read from tmux, instead of waiting
+  for its program to draw again.
 - **Bringing panes back after tmux itself exits** (a reboot, say). The layout
   records each pane's directory and foreground program, and a respawned pane
   starts in its old directory. What it runs is up to rules you write in

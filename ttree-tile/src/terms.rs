@@ -201,6 +201,25 @@ impl LeafTerm {
         self.parser.screen_mut().set_size(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN));
         self.generation += 1;
     }
+
+    /// Start over from `screen`, a whole screen drawn at `rows` x `cols`,
+    /// then keep the size this pane's screen already had: the engine chose it,
+    /// and a resize tmux has not applied yet may already be on its way, so
+    /// output after this is laid out for that size, not the captured one.
+    fn reset(&mut self, rows: u16, cols: u16, screen: &[u8]) {
+        let size = self.parser.screen().size();
+        let mut parser = vt100::Parser::new(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN), 0);
+        parser.process(screen);
+        if parser.screen().size() != size {
+            parser.screen_mut().set_size(size.0, size.1);
+        }
+        self.parser = parser;
+        // Held bytes and an open update belonged to the screen just replaced.
+        self.sync = SyncScan::default();
+        self.held.clear();
+        self.held_since = None;
+        self.generation += 1;
+    }
 }
 
 /// The pane-keyed table of screens.
@@ -315,6 +334,14 @@ impl Terms {
             .map(|since| since + SYNC_TIMEOUT)
     }
 
+    fn wake_loop(&self) {
+        if let Ok(wake) = self.wake.lock() {
+            if let Some(wake) = wake.as_ref() {
+                wake.notify();
+            }
+        }
+    }
+
     /// The screen's generation, for the renderer's skip check.
     pub fn generation(&self, pane: &str) -> u64 {
         self.get(pane).and_then(|t| t.lock().ok().map(|t| t.generation)).unwrap_or(0)
@@ -332,12 +359,18 @@ impl OutputSink for Terms {
                 term.paused = false;
             }
             self.writes.fetch_add(data.len() as u64, Ordering::Relaxed);
-            if let Ok(wake) = self.wake.lock() {
-                if let Some(wake) = wake.as_ref() {
-                    wake.notify();
-                }
-            }
+            self.wake_loop();
         }
+    }
+
+    fn reset(&self, pane: &str, rows: u16, cols: u16, screen: &[u8]) {
+        // A pane closed before its seed came back stays closed.
+        let Some(term) = self.get(pane) else { return };
+        if let Ok(mut term) = term.lock() {
+            term.reset(rows, cols, screen);
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.wake_loop();
     }
 
     fn paused(&self, pane: &str) {
@@ -510,6 +543,43 @@ mod tests {
         terms.output("%2", b"prompt\x07");
         terms.output("%1", b"bG8=\x07");
         assert_eq!(*seen.lock().unwrap(), vec![b"c;aGVsbG8=".to_vec()]);
+    }
+
+    #[test]
+    fn a_reset_replaces_the_screen_and_keeps_the_size_the_engine_chose() {
+        let terms = Terms::new();
+        let wake = Wake::new();
+        terms.set_wake(wake.clone());
+        terms.ensure("%1", 4, 30);
+        terms.output("%1", b"stale\x1b[?2026hheld");
+        let before = terms.generation("%1");
+        let writes = terms.write_count();
+        // Captured at tmux's size, which can differ from the parser's until
+        // the next resize lands.
+        terms.reset("%1", 3, 10, b"\x1b[1;1Hfresh");
+        {
+            let t = terms.get("%1").unwrap();
+            let t = t.lock().unwrap();
+            assert_eq!(t.parser.screen().contents().trim(), "fresh");
+            assert_eq!(t.parser.screen().size(), (4, 30));
+            assert!(t.generation > before);
+        }
+        assert!(terms.sync_deadline().is_none(), "held bytes belonged to the old screen");
+        assert!(terms.write_count() > writes, "the loop has to notice and draw it");
+        // Output after the reset lands on the new screen.
+        terms.output("%1", b" and after");
+        assert!(terms
+            .get("%1")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .parser
+            .screen()
+            .contents()
+            .contains("fresh and after"));
+        // A pane closed before its seed came back is not brought back.
+        terms.reset("%9", 3, 10, b"ghost");
+        assert!(terms.get("%9").is_none());
     }
 
     #[test]
