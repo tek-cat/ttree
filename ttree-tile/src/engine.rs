@@ -192,6 +192,9 @@ pub struct Engine {
     starter: Option<String>,
     /// Where named snapshots are kept.
     snapshot_dir: Option<std::path::PathBuf>,
+    /// The tmux pane ttree-tile itself is running in, when that pane is on
+    /// this server. Its window is never imported.
+    pub own_pane: Option<String>,
 }
 
 impl Engine {
@@ -257,6 +260,7 @@ impl Engine {
             rules,
             starter,
             snapshot_dir,
+            own_pane: None,
         };
         if let Some(e) = rules_error {
             engine.note(format!("restore rules ignored: {e}"));
@@ -321,8 +325,45 @@ impl Engine {
         // whatever arrives before the first layout pass.
         let rows = if info.height > 0 { info.height } else { content.height.max(1) };
         let cols = if info.width > 0 { info.width } else { content.width.max(1) };
-        self.terms.ensure(&info.pane, rows, cols);
+        self.open_screen(&info.pane, rows, cols);
         self.terms.resize(&info.pane, rows, cols);
+    }
+
+    /// Give a pane a screen if it has none, filled from what tmux shows.
+    ///
+    /// Every screen is created here, so every one starts from tmux's picture
+    /// of the pane instead of blank: an adopted, imported, unpacked or
+    /// restored pane used to stay empty until its program happened to write
+    /// again, which for an idle prompt or an editor meant never.
+    fn open_screen(&self, pane: &str, rows: u16, cols: u16) {
+        if self.terms.get(pane).is_none() {
+            self.terms.ensure(pane, rows, cols);
+            self.seed(pane);
+        }
+    }
+
+    /// Read a pane's screen from tmux, once, over the control connection: no
+    /// PTY, no process, nothing polled.
+    ///
+    /// The capture races the pane's `%output`, and the ordering here is the one
+    /// that neither loses nor repeats anything. tmux parses a pane's bytes into
+    /// its grid and queues them for this client in the same step, and replies
+    /// travel in the same ordered stream, so output before the reply is in the
+    /// capture and output after it is not. The screen is therefore replaced on
+    /// the reader task at the reply itself ([`ControlClient::command_then`]).
+    /// Replacing it later, when the loop gets to it, would paint over whatever
+    /// arrived in between; holding output from the moment the command is sent
+    /// would replay bytes the capture already has, and a replayed line feed
+    /// scrolls the screen.
+    fn seed(&self, pane: &str) {
+        let Some(ctl) = self.ctl.as_ref().filter(|_| !pane.is_empty()) else { return };
+        let sink = self.sink.clone();
+        let target = pane.to_string();
+        let _ = ctl.command_then(&tmux_tile::seed_cmds(pane), move |replies| {
+            if let Some(seed) = tmux_tile::parse_seed(&replies) {
+                sink.reset(&target, seed.rows, seed.cols, &seed.bytes);
+            }
+        });
     }
 
     async fn spawn_first_leaf(&mut self) -> Result<()> {
@@ -335,7 +376,7 @@ impl Engine {
         leaf.key = key;
         let id = self.tree.push_leaf(root, leaf);
         let content = content_rect(self.area);
-        self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+        self.open_screen(&pane, content.height.max(1), content.width.max(1));
         self.tree.focus(id);
         self.layout_unsaved = Some(Instant::now());
         Ok(())
@@ -382,7 +423,7 @@ impl Engine {
             leaf.pane = pane.clone();
             leaf.rect = Rect::default(); // force a resize on the next pass
         }
-        self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+        self.open_screen(&pane, content.height.max(1), content.width.max(1));
         self.layout_unsaved = Some(Instant::now());
         Ok(())
     }
@@ -419,7 +460,7 @@ impl Engine {
                 leaf.command = command;
                 leaf.key = key;
                 let content = content_rect(self.area);
-                self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+                self.open_screen(&pane, content.height.max(1), content.width.max(1));
                 if layout.is_group() {
                     self.tree.add_to_group(target, layout, leaf);
                 } else {
@@ -442,12 +483,21 @@ impl Engine {
             }
             Action::Import(window) => {
                 let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+                // Never the window ttree-tile is drawn in: it would be tiled
+                // into its own workspace, drawing itself, with two clients
+                // fighting over its size. ttree refuses to mirror the session
+                // it runs in for the same reason.
+                if let Some(own) = self.own_pane.as_deref() {
+                    if tmux_tile::window_holds_pane(ctl, &window, own).await {
+                        anyhow::bail!("not importing {window}: {}", tmux_tile::OWN_WINDOW_REFUSAL);
+                    }
+                }
                 let info = tmux_tile::import_window(ctl, &self.session.id, &window).await?;
                 let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());
                 leaf.title = info.name.clone();
                 leaf.panes = info.panes;
                 let content = content_rect(self.area);
-                self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
+                self.open_screen(&info.pane, content.height.max(1), content.width.max(1));
                 // Beside the selection, as a split puts it; an empty workspace
                 // is its root, which takes the pane.
                 self.tree.split(self.tree.focused, Layout::SplitH, leaf);
@@ -580,7 +630,7 @@ impl Engine {
             let Some(l) = self.tree.leaf(*leaf) else { continue };
             let pane = l.pane.clone();
             if let Some(info) = live.iter().find(|w| w.pane == pane) {
-                self.terms.ensure(&pane, info.height.max(1), info.width.max(1));
+                self.open_screen(&pane, info.height.max(1), info.width.max(1));
                 self.terms.resize(&pane, info.height.max(1), info.width.max(1));
             }
         }
@@ -721,7 +771,7 @@ impl Engine {
                             leaf.pane = pane.clone();
                         }
                     }
-                    self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
+                    self.open_screen(&pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
                 }
                 self.windows_stale = true;
@@ -822,7 +872,7 @@ impl Engine {
                     let id = self.tree.push_leaf(root, leaf);
                     self.ensure_key(id, info);
                     let content = content_rect(self.area);
-                    self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
+                    self.open_screen(&info.pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
                     self.note(format!("adopted {} from tmux", info.name));
                     self.layout_unsaved = Some(Instant::now());
@@ -891,6 +941,13 @@ impl Engine {
                 };
                 self.ctl = Some(ctl);
                 forward_notifications(notes, self.notifications.clone());
+                // Whatever the panes printed while disconnected never arrived,
+                // so each screen is read from tmux again, once.
+                for id in self.tree.leaves() {
+                    if let Some(pane) = self.tree.leaf(id).map(|l| l.pane.clone()) {
+                        self.seed(&pane);
+                    }
+                }
                 self.status = Status::Live;
                 self.retry_at = None;
                 self.windows_stale = true;
@@ -1018,6 +1075,7 @@ impl Engine {
         let mut tree = persist::from_saved(&saved);
         let plan = persist::reconcile(&mut tree, &live);
         let mut discard = None;
+        let mut kept_starter = false;
         if let Some(starter) = self.starter.clone() {
             let idle = live
                 .iter()
@@ -1028,9 +1086,15 @@ impl Engine {
                 .iter()
                 .copied()
                 .find(|id| tree.leaf(*id).is_some_and(|l| l.window == starter));
-            if let Some(id) = extra.filter(|_| idle && tree.leaves().len() > 1) {
-                tree.close(id);
-                discard = Some(starter);
+            match extra {
+                Some(id) if idle && tree.leaves().len() > 1 => {
+                    tree.close(id);
+                    discard = Some(starter);
+                }
+                // Something is running in it, so it stays. Said out loud, or
+                // it looks like the snapshot brought back one pane too many.
+                Some(_) => kept_starter = true,
+                None => {}
             }
         }
 
@@ -1079,8 +1143,10 @@ impl Engine {
         let root = self.tree.root;
         self.tree.mark_dirty(root);
         self.layout_unsaved = Some(Instant::now());
+        let kept = if kept_starter { "; kept the pane you started in, it is busy" } else { "" };
         self.note(format!(
-            "restored {name}: {respawned} panes brought back, {started} running their programs"
+            "restored {name}: {respawned} panes brought back, {started} running their \
+             programs{kept}"
         ));
         Ok(())
     }

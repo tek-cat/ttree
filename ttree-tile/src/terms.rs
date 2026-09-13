@@ -68,6 +68,14 @@ pub struct LeafTerm {
     held: Vec<u8>,
     /// When the open update began, or None when there is none.
     held_since: Option<Instant>,
+    /// Clipboard escapes seen in this pane's output are re-emitted to the
+    /// terminal ttree-tile is running in, so copying inside a tiled pane
+    /// reaches the user's real clipboard. vt100 drops OSC 52, so it has to be
+    /// scanned for before the bytes go into the parser, exactly as ttree's
+    /// preview does. One per pane: a single shared scanner let another pane's
+    /// output land inside a copy split across chunks, and a bell there ended
+    /// the copy early with the wrong text.
+    clipboard: Osc52Relay,
 }
 
 /// How long an open synchronized update may hold a pane's output back before
@@ -118,6 +126,7 @@ impl LeafTerm {
             sync: SyncScan::default(),
             held: Vec::new(),
             held_since: None,
+            clipboard: Osc52Relay::default(),
         }
     }
 
@@ -192,7 +201,30 @@ impl LeafTerm {
         self.parser.screen_mut().set_size(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN));
         self.generation += 1;
     }
+
+    /// Start over from `screen`, a whole screen drawn at `rows` x `cols`,
+    /// then keep the size this pane's screen already had: the engine chose it,
+    /// and a resize tmux has not applied yet may already be on its way, so
+    /// output after this is laid out for that size, not the captured one.
+    fn reset(&mut self, rows: u16, cols: u16, screen: &[u8]) {
+        let size = self.parser.screen().size();
+        let mut parser = vt100::Parser::new(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN), 0);
+        parser.process(screen);
+        if parser.screen().size() != size {
+            parser.screen_mut().set_size(size.0, size.1);
+        }
+        self.parser = parser;
+        // Held bytes and an open update belonged to the screen just replaced.
+        self.sync = SyncScan::default();
+        self.held.clear();
+        self.held_since = None;
+        self.generation += 1;
+    }
 }
+
+/// Where a finished clipboard write goes: the terminal ttree-tile is running
+/// in, or a test's collector.
+pub type ClipboardOut = Box<dyn Fn(&[u8]) + Send + Sync>;
 
 /// The pane-keyed table of screens.
 pub struct Terms {
@@ -203,11 +235,9 @@ pub struct Terms {
     writes: AtomicU64,
     /// Panes tmux paused for flow control, for the engine to resume.
     paused: Mutex<Vec<String>>,
-    /// Clipboard escapes seen in pane output are re-emitted to the terminal
-    /// ttree-tile is running in, so copying inside a tiled pane reaches the
-    /// user's real clipboard. vt100 drops OSC 52, so it has to be scanned for
-    /// before the bytes go into the parser, exactly as ttree's preview does.
-    clipboard: Mutex<Osc52Relay>,
+    /// Where a complete clipboard write from any pane goes: the real terminal,
+    /// or a test.
+    clipboard_out: ClipboardOut,
     wake: Mutex<Option<Arc<Wake>>>,
 }
 
@@ -217,7 +247,7 @@ impl Default for Terms {
             terms: RwLock::new(HashMap::new()),
             writes: AtomicU64::new(0),
             paused: Mutex::new(Vec::new()),
-            clipboard: Mutex::new(Osc52Relay::default()),
+            clipboard_out: Box::new(Osc52Relay::emit),
             wake: Mutex::new(None),
         }
     }
@@ -226,6 +256,11 @@ impl Default for Terms {
 impl Terms {
     pub fn new() -> Arc<Self> {
         Arc::new(Terms::default())
+    }
+
+    /// A table whose clipboard writes go to `out` instead of the terminal.
+    pub fn with_clipboard(out: ClipboardOut) -> Arc<Self> {
+        Arc::new(Terms { clipboard_out: out, ..Terms::default() })
     }
 
     /// Wake this loop when output arrives.
@@ -303,6 +338,14 @@ impl Terms {
             .map(|since| since + SYNC_TIMEOUT)
     }
 
+    fn wake_loop(&self) {
+        if let Ok(wake) = self.wake.lock() {
+            if let Some(wake) = wake.as_ref() {
+                wake.notify();
+            }
+        }
+    }
+
     /// The screen's generation, for the renderer's skip check.
     pub fn generation(&self, pane: &str) -> u64 {
         self.get(pane).and_then(|t| t.lock().ok().map(|t| t.generation)).unwrap_or(0)
@@ -314,20 +357,24 @@ impl OutputSink for Terms {
         // A pane with no leaf (a window someone else added to the session) is
         // dropped rather than buffered: it has nowhere to be drawn.
         if let Some(term) = self.get(pane) {
-            if let Ok(mut clipboard) = self.clipboard.lock() {
-                clipboard.feed(data);
-            }
             if let Ok(mut term) = term.lock() {
+                term.clipboard.feed_with(data, &mut |payload| (self.clipboard_out)(payload));
                 term.feed(data);
                 term.paused = false;
             }
             self.writes.fetch_add(data.len() as u64, Ordering::Relaxed);
-            if let Ok(wake) = self.wake.lock() {
-                if let Some(wake) = wake.as_ref() {
-                    wake.notify();
-                }
-            }
+            self.wake_loop();
         }
+    }
+
+    fn reset(&self, pane: &str, rows: u16, cols: u16, screen: &[u8]) {
+        // A pane closed before its seed came back stays closed.
+        let Some(term) = self.get(pane) else { return };
+        if let Ok(mut term) = term.lock() {
+            term.reset(rows, cols, screen);
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.wake_loop();
     }
 
     fn paused(&self, pane: &str) {
@@ -480,6 +527,63 @@ mod tests {
         terms.ensure("%3", 0, 0);
         terms.resize("%3", 0, 0);
         terms.output("%3", "wide \u{754c}\u{754c} chars".as_bytes());
+    }
+
+    #[test]
+    fn a_clipboard_write_split_across_chunks_survives_another_panes_output() {
+        // One relay for every pane let a bell in another pane's output end a
+        // copy half way, so the clipboard got the wrong text and the rest of
+        // the copy was lost.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let terms = {
+            let seen = seen.clone();
+            Terms::with_clipboard(Box::new(move |payload: &[u8]| {
+                seen.lock().unwrap().push(payload.to_vec());
+            }))
+        };
+        terms.ensure("%1", 5, 20);
+        terms.ensure("%2", 5, 20);
+        terms.output("%1", b"\x1b]52;c;aGVs");
+        terms.output("%2", b"prompt\x07");
+        terms.output("%1", b"bG8=\x07");
+        assert_eq!(*seen.lock().unwrap(), vec![b"c;aGVsbG8=".to_vec()]);
+    }
+
+    #[test]
+    fn a_reset_replaces_the_screen_and_keeps_the_size_the_engine_chose() {
+        let terms = Terms::new();
+        let wake = Wake::new();
+        terms.set_wake(wake.clone());
+        terms.ensure("%1", 4, 30);
+        terms.output("%1", b"stale\x1b[?2026hheld");
+        let before = terms.generation("%1");
+        let writes = terms.write_count();
+        // Captured at tmux's size, which can differ from the parser's until
+        // the next resize lands.
+        terms.reset("%1", 3, 10, b"\x1b[1;1Hfresh");
+        {
+            let t = terms.get("%1").unwrap();
+            let t = t.lock().unwrap();
+            assert_eq!(t.parser.screen().contents().trim(), "fresh");
+            assert_eq!(t.parser.screen().size(), (4, 30));
+            assert!(t.generation > before);
+        }
+        assert!(terms.sync_deadline().is_none(), "held bytes belonged to the old screen");
+        assert!(terms.write_count() > writes, "the loop has to notice and draw it");
+        // Output after the reset lands on the new screen.
+        terms.output("%1", b" and after");
+        assert!(terms
+            .get("%1")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .parser
+            .screen()
+            .contents()
+            .contains("fresh and after"));
+        // A pane closed before its seed came back is not brought back.
+        terms.reset("%9", 3, 10, b"ghost");
+        assert!(terms.get("%9").is_none());
     }
 
     #[test]

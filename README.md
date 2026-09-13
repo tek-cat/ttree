@@ -68,11 +68,16 @@ ttree-tile --import @4            # pull an existing window in, still running
 - **`Enter` goes into the focused pane**, where every key reaches the program
   running there. Your tmux prefix is reserved exactly as it is in ttree's
   preview: `prefix d` comes back out, `prefix <key>` runs a command, and
-  `prefix prefix` sends one prefix through. `Alt+<key>` also runs a command from
-  inside a pane, if your compositor lets `Alt` reach the terminal.
+  `prefix prefix` sends one prefix through. A key the prefix has no command for
+  reaches the pane as prefix then key, and every `Alt` chord goes to the pane,
+  so shell word motions like `Alt+b` keep working. A paste into a program that
+  enabled bracketed paste (nvim, most shells) arrives bracketed, so an editor
+  does not autoindent it line by line.
 - A **sidebar** on the left shows the workspace's container tree, and `Tab`
   swaps it for every session and window on the tmux server, where `Enter` pulls
-  the selected window in with its process still running. `t` shows or hides it;
+  the selected window in with its process still running. The window ttree-tile
+  itself is running in is refused, since tiling it would draw ttree-tile inside
+  itself. `t` shows or hides it;
   `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
   stacks indent their title rows by nesting level.
 - Mouse: click to focus, click a tab or a sidebar row, scroll over any header
@@ -84,7 +89,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   `~/.config/ttree/tile-layout-<session>.toml`, so quitting and starting again
   reattaches to every window still running, and anything someone else added
   to the session is picked up. Nothing is started by it: a pane whose window is
-  gone is dropped.
+  gone is dropped. An adopted or imported pane shows what was already on its
+  screen straight away, read from tmux, instead of waiting for its program to
+  draw again.
 - **Snapshots bring panes back after tmux itself exits** (a reboot, say), and
   only when you ask. `S` in normal mode asks for a name and saves a snapshot
   under it: the arrangement plus each pane's directory and foreground program.
@@ -93,9 +100,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   `Esc` goes back. Restoring puts running windows back in their saved places
   and starts panes whose windows are gone again in their old directories.
   Snapshots live in `~/.config/ttree/snapshots/`, so one saved in any workspace
-  can be restored into another. What a restored pane runs is up to rules you write in
-  `~/.config/ttree/tile.toml`; without a matching rule it is a shell, so a
-  saved `git push` or `rm` never runs again by itself:
+  can be restored into another. What a restored pane runs is up to rules you
+  write in `~/.config/ttree/tile.toml`; without a matching rule it is a shell,
+  so a saved `git push` or `rm` never runs again by itself:
 
   ```toml
   [[restore]]

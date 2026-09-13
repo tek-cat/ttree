@@ -12,7 +12,7 @@
 //! resized to fit whichever client is attached.
 
 use anyhow::{Context, Result};
-use ttree_core::control_mode::ControlClient;
+use ttree_core::control_mode::{ControlClient, Reply};
 use ttree_core::tmux_socket::{self, TmuxSocket};
 
 /// One tmux window backing one leaf.
@@ -127,6 +127,101 @@ pub fn kill_window_cmd(window: &str) -> String {
 /// Resume a pane tmux paused for flow control.
 pub fn resume_cmd(pane: &str) -> String {
     format!("refresh-client -A {}", quote(&format!("{pane}:continue")))
+}
+
+/// What tmux shows in a pane, as bytes that draw it on a fresh screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seed {
+    /// The size tmux has the pane at, which the bytes are laid out for.
+    pub rows: u16,
+    pub cols: u16,
+    pub bytes: Vec<u8>,
+}
+
+/// Size, cursor and input modes, in the order [`parse_seed`] reads them.
+const SEED_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} \
+     #{alternate_on} #{alternate_saved_x} #{alternate_saved_y} #{bracket_paste_flag} \
+     #{mouse_standard_flag} #{mouse_button_flag} #{mouse_any_flag} #{mouse_sgr_flag} \
+     #{mouse_utf8_flag} #{keypad_cursor_flag} #{keypad_flag}";
+
+/// The commands that read a pane's screen: the screen hidden behind an
+/// alternate one (`-a`, quietly empty when there is none), the pane's size,
+/// cursor and modes, then what it shows. `-e` keeps colors and `-N` trailing
+/// spaces, so a colored background survives.
+///
+/// What shows is read last on purpose. tmux runs commands that arrive together
+/// back to back, but if it ever read these in two goes, output in between is
+/// then in the capture rather than lost behind it.
+pub fn seed_cmds(pane: &str) -> Vec<String> {
+    let pane = quote(pane);
+    vec![
+        format!("capture-pane -a -q -p -e -N -t {pane}"),
+        format!("display-message -p -t {pane} '{SEED_FORMAT}'"),
+        format!("capture-pane -p -e -N -t {pane}"),
+    ]
+}
+
+/// Turn the replies to [`seed_cmds`] into a screen. `None` when the pane is
+/// gone or a reply is not what was asked for, in which case the pane simply
+/// keeps the screen it has.
+pub fn parse_seed(replies: &[Reply]) -> Option<Seed> {
+    let [primary, info, visible] = replies else { return None };
+    if info.error || visible.error {
+        return None;
+    }
+    let fields: Vec<u32> =
+        info.first_line().split_whitespace().map(|f| f.parse().ok()).collect::<Option<_>>()?;
+    let [cols, rows, cx, cy, cursor, alternate, saved_x, saved_y, paste, standard, button, any, sgr, utf8, keypad_cursor, keypad] =
+        fields[..]
+    else {
+        return None;
+    };
+    let (rows, cols) = (u16::try_from(rows).ok()?, u16::try_from(cols).ok()?);
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+
+    let mut bytes = Vec::new();
+    let mut put = |s: &str| bytes.extend_from_slice(s.as_bytes());
+    put("\x1b[H\x1b[2J");
+    // Each row placed explicitly, and no reset between rows: `-e` carries
+    // attributes from one line into the next rather than repeating them.
+    let paint = |bytes: &mut Vec<u8>, lines: &[Vec<u8>]| {
+        for (row, line) in lines.iter().take(rows as usize).enumerate() {
+            bytes.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+            bytes.extend_from_slice(line);
+        }
+        bytes.extend_from_slice(b"\x1b[0m");
+    };
+    if alternate != 0 && !primary.error {
+        // The shell underneath a full-screen program, then the switch, from
+        // the cursor tmux saved for it, so leaving the program restores both.
+        paint(&mut bytes, &primary.lines);
+        bytes.extend_from_slice(
+            format!("\x1b[{};{}H\x1b[?1049h", saved_y.saturating_add(1), saved_x.saturating_add(1))
+                .as_bytes(),
+        );
+    }
+    paint(&mut bytes, &visible.lines);
+    let mut put = |on: u32, s: &str| {
+        if on != 0 {
+            bytes.extend_from_slice(s.as_bytes());
+        }
+    };
+    put(u32::from(cursor == 0), "\x1b[?25l");
+    put(paste, "\x1b[?2004h");
+    // vt100 keeps one mouse mode, so the most inclusive one goes last.
+    put(standard, "\x1b[?1000h");
+    put(button, "\x1b[?1002h");
+    put(any, "\x1b[?1003h");
+    put(utf8, "\x1b[?1005h");
+    put(sgr, "\x1b[?1006h");
+    put(keypad_cursor, "\x1b[?1h");
+    put(keypad, "\x1b=");
+    bytes.extend_from_slice(
+        format!("\x1b[{};{}H", cy.saturating_add(1), cx.saturating_add(1)).as_bytes(),
+    );
+    Some(Seed { rows, cols, bytes })
 }
 
 const FIELD: char = '\u{001f}';
@@ -332,6 +427,58 @@ pub async fn session_exists(socket: &TmuxSocket, session: &str) -> bool {
     tmux_socket::run(socket, &["has-session", "-t", session]).await.is_ok()
 }
 
+/// Whether `$TMUX` (`tmux_env`) names the server whose socket is
+/// `socket_path`. The path is `$TMUX`'s first comma-separated field.
+pub fn same_server(tmux_env: Option<&str>, socket_path: &str) -> bool {
+    let Some(theirs) = tmux_env.and_then(|v| v.split(',').next()).map(str::trim) else {
+        return false;
+    };
+    !theirs.is_empty() && theirs == socket_path.trim()
+}
+
+/// What a refused import says, in the bar and in the error.
+pub const OWN_WINDOW_REFUSAL: &str = "ttree-tile is running in it";
+
+/// The pane ttree-tile is running in, when that pane is on this server.
+///
+/// Asked rather than assumed: `$TMUX_PANE` is a pane id, and pane ids repeat
+/// across servers, so on a different server (`-L elsewhere`) the same id is
+/// somebody else's pane. Whichever server answers reports its own
+/// `#{socket_path}`, which says whether it is the one `$TMUX` names.
+pub async fn own_pane(socket: &TmuxSocket) -> Option<String> {
+    let pane = std::env::var("TMUX_PANE").ok()?.trim().to_string();
+    if !pane.starts_with('%') {
+        return None;
+    }
+    let tmux = std::env::var("TMUX").ok()?;
+    let path =
+        tmux_socket::run(socket, &["display-message", "-p", "-t", &pane, "#{socket_path}"]).await;
+    same_server(Some(&tmux), &path.ok()?).then_some(pane)
+}
+
+/// Whether a window target holds `pane`. `false` when the target resolves to
+/// nothing, so tmux is left to report that itself.
+pub async fn window_holds_pane(ctl: &ControlClient, target: &str, pane: &str) -> bool {
+    let cmd = format!("list-panes -t {} -F '#{{pane_id}}'", quote(target));
+    match ctl.command(cmd).await {
+        Ok(reply) if !reply.error => holds(&reply.text(), pane),
+        _ => false,
+    }
+}
+
+/// The same question through a tmux process, for a follower, which holds no
+/// control connection of its own.
+pub async fn window_holds_pane_on(socket: &TmuxSocket, target: &str, pane: &str) -> bool {
+    match tmux_socket::run(socket, &["list-panes", "-t", target, "-F", "#{pane_id}"]).await {
+        Ok(text) => holds(&text, pane),
+        Err(_) => false,
+    }
+}
+
+fn holds(text: &str, pane: &str) -> bool {
+    text.lines().any(|line| line.trim() == pane)
+}
+
 /// Read the session's current windows through the control connection.
 pub async fn list_windows(ctl: &ControlClient, session: &str) -> Result<Vec<WindowInfo>> {
     let reply = ctl.command(list_windows_cmd(session)).await?;
@@ -503,6 +650,92 @@ mod tests {
         assert_eq!(parse_new_window("5 9"), None);
         assert_eq!(parse_new_window(""), None);
         assert_eq!(parse_new_window("@5"), None);
+    }
+
+    fn reply(lines: &[&str]) -> Reply {
+        Reply { lines: lines.iter().map(|l| l.as_bytes().to_vec()).collect(), error: false }
+    }
+
+    fn rows(parser: &vt100::Parser) -> Vec<String> {
+        parser.screen().rows(0, parser.screen().size().1).collect()
+    }
+
+    #[test]
+    fn a_seed_asks_for_both_screens_and_the_panes_state() {
+        let cmds = seed_cmds("%4");
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0], "capture-pane -a -q -p -e -N -t %4");
+        assert!(cmds[1].starts_with("display-message -p -t %4 '#{pane_width} "), "{}", cmds[1]);
+        assert_eq!(cmds[2], "capture-pane -p -e -N -t %4", "what shows is read last");
+    }
+
+    #[test]
+    fn a_seed_rebuilds_the_screen_tmux_shows() {
+        // width height cursor_x cursor_y cursor alternate saved_x saved_y
+        // bracketed-paste, mouse standard button any sgr utf8, keypad cursor,
+        // keypad.
+        let info = reply(&["20 4 3 1 1 0 4294967295 4294967295 1 1 0 0 1 0 0 0"]);
+        let visible = reply(&["\x1b[31mred\x1b[39m plain", "%exit", "", ""]);
+        let seed = parse_seed(&[reply(&[""]), info, visible]).expect("a seed");
+        assert_eq!((seed.rows, seed.cols), (4, 20));
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(&seed.bytes);
+        assert_eq!(rows(&parser), vec!["red plain", "%exit", "", ""]);
+        let screen = parser.screen();
+        assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(screen.cell(0, 4).unwrap().fgcolor(), vt100::Color::Default);
+        assert_eq!(screen.cursor_position(), (1, 3));
+        assert!(!screen.hide_cursor());
+        assert!(!screen.alternate_screen());
+        // The modes the program set, so pastes and clicks follow them at once.
+        assert!(screen.bracketed_paste());
+        assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::PressRelease);
+        assert_eq!(screen.mouse_protocol_encoding(), vt100::MouseProtocolEncoding::Sgr);
+    }
+
+    #[test]
+    fn a_seed_puts_a_full_screen_program_back_on_its_alternate_screen() {
+        let info = reply(&["10 3 0 0 0 1 5 0 0 0 0 1 0 0 1 1"]);
+        let visible = reply(&["vim", "~", "~"]);
+        let primary = reply(&["$ vim", "", ""]);
+        let seed = parse_seed(&[primary, info, visible]).expect("a seed");
+        let mut parser = vt100::Parser::new(3, 10, 0);
+        parser.process(&seed.bytes);
+        assert_eq!(rows(&parser), vec!["vim", "~", "~"]);
+        let screen = parser.screen();
+        assert!(screen.alternate_screen());
+        assert!(screen.hide_cursor());
+        assert!(screen.application_cursor());
+        assert!(screen.application_keypad());
+        assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::AnyMotion);
+        // When the program exits, the shell it covered is still there, with
+        // the cursor where the shell left it.
+        parser.process(b"\x1b[?1049l");
+        assert_eq!(rows(&parser)[0], "$ vim");
+        assert_eq!(parser.screen().cursor_position(), (0, 5));
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_or_a_garbled_reply_seeds_nothing() {
+        let gone = Reply { lines: vec![b"can't find pane: %9".to_vec()], error: true };
+        assert!(parse_seed(&[gone.clone(), gone.clone(), gone]).is_none());
+        assert!(parse_seed(&[reply(&[]), reply(&["nonsense"]), reply(&[])]).is_none());
+        let empty = reply(&["0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0"]);
+        assert!(parse_seed(&[reply(&[]), empty, reply(&[])]).is_none());
+        assert!(parse_seed(&[]).is_none());
+    }
+
+    #[test]
+    fn a_pane_from_the_environment_is_ours_only_on_the_same_server() {
+        // $TMUX_PANE is a pane id on the server ttree-tile was started in. Pane
+        // ids repeat across servers, so on another server (-L elsewhere) the
+        // same id is somebody else's pane and must not be protected.
+        let env = Some("/tmp/tmux-1000/default,4242,0");
+        assert!(same_server(env, "/tmp/tmux-1000/default"));
+        assert!(!same_server(env, "/tmp/tmux-1000/work"));
+        assert!(!same_server(None, "/tmp/tmux-1000/default"));
+        assert!(!same_server(Some(""), ""));
     }
 
     #[test]

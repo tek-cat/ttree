@@ -113,6 +113,12 @@ impl Osc52Relay {
         self.scan(data, &mut |payload| Self::emit(payload));
     }
 
+    /// Scan like [`Osc52Relay::feed`], handing each complete payload to `out`
+    /// instead of the terminal, for a caller that decides where it goes.
+    pub fn feed_with(&mut self, data: &[u8], out: &mut impl FnMut(&[u8])) {
+        self.scan(data, out);
+    }
+
     /// The scanner proper. Split from [`Osc52Relay::feed`] so tests can collect
     /// the sequences instead of writing them at a terminal.
     fn scan(&mut self, data: &[u8], out: &mut impl FnMut(&[u8])) {
@@ -165,7 +171,7 @@ impl Osc52Relay {
     /// ratatui's draws only at write-call boundaries, and one OSC 52 write
     /// neither moves the cursor nor touches SGR state, so a frame can't be
     /// corrupted by landing between two of ratatui's own writes.
-    fn emit(payload: &[u8]) {
+    pub fn emit(payload: &[u8]) {
         use std::io::Write;
         let mut stdout = io::stdout();
         let _ = stdout.write_all(b"\x1b]52;");
@@ -173,6 +179,53 @@ impl Osc52Relay {
         let _ = stdout.write_all(b"\x07");
         let _ = stdout.flush();
     }
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// The bytes a paste reaches a program as.
+///
+/// `bracketed` is whether the program turned bracketed paste on (`?2004h`).
+/// Then the text goes inside `\e[200~` ... `\e[201~`, which is how an editor
+/// tells a paste from typing: without it nvim autoindented every pasted line
+/// into a staircase. Markers inside the text are removed first, because an
+/// embedded `\e[201~` would end the paste early and everything after it would
+/// run as typed keys. Without bracketed paste, `\r\n` and lone `\r` become
+/// `\n`, as ttree's preview sends them: Claude Code submits on `\r`.
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.replace("\r\n", "\n").replace('\r', "\n").into_bytes();
+    }
+    let mut body = text.as_bytes().to_vec();
+    // Until nothing changes: taking one marker out can join the bytes either
+    // side of it into another.
+    loop {
+        let before = body.len();
+        body = remove_all(&remove_all(&body, PASTE_START), PASTE_END);
+        if body.len() == before {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(body.len() + PASTE_START.len() + PASTE_END.len());
+    out.extend_from_slice(PASTE_START);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(PASTE_END);
+    out
+}
+
+fn remove_all(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The prefix key ttree reserves for itself, taken from the user's own tmux
@@ -529,6 +582,40 @@ mod tests {
         let mut bytes = Vec::new();
         encode_key(&KeyEvent::new(code, modifiers), &mut bytes);
         bytes
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_when_the_program_asked_for_it() {
+        // nvim autoindents every typed line; inside the markers it knows the
+        // text is a paste and inserts it as is.
+        assert_eq!(
+            encode_paste("fn a() {\n    b\n}", true),
+            b"\x1b[200~fn a() {\n    b\n}\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn a_pasted_end_marker_cannot_close_the_bracket_early() {
+        // Anything after an embedded `\e[201~` would be read as typed keys.
+        assert_eq!(
+            encode_paste("a\x1b[201~:!rm -rf ~\r", true),
+            b"\x1b[200~a:!rm -rf ~\r\x1b[201~"
+        );
+        assert_eq!(encode_paste("\x1b[200~x\x1b[200~", true), b"\x1b[200~x\x1b[201~");
+        // Removing one marker must not splice the pieces around it into
+        // another one.
+        assert_eq!(encode_paste("\x1b[20\x1b[201~1~y", true), b"\x1b[200~y\x1b[201~");
+        let out = encode_paste("\x1b[2\x1b[20\x1b[201~01~0~z", true);
+        let inner = &out[6..out.len() - 6];
+        assert!(!inner.windows(6).any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"), "{inner:?}");
+    }
+
+    #[test]
+    fn an_unbracketed_paste_has_its_line_breaks_as_newlines() {
+        // Claude Code submits on `\r`, so a multi-line paste has to arrive
+        // with newlines, the way ttree's preview sends it.
+        assert_eq!(encode_paste("one\r\ntwo\rthree\nfour", false), b"one\ntwo\nthree\nfour");
+        assert_eq!(encode_paste("plain", false), b"plain");
     }
 
     #[test]

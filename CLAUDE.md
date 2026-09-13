@@ -122,7 +122,12 @@ directly by tests.
 - **Ambient socket, dedicated session.** ttree-tile runs on the user's normal
   tmux server so `move-window` can import already-running work, and isolates
   itself at the session level with `window-size manual` (restored on exit,
-  including from the panic hook). `-L`/`-S` are the escape hatch.
+  including from the panic hook). `-L`/`-S` are the escape hatch. Inside tmux
+  the ambient server is resolved once from `$TMUX` and passed as `-S` to every
+  command, because the control client must clear `$TMUX` to attach and would
+  otherwise reach the default server while everything else reached this one. A
+  socket in tmux's own directory keeps the slug of its `-L` name, so the same
+  server seen from inside and outside tmux shares one layout and one authority.
 - **Weights, not rects.** Weights are the state; rects are recomputed from them
   top-down every pass, and the equality guard on each leaf's cached rect is what
   keeps tmux calls proportional to real change rather than to frames.
@@ -138,7 +143,11 @@ directly by tests.
   and tmux hears one `resize-window` per pane on release. A frozen snapshot is
   discarded as soon as its pane writes, so it can never show stale output.
 - **Normal mode first, and no modifier required.** Compositors such as niri
-  claim `Alt` before the terminal sees it, so `Alt` bindings are only an alias.
+  claim `Alt` before the terminal sees it, so commands never need `Alt`. In
+  normal mode `Alt+key` means the key; in interactive mode every `Alt` chord
+  goes to the pane (it once ran commands there, so `Alt+b` split the pane
+  instead of moving back a word), and the prefix is the only way to a command.
+  After the prefix, a key with no command is sent as prefix then key.
   Because commands are plain letters, the destructive one (`x`, close) asks
   first, and the harmless one (`q`, quit) does not: quitting leaves every pane
   running in tmux.
@@ -179,9 +188,20 @@ directly by tests.
 - **Window ids are not identities.** tmux numbers windows from `@0` again
   after its server restarts, so each window carries its pane's key in the
   `@ttree_tile_key` user option and a saved pane is matched on id and key.
+- **Signals quit the way `q` does.** SIGTERM, SIGHUP (the terminal closed) and
+  SIGINT are `tokio::signal` streams in the same `select!` as input, so they
+  take the one exit path: last capture, save, `Bye` to followers,
+  `Engine::shutdown`, terminal restore, then exit 143/129/130. A draw that
+  fails because the terminal is gone also breaks to that path rather than
+  returning past it. At startup both roles turn focus reporting off and clear
+  the alternate screen before the first frame, as ttree does.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.
+- **A press owns the pointer.** The pane a mouse press went to gets the drag
+  and release that follow, clamped into its content, before the sidebar or
+  hit testing see them; otherwise a selection dragged past the pane's edge
+  never ends, because its release is dropped elsewhere.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.
@@ -214,6 +234,35 @@ directly by tests.
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
   The real cursor is placed only for the focused pane in interactive mode.
+- **Never the window it runs in.** Inside tmux on the same server (`$TMUX_PANE`
+  believed only when the server's own `#{socket_path}` matches `$TMUX`, since
+  pane ids repeat across servers), the sessions view and `Action::Import`
+  refuse the window holding ttree-tile's own pane, with a short note:
+  importing it would tile ttree-tile into itself, as ttree refuses to mirror
+  the session it runs in. A follower checks its own window before asking,
+  because the authority only knows its own pane.
+- **A new screen is seeded from tmux, once.** `Engine::open_screen` is the one
+  place a pane's vt100 screen is created (adopt, import, unpack, split,
+  respawn, a pane change), and it reads what tmux shows through the existing
+  control connection: `capture-pane -a` (the screen under an alternate one),
+  `display-message` (size, cursor, alternate state, input modes), then
+  `capture-pane -e -N`. A reconnect seeds every pane again. The screen is
+  replaced on the reader task at the last reply (`command_then` +
+  `OutputSink::reset`), because tmux queues pane output and replies in one
+  ordered stream: output before the reply is in the capture and output after
+  it is not, so replacing it there neither loses nor replays bytes. Without
+  it an adopted pane stayed blank until its program wrote again.
+- **Inside a reply, only its own `%end` counts.** Command output is verbatim,
+  and a captured pane showing `%exit` or `%end ...` at a line start used to end
+  the connection or cut the reply short; `parse_line_in` treats every other
+  line as data. Commands containing a line break are refused, since control
+  mode would run the rest of the line as a second command.
+- **Pastes follow the pane's own mode.** A pane whose program enabled
+  bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
+  `\e[200~` ... `\e[201~`, with any markers already in the text removed so a
+  paste cannot close the bracket and inject keys; nvim autoindented every
+  pasted line without them. Other panes get `\r\n` and `\r` as `\n`, as ttree
+  sends them, because Claude Code submits on `\r`.
 - **Synchronized updates are honored.** vt100 ignores `?2026h`/`?2026l`, and
   tmux passes them through `%output` untouched, so `terms.rs` holds a pane's
   bytes between the markers and parses them together (drawn anyway after

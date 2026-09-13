@@ -181,6 +181,8 @@ pub struct Session {
 pub struct Window {
     pub id: String,
     pub name: String,
+    /// Its panes' ids, which is how ttree-tile finds the window it runs in.
+    pub panes: Vec<String>,
 }
 
 const FIELD: char = '\u{001f}';
@@ -198,7 +200,9 @@ pub fn server_query_args() -> Vec<String> {
         "list-windows".into(),
         "-a".into(),
         "-F".into(),
-        format!("W#{{window_id}}{FIELD}#{{session_id}}{FIELD}#{{window_name}}"),
+        format!(
+            "W#{{window_id}}{FIELD}#{{session_id}}{FIELD}#{{window_name}}{FIELD}#{{P:#{{pane_id}} }}"
+        ),
     ]
 }
 
@@ -217,8 +221,14 @@ pub fn parse_server(text: &str) -> Vec<Session> {
                     windows: Vec::new(),
                 });
             }
-            ('W', [id, session, name, ..]) => windows
-                .push((session.to_string(), Window { id: id.to_string(), name: name.to_string() })),
+            ('W', [id, session, name, rest @ ..]) => {
+                let panes = rest
+                    .first()
+                    .map(|p| p.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default();
+                let window = Window { id: id.to_string(), name: name.to_string(), panes };
+                windows.push((session.to_string(), window));
+            }
             _ => {}
         }
     }
@@ -231,6 +241,11 @@ pub fn parse_server(text: &str) -> Vec<Session> {
         }
     }
     sessions
+}
+
+/// The window holding `pane`, if any window on the server does.
+pub fn window_holding<'a>(sessions: &'a [Session], pane: &str) -> Option<&'a Window> {
+    sessions.iter().flat_map(|s| &s.windows).find(|w| w.panes.iter().any(|p| p == pane))
 }
 
 /// The sessions view.
@@ -404,9 +419,26 @@ mod tests {
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["ttree-tile", "kairos", "cswap"]);
         assert_eq!(sessions[1].windows.len(), 2);
-        assert_eq!(sessions[1].windows[1], Window { id: "@4".into(), name: "agent".into() });
+        assert_eq!(
+            sessions[1].windows[1],
+            Window { id: "@4".into(), name: "agent".into(), panes: Vec::new() }
+        );
         // Noise does not become a session.
         assert!(parse_server("\nnonsense\nW@9\u{1f}$nope\u{1f}x").is_empty());
+    }
+
+    #[test]
+    fn the_server_query_knows_which_window_holds_a_pane() {
+        // ttree-tile running inside tmux must be able to tell which window it
+        // is drawn in, or importing that window tiles ttree-tile into itself.
+        let text =
+            "S$0\u{1f}work\nW@1\u{1f}$0\u{1f}editor\u{1f}%1 %4 \nW@2\u{1f}$0\u{1f}shell\u{1f}%2 ";
+        let sessions = parse_server(text);
+        assert_eq!(sessions[0].windows[0].panes, vec!["%1", "%4"]);
+        assert_eq!(window_holding(&sessions, "%4").map(|w| w.id.as_str()), Some("@1"));
+        assert_eq!(window_holding(&sessions, "%2").map(|w| w.id.as_str()), Some("@2"));
+        assert!(window_holding(&sessions, "%9").is_none());
+        assert!(server_query_args().iter().any(|a| a.contains("#{P:#{pane_id} }")));
     }
 
     #[test]

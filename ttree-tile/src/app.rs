@@ -11,17 +11,22 @@ use crossterm::{
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use slotmap::SecondaryMap;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::signal::unix::Signal;
 use tokio::sync::mpsc;
 
 use crate::engine::{Action, Engine, Status};
@@ -33,7 +38,7 @@ use crate::sidebar::{self, RowKind, View};
 use crate::terms::{Terms, Wake};
 use crate::tree::{content_rect, Layout, NodeId, Tree};
 use ttree_core::control_mode::OutputSink;
-use ttree_core::input::{encode_key, encode_mouse, should_forward_mouse, Prefix};
+use ttree_core::input::{encode_key, encode_mouse, encode_paste, should_forward_mouse, Prefix};
 use ttree_core::theme::Theme;
 use ttree_core::tmux_socket::{self, TmuxSocket};
 
@@ -49,7 +54,8 @@ pub struct Cli {
     session: String,
 
     /// tmux socket name, like `tmux -L`. Defaults to the server your other
-    /// sessions are already on, which is what makes importing them possible.
+    /// sessions are already on (the one ttree-tile is running inside, if any),
+    /// which is what makes importing them possible.
     #[arg(short = 'L', long = "socket-name")]
     socket_name: Option<String>,
 
@@ -79,9 +85,16 @@ pub struct Cli {
 }
 
 /// Parse the command line and run, as either the authority or a follower.
-pub async fn run() -> Result<()> {
+///
+/// Returns how the process should exit: success after quitting, or 128 plus
+/// the signal's number when SIGTERM, SIGHUP or SIGINT ended it.
+pub async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone());
+    // Registered before anything else, so a signal that arrives during
+    // startup waits for the loop instead of killing the process half set up.
+    let mut signals = Signals::new();
+    let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone())
+        .resolve_ambient(std::env::var("TMUX").ok().as_deref());
 
     if which_tmux().is_none() {
         anyhow::bail!("tmux is not on PATH; ttree-tile needs it as the terminal engine");
@@ -90,14 +103,53 @@ pub async fn run() -> Result<()> {
     let sock_path = crate::ipc::socket_path(&cli.session, &socket.slug())
         .context("resolving ttree's config directory for the coordination socket")?;
 
-    match crate::ipc::claim_or_connect(&sock_path).await? {
+    let signal = match crate::ipc::claim_or_connect(&sock_path).await? {
         crate::ipc::Role::Server(listener) => {
-            let result = run_server(&cli, socket, listener).await;
+            let result = run_server(&cli, socket, listener, &mut signals).await;
             // The socket file is ours: leave nothing for the next run to reclaim.
             let _ = std::fs::remove_file(&sock_path);
-            result
+            result?
         }
-        crate::ipc::Role::Client(stream) => run_client(&cli, socket, stream).await,
+        crate::ipc::Role::Client(stream) => run_client(&cli, socket, stream, &mut signals).await?,
+    };
+    Ok(signal.map(ExitCode::from).unwrap_or(ExitCode::SUCCESS))
+}
+
+/// The signals that end ttree-tile the way `q` does.
+///
+/// Without them, closing the terminal window (SIGHUP) or a plain `kill` ended
+/// the process on the spot: the session stayed in `window-size manual`, the
+/// layout went unsaved, followers hung, and the shell was left in raw mode.
+/// ttree restores its own pins on the same three signals.
+struct Signals {
+    streams: Option<(Signal, Signal, Signal)>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let streams = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(term), Ok(hup), Ok(int)) => Some((term, hup, int)),
+            _ => None,
+        };
+        Signals { streams }
+    }
+
+    /// The next signal, as the exit code a shell reports for a process it
+    /// killed: 128 plus the signal's number.
+    async fn next(&mut self) -> u8 {
+        let Some((term, hup, int)) = &mut self.streams else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+            _ = int.recv() => 130,
+        }
     }
 }
 
@@ -118,6 +170,19 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+        // Nothing here uses focus reporting, but an outer tmux, mosh or the
+        // terminal itself can leave mode 1004 on. Over a slow link crossterm
+        // can then split `\e[I` / `\e[O` into Escape, `[` and `I` keypresses,
+        // which in interactive mode reach the pane. ttree turns it off too.
+        let _ = execute!(io::stdout(), DisableFocusChange);
+        // Blank the alternate screen before the first frame. ratatui diffs
+        // against a buffer it assumes is empty and writes only the cells it
+        // paints, and mosh and GNU screen do not clear the alternate screen on
+        // entry, so whatever was there (a login greeting) showed through.
+        // ttree clears it for the same reason. A plain erase rather than
+        // `Terminal::clear`, which first asks the terminal where its cursor is
+        // and fails on one that does not answer.
+        execute!(io::stdout(), Clear(ClearType::All))?;
         // Ask the terminal to report modified keys unambiguously, as ttree
         // does. Without it Shift+Enter arrives as a plain `\r`, and Claude Code
         // in a pane submits instead of starting a new line. A terminal that
@@ -283,6 +348,9 @@ struct UiState {
     resize_from: Mode,
     show_help: bool,
     drag: Option<Drag>,
+    /// The pane a press inside it went to, which gets the drag and the release
+    /// that follow wherever the pointer is by then.
+    mouse_owner: Option<NodeId>,
     prompt: Option<Prompt>,
     /// A yes/no question and what a yes does.
     confirm: Option<(String, Action)>,
@@ -313,6 +381,8 @@ struct UiState {
     /// edge follows the pointer without jumping a column on the first move.
     divider_grab: i32,
     followers: usize,
+    /// The tmux pane this process runs in, when it is on the same server.
+    own_pane: Option<String>,
     quit: bool,
     /// Panes to snapshot from the last drawn frame before the next draw.
     ///
@@ -344,6 +414,7 @@ impl UiState {
             resize_from: Mode::Normal,
             show_help: false,
             drag: None,
+            mouse_owner: None,
             prompt: None,
             confirm: None,
             fx: if animate { Animations::new() } else { Animations::disabled() },
@@ -366,6 +437,7 @@ impl UiState {
             freeze: Vec::new(),
             switching: None,
             followers: 0,
+            own_pane: None,
             quit: false,
             dirty: true,
             last_writes: 0,
@@ -500,7 +572,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             KeyCode::Backspace => {
                 prompt.input.pop();
             }
-            KeyCode::Char(c) => prompt.input.push(c),
+            // A chord is not a letter: C-w or M-b typed `w` or `b` into the
+            // name, as ttree's own rename prompt once did.
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.push(c)
+            }
             _ => {}
         }
         return;
@@ -544,7 +622,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
     }
 
     let command = crate::keymap::resolve(ui.mode, &key);
-    if ui.mode == Mode::Prefix {
+    let after_prefix = ui.mode == Mode::Prefix;
+    if after_prefix {
         // One command per prefix, then back to typing into the pane.
         ui.mode = Mode::Interactive;
     }
@@ -566,6 +645,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         }
         Command::Forward => {
             let mut bytes = Vec::new();
+            // The prefix was swallowed waiting for a command. With none for
+            // this key it goes through first, as ttree's preview sends it, or
+            // a nested tmux sees `c` instead of `prefix c`. A doubled prefix is
+            // the one exception: it sends exactly one.
+            if after_prefix && !ui.prefix.matches(&key) {
+                bytes.push(ui.prefix.byte);
+            }
             encode_key(&key, &mut bytes);
             if !bytes.is_empty() {
                 if let Some(node) = ws.tree().focused_leaf() {
@@ -736,6 +822,16 @@ fn on_browse(
         },
         Browse::Import => match selected.map(|r| r.kind) {
             Some(RowKind::Window { id, tiled: false }) => {
+                // Never the window ttree-tile itself is drawn in.
+                let own =
+                    ui.own_pane.as_deref().and_then(|p| sidebar::window_holding(&ui.server, p));
+                if own.is_some_and(|w| w.id == id) {
+                    ws.note(format!(
+                        "not importing {id}: {}",
+                        crate::tmux_tile::OWN_WINDOW_REFUSAL
+                    ));
+                    return;
+                }
                 ui.server_stale = true;
                 ws.request(Action::Import(id));
             }
@@ -778,6 +874,29 @@ fn enter_pane(ws: &mut dyn Workspace, ui: &mut UiState) {
 }
 
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
+    // A press inside a pane owns the pointer until its button comes up, as
+    // ttree's preview keeps a drag clamped into its grid. Before this, a
+    // selection dragged past the pane's edge never ended: the release landed
+    // on another pane, the bar or the sidebar and was dropped. Checked first,
+    // so nothing else can swallow the release.
+    if matches!(m.kind, MouseEventKind::Down(_)) {
+        ui.mouse_owner = None;
+    } else if let (Some(owner), MouseEventKind::Drag(_) | MouseEventKind::Up(_)) =
+        (ui.mouse_owner, m.kind)
+    {
+        if matches!(m.kind, MouseEventKind::Up(_)) {
+            ui.mouse_owner = None;
+        }
+        let content = ui.rects.get(owner).map(|r| content_rect(*r));
+        if let Some(c) = content.filter(|c| c.width > 0 && c.height > 0) {
+            let local = (
+                m.column.saturating_sub(c.x).min(c.width - 1),
+                m.row.saturating_sub(c.y).min(c.height - 1),
+            );
+            forward_mouse(ws, owner, local, m);
+        }
+        return;
+    }
     if ui.prompt.is_some() || ui.show_help || ui.confirm.is_some() {
         return;
     }
@@ -853,6 +972,7 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
                         // re-parent does not require aiming at a border.
                         ui.drag = Some(Drag::Pane { id, over: None });
                     } else {
+                        ui.mouse_owner = Some(id);
                         forward_mouse(ws, id, local, m);
                     }
                 }
@@ -878,6 +998,9 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         },
         MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_) => {
             if let Hit::Leaf { id, local } = hit {
+                if matches!(m.kind, MouseEventKind::Down(_)) {
+                    ui.mouse_owner = Some(id);
+                }
                 forward_mouse(ws, id, local, m);
             }
         }
@@ -1204,13 +1327,35 @@ impl OutputSink for Relay {
     fn paused(&self, pane: &str) {
         self.terms.paused(pane);
     }
+    fn reset(&self, pane: &str, rows: u16, cols: u16, screen: &[u8]) {
+        self.terms.reset(pane, rows, cols, screen);
+        if self.registry.count() == 0 {
+            return;
+        }
+        // A follower's copy was built from output alone, so a seeded screen
+        // reaches it whole, as the same repaint a joining follower gets.
+        let Some(term) = self.terms.get(pane) else { return };
+        let repaint = term.lock().ok().map(|t| {
+            let (rows, cols) = t.parser.screen().size();
+            (t.parser.screen().state_formatted(), rows, cols)
+        });
+        if let Some((screen, rows, cols)) = repaint {
+            self.registry.broadcast_json(&crate::ipc::ToClient::Resync {
+                pane: pane.to_string(),
+                screen,
+                rows,
+                cols,
+            });
+        }
+    }
 }
 
 async fn run_server(
     cli: &Cli,
     socket: TmuxSocket,
     listener: tokio::net::UnixListener,
-) -> Result<()> {
+    signals: &mut Signals,
+) -> Result<Option<u8>> {
     let theme = Theme::from_socket(&socket).await;
     let prefix =
         Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
@@ -1227,7 +1372,10 @@ async fn run_server(
     let relay: Arc<dyn OutputSink> =
         Arc::new(Relay { terms: terms.clone(), registry: registry.clone() });
 
-    let engine = Engine::start(
+    // Which pane ttree-tile is drawn in, when that is a pane on this server.
+    let own_pane = crate::tmux_tile::own_pane(&socket).await;
+
+    let mut engine = Engine::start(
         socket.clone(),
         &cli.session,
         // The saved sidebar width is not known until the layout file is read
@@ -1239,6 +1387,7 @@ async fn run_server(
     )
     .await?;
     engine.notifications.set_wake(wake.clone());
+    engine.own_pane = own_pane.clone();
 
     // Put the session's options and window sizes back even if we panic.
     {
@@ -1259,6 +1408,7 @@ async fn run_server(
     let saved_sidebar = engine.sidebar;
     let mut ws = ServerWs { engine, pending: Vec::new() };
     let mut ui = UiState::new(theme, prefix, !cli.no_animations, saved_sidebar);
+    ui.own_pane = own_pane;
     ui.place(term_area);
     for window in &cli.imports {
         ws.pending.push(Action::Import(window.clone()));
@@ -1276,6 +1426,8 @@ async fn run_server(
     // told about.
     let mut authority: Option<u64> = None;
     let mut last_snapshot = Instant::now();
+    let mut signal = None;
+    let mut draw_failed = None;
 
     let _ = ws.engine.relayout(ui.areas.body);
 
@@ -1387,7 +1539,13 @@ async fn run_server(
         ws.engine.save_layout_if_needed(Duration::from_millis(750));
         ui.fx.expire_frozen(Duration::from_secs(2));
 
-        maybe_draw(&mut terminal, &mut ws, &mut ui)?;
+        if let Err(e) = maybe_draw(&mut terminal, &mut ws, &mut ui) {
+            // The terminal went away, as it does when its window closes just
+            // before the SIGHUP arrives. tmux still has to be put back, so
+            // this ends the loop instead of returning past the cleanup.
+            draw_failed = Some(e);
+            break;
+        }
         if ui.quit {
             break;
         }
@@ -1403,25 +1561,37 @@ async fn run_server(
             }
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
+            // Straight out, without drawing again: after a SIGHUP there is no
+            // terminal left to draw on.
+            code = signals.next() => {
+                signal = Some(code);
+                break;
+            }
         }
     }
 
+    // Quitting, a signal and a lost terminal all leave the same way.
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
     ws.engine.shutdown();
     drop(guard);
+    if let Some(e) = draw_failed {
+        return Err(e);
+    }
     if let Some(why) = &ws.engine.ended {
         // Said after the terminal is restored, so it stays on screen.
         println!("ttree-tile: {why}. The layout is saved; run ttree-tile to start again.");
     }
-    Ok(())
+    Ok(signal)
 }
 
 /// Send one follower a full repaint of every pane.
 ///
 /// Used when a follower connects, and when one fell so far behind that
-/// continuing its byte stream would leave a hole in it. `contents_formatted`
+/// continuing its byte stream would leave a hole in it. `state_formatted`
 /// renders a whole screen as escape sequences, which is exactly what a fresh
-/// parser on the other end needs.
+/// parser on the other end needs, along with the input modes the program set:
+/// without them a follower sent pastes and clicks as if nobody had asked for
+/// bracketed paste or the mouse.
 fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
     for leaf in tree.leaves() {
         let Some(pane) = tree.leaf(leaf).map(|l| l.pane.clone()) else { continue };
@@ -1435,7 +1605,7 @@ fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
                     id,
                     &crate::ipc::ToClient::Resync {
                         pane: pane.clone(),
-                        screen: t.parser.screen().contents_formatted(),
+                        screen: t.parser.screen().state_formatted(),
                         rows,
                         cols,
                     },
@@ -1554,7 +1724,12 @@ fn spawn_acceptor(
 // Follower: renders the shared tree at its own size
 // ---------------------------------------------------------------------------
 
-async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStream) -> Result<()> {
+async fn run_client(
+    cli: &Cli,
+    socket: TmuxSocket,
+    stream: tokio::net::UnixStream,
+    signals: &mut Signals,
+) -> Result<Option<u8>> {
     let theme = Theme::from_socket(&socket).await;
     let prefix =
         Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
@@ -1566,6 +1741,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
     let mut term_area = Rect::new(0, 0, size.width, size.height);
 
     let mut ui = UiState::new(theme, prefix, !cli.no_animations, sidebar::Prefs::default());
+    ui.own_pane = crate::tmux_tile::own_pane(&socket).await;
     ui.place(term_area);
 
     // The authority sizes panes from the area this follower gives them, which
@@ -1615,6 +1791,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
     };
     let mut input = spawn_input_thread(wake.clone());
     let mut farewell = false;
+    let mut signal = None;
 
     loop {
         while let Ok(frame) = frames_rx.try_recv() {
@@ -1629,6 +1806,16 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
         }
 
         for action in std::mem::take(&mut ws.pending) {
+            // The authority knows which pane it is drawn in, not which one a
+            // follower is, so a follower checks its own window itself.
+            if let (Action::Import(target), Some(own)) = (&action, ui.own_pane.as_deref()) {
+                if crate::tmux_tile::window_holds_pane_on(&socket, target, own).await {
+                    let refusal = crate::tmux_tile::OWN_WINDOW_REFUSAL;
+                    ws.note(format!("not importing {target}: {refusal}"));
+                    ui.dirty = true;
+                    continue;
+                }
+            }
             let frame = crate::ipc::encode_json(&crate::ipc::ToServer::Do(action))?;
             if write_half.write_all(&frame).await.is_err() {
                 ui.quit = true;
@@ -1651,6 +1838,12 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
             Some(ev) = input.recv() => handle_event(&mut ws, &mut ui, ev, &mut term_area),
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
+            // A follower holds no tmux state, but it still owes its terminal
+            // a restore and the authority a goodbye.
+            code = signals.next() => {
+                signal = Some(code);
+                break;
+            }
         }
         // A terminal resize, a sidebar toggle and a divider drag all change the
         // area this follower gives its panes; any of them is worth telling.
@@ -1677,7 +1870,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
              the panes are still running in tmux."
         );
     }
-    Ok(())
+    Ok(signal)
 }
 
 /// Apply one frame from the authority. `false` means it said goodbye.
@@ -1700,7 +1893,10 @@ fn apply_frame(ws: &mut ClientWs, terms: &Arc<Terms>, frame: crate::ipc::Frame) 
                 Ok(crate::ipc::ToClient::Resync { pane, screen, rows, cols }) => {
                     terms.ensure(&pane, rows, cols);
                     terms.resize(&pane, rows, cols);
-                    terms.output(&pane, &screen);
+                    // A whole screen replaces the old one rather than being
+                    // drawn over it, so no mode or held update survives from
+                    // before.
+                    terms.reset(&pane, rows, cols, &screen);
                 }
                 Ok(crate::ipc::ToClient::PaneGone { pane }) => terms.remove(&pane),
                 Ok(crate::ipc::ToClient::Message(text)) => ws.note = Some((text, Instant::now())),
@@ -1731,12 +1927,20 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
         Event::Paste(text) => {
             ui.dirty = true;
             if let Some(prompt) = &mut ui.prompt {
-                prompt.input.push_str(&text);
+                // Prompts are single-line: a pasted line break would end up
+                // inside a window name, as ttree strips it from its own fields.
+                prompt.input.extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
             } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
                 // A paste is typing, so it follows the same rule keys do: it
                 // reaches a pane only in interactive mode.
                 if let Some(node) = ws.tree().focused_leaf() {
-                    ws.request(Action::InputTo { node, bytes: text.into_bytes() });
+                    let bracketed = ws
+                        .tree()
+                        .leaf(node)
+                        .and_then(|l| ws.terms().get(&l.pane))
+                        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().bracketed_paste()))
+                        .unwrap_or(false);
+                    ws.request(Action::InputTo { node, bytes: encode_paste(&text, bracketed) });
                 }
             }
         }
@@ -1944,6 +2148,36 @@ mod tests {
             vec![Action::FocusNode(b), Action::InputTo { node: b, bytes: expected }],
             "the click should arrive in pane-local coordinates"
         );
+    }
+
+    #[test]
+    fn a_drag_and_release_outside_the_pane_still_reach_the_pane_that_got_the_press() {
+        // A selection dragged past a pane's edge never ended: the release
+        // landed on another pane, the bar or the sidebar and was dropped, so
+        // the program in the pane kept selecting.
+        let (mut ws, mut ui, _a, b) = two_panes();
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        ws.asked.clear();
+        // Into the left pane, then released over the bar. The right pane's
+        // content is columns 51..99 and rows 1..28, so both clamp to its edge.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 20, 29));
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\x1b[<32;1;10M".to_vec() },
+                Action::InputTo { node: b, bytes: b"\x1b[<0;1;27m".to_vec() },
+            ]
+        );
+
+        // Released over the sidebar, it is still the pane's, not a row click.
+        let (mut ws, mut ui, _a, b) = with_sidebar(shown(View::Workspace));
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 80, 10));
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 5, 2));
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"\x1b[<0;1;2m".to_vec() }]);
     }
 
     #[test]
@@ -2300,12 +2534,59 @@ mod tests {
     }
 
     #[test]
-    fn alt_commands_still_work_from_inside_a_pane() {
-        let (mut ws, mut ui, _a, _b) = two_panes();
+    fn alt_chords_inside_a_pane_are_typed_not_run() {
+        let (mut ws, mut ui, _a, b) = two_panes();
         ui.mode = Mode::Interactive;
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
-        assert_eq!(ws.asked, vec![Action::Retype(Layout::Tabbed)]);
+        // Alt+b is backward-word in the shell; Alt+q used to quit ttree-tile.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert!(!ui.quit);
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\x1bb".to_vec() },
+                Action::InputTo { node: b, bytes: b"\x1bq".to_vec() },
+            ]
+        );
         assert_eq!(ui.mode, Mode::Interactive);
+    }
+
+    #[test]
+    fn the_prefix_before_a_key_with_no_command_reaches_the_pane_with_it() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ui.mode = Mode::Interactive;
+        // A key the prefix has no command for goes through as prefix then key,
+        // as ttree's preview sends it, so a nested tmux still gets `prefix c`.
+        ctrl(&mut ws, &mut ui, 'b');
+        press(&mut ws, &mut ui, KeyCode::Char('z'));
+        ctrl(&mut ws, &mut ui, 'b');
+        ctrl(&mut ws, &mut ui, 'a');
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: vec![0x02, b'z'] },
+                Action::InputTo { node: b, bytes: vec![0x02, 0x01] },
+            ]
+        );
+        assert_eq!(ui.mode, Mode::Interactive);
+    }
+
+    #[test]
+    fn prompts_take_plain_characters_and_single_line_pastes() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
+        press(&mut ws, &mut ui, KeyCode::Char('@'));
+        // A chord is not a letter: C-w and M-b must not type `w` and `b`.
+        ctrl(&mut ws, &mut ui, 'w');
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        // A pasted line break would end up inside a window name.
+        handle_event(&mut ws, &mut ui, Event::Paste("1\r\n2\n".into()), &mut area);
+        assert_eq!(ui.prompt.as_ref().unwrap().input, "@12");
+        // Shifted characters are still just characters.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        assert_eq!(ui.prompt.as_ref().unwrap().input, "@12X");
+        assert!(ws.asked.is_empty());
     }
 
     #[test]
@@ -2496,6 +2777,27 @@ mod tests {
         handle_event(&mut ws, &mut ui, Event::Paste("@12".into()), &mut area);
         assert_eq!(ui.prompt.as_ref().unwrap().input, "@12");
         assert!(ws.asked.is_empty());
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_only_for_a_program_that_enabled_it() {
+        // Pasting into nvim without the markers autoindented every line into a
+        // staircase.
+        let (mut ws, mut ui, a, b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        ui.mode = Mode::Interactive;
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?2004h");
+        handle_event(&mut ws, &mut ui, Event::Paste("if x:\r\n    y".into()), &mut area);
+        assert_eq!(
+            ws.asked,
+            vec![Action::InputTo { node: b, bytes: b"\x1b[200~if x:\r\n    y\x1b[201~".to_vec() }]
+        );
+
+        // The other pane never asked, so line breaks arrive as newlines.
+        ws.asked.clear();
+        ws.tree.focus(a);
+        handle_event(&mut ws, &mut ui, Event::Paste("one\r\ntwo\r".into()), &mut area);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: a, bytes: b"one\ntwo\n".to_vec() }]);
     }
 
     #[test]
@@ -2695,6 +2997,25 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Enter);
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
         assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn enter_on_the_window_ttree_tile_runs_in_is_refused_with_a_note() {
+        // Importing it would move ttree-tile's own window into its workspace,
+        // where it tiles itself drawing itself, as ttree refuses to mirror the
+        // session it runs in.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        ui.server = sidebar::parse_server("S$1\u{1f}kairos\nW@7\u{1f}$1\u{1f}build\u{1f}%30 %31 ");
+        ui.own_pane = Some("%31".into());
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert!(ws.asked.is_empty(), "asked for {:?}", ws.asked);
+        assert_eq!(ws.notes.len(), 1, "the refusal says why");
+
+        // Any other window still imports.
+        ui.own_pane = Some("%99".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
     }
 
     #[test]

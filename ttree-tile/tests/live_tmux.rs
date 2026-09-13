@@ -41,6 +41,7 @@ fn isolate_config() {
 /// A private tmux server that dies with the test.
 struct TestTmux {
     socket: TmuxSocket,
+    booted: std::sync::atomic::AtomicBool,
 }
 
 impl TestTmux {
@@ -48,10 +49,38 @@ impl TestTmux {
         isolate_config();
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("ttree-tile-test-{}-{tag}-{n}", std::process::id());
-        TestTmux { socket: TmuxSocket::Name(name) }
+        TestTmux {
+            socket: TmuxSocket::Name(name),
+            booted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Start this test's server with none of the user's tmux.conf and a plain
+    /// shell.
+    ///
+    /// `/bin/sh` is at its prompt as soon as it starts, where a login shell is
+    /// still running rc files; under a parallel suite that was long enough to
+    /// change what a test saw (a starter shell counted as busy).
+    async fn boot(&self) {
+        if self.booted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.boot_now().await;
+    }
+
+    /// Boot even if this socket has had a server before: a test that kills the
+    /// server gets a new one, and the options belonged to the old one. Without
+    /// this the second server came up with the user's tmux.conf and login
+    /// shell, whose prompt jobs make a pane look busy at odd moments.
+    async fn boot_now(&self) {
+        self.booted.store(true, Ordering::SeqCst);
+        let _ = tmux_socket::run(&self.socket, &["-f", "/dev/null", "start-server"]).await;
+        let _ =
+            tmux_socket::run(&self.socket, &["set-option", "-g", "default-shell", "/bin/sh"]).await;
     }
 
     async fn run(&self, args: &[&str]) -> String {
+        self.boot().await;
         tmux_socket::run(&self.socket, args).await.unwrap_or_default()
     }
 
@@ -102,6 +131,7 @@ unsafe fn libc_getuid() -> u32 {
 
 /// Start an engine on a private server.
 async fn start(tmux: &TestTmux, session: &str, area: Rect, restore: bool) -> (Engine, Arc<Terms>) {
+    tmux.boot_now().await;
     let terms = Terms::new();
     let sink: Arc<dyn OutputSink> = terms.clone();
     let engine = Engine::start(tmux.socket.clone(), session, area, restore, terms.clone(), sink)
@@ -443,6 +473,152 @@ fn describe(engine: &Engine) -> String {
     out
 }
 
+/// Wait until tmux itself shows `needle` in a pane, so a test knows a program
+/// has finished printing before ttree-tile ever looks at it.
+async fn wait_capture(tmux: &TestTmux, target: &str, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tmux.run(&["capture-pane", "-p", "-t", target]).await.contains(needle) {
+        assert!(Instant::now() < deadline, "{target} never printed {needle}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn adopted_and_imported_windows_show_what_they_printed_before() {
+    // A pane's screen started empty and stayed blank until its program wrote
+    // again, so a restored, imported or reconnected pane looked dead: an
+    // editor or an idle prompt showed nothing at all.
+    let tmux = TestTmux::new("seed");
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "tile",
+        "-x",
+        "80",
+        "-y",
+        "24",
+        "sh -c 'printf \"PRIOR-OUTPUT\\n\\033[31mIN-RED\\033[0m\\n\"; exec cat'",
+    ])
+    .await;
+    // A full-screen program: what shows is its alternate screen.
+    tmux.run(&[
+        "new-window",
+        "-d",
+        "-t",
+        "tile:",
+        "sh -c 'printf \"UNDERNEATH\\n\\033[?1049h\\033[5;3HFULL-SCREEN\"; exec cat'",
+    ])
+    .await;
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "other",
+        "sh -c 'printf \"FROM-ELSEWHERE\\n\"; exec cat'",
+    ])
+    .await;
+    // By id: the server reads the user's tmux config, whose base-index is not
+    // necessarily 0.
+    let ids = tmux.run(&["list-windows", "-t", "tile", "-F", "#{window_id}"]).await;
+    let ids: Vec<&str> = ids.lines().collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    wait_capture(&tmux, ids[0], "IN-RED").await;
+    wait_capture(&tmux, ids[1], "FULL-SCREEN").await;
+    wait_capture(&tmux, "other:", "FROM-ELSEWHERE").await;
+
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    let panes: Vec<String> =
+        engine.tree.leaves().iter().map(|id| engine.tree.leaf(*id).unwrap().pane.clone()).collect();
+    assert_eq!(panes.len(), 2);
+
+    let seeded = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &panes[0]).contains("IN-RED")
+            && screen_of(&terms, &panes[1]).contains("FULL-SCREEN")
+    })
+    .await;
+    assert!(
+        seeded,
+        "adopted panes stayed blank: {:?} / {:?}",
+        screen_of(&terms, &panes[0]),
+        screen_of(&terms, &panes[1])
+    );
+    {
+        let term = terms.get(&panes[0]).unwrap();
+        let term = term.lock().unwrap();
+        let screen = term.parser.screen();
+        assert!(screen.contents().contains("PRIOR-OUTPUT"));
+        // Colors and the cursor come across, not just the text.
+        let red = screen.contents().lines().position(|l| l.contains("IN-RED")).unwrap() as u16;
+        assert_eq!(screen.cell(red, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(screen.cursor_position(), (red + 1, 0));
+    }
+    {
+        let term = terms.get(&panes[1]).unwrap();
+        let term = term.lock().unwrap();
+        let screen = term.parser.screen();
+        assert!(screen.alternate_screen(), "the program is on its alternate screen");
+        assert_eq!(screen.cell(4, 2).unwrap().contents(), "F");
+        assert!(!screen.contents().contains("UNDERNEATH"));
+    }
+
+    // Imported from another session, the same.
+    let window = tmux.run(&["list-windows", "-t", "other", "-F", "#{window_id}"]).await;
+    engine.apply(Action::Import(window.trim().to_string())).await.unwrap();
+    let leaf = engine.tree.leaf_by_window(window.trim()).unwrap();
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+    let imported = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &pane).contains("FROM-ELSEWHERE")
+    })
+    .await;
+    assert!(imported, "the imported pane stayed blank: {:?}", screen_of(&terms, &pane));
+
+    // And a pane keeps what it gets next, after the seed.
+    engine.send_input(leaf, b"AFTER-SEED\n");
+    let live = eventually(&mut engine, Duration::from_secs(5), |_| {
+        let s = screen_of(&terms, &pane);
+        s.contains("FROM-ELSEWHERE") && s.contains("AFTER-SEED")
+    })
+    .await;
+    assert!(live, "{:?}", screen_of(&terms, &pane));
+}
+
+#[tokio::test]
+async fn the_window_ttree_tile_runs_in_is_never_imported() {
+    // Started inside tmux on the same server, ttree-tile could import the very
+    // window it is drawn in, and then tile itself drawing itself.
+    let tmux = TestTmux::new("ownwindow");
+    tmux.run(&["new-session", "-d", "-s", "outer", "-x", "80", "-y", "24", "cat"]).await;
+    tmux.run(&["split-window", "-d", "-t", "outer:", "cat"]).await;
+    let own = tmux.run(&["list-panes", "-t", "outer:", "-F", "#{pane_id}"]).await;
+    let own = own.lines().last().unwrap().to_string();
+    let window = tmux.run(&["display-message", "-p", "-t", &own, "#{window_id}"]).await;
+    let window = window.trim().to_string();
+    tmux.run(&["rename-window", "-t", &window, "home"]).await;
+    tmux.run(&["new-session", "-d", "-s", "elsewhere", "cat"]).await;
+    let other = tmux.run(&["list-windows", "-t", "elsewhere", "-F", "#{window_id}"]).await;
+    let other = other.trim().to_string();
+
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.own_pane = Some(own.clone());
+
+    // By id and by name: either way it is the same window.
+    for target in [window.clone(), "outer:home".to_string()] {
+        let refused = engine.apply(Action::Import(target.clone())).await;
+        let err = refused.expect_err("importing ttree-tile's own window should be refused");
+        assert!(err.to_string().contains("ttree-tile is running in it"), "{err}");
+    }
+    let still = tmux.run(&["list-windows", "-t", "outer", "-F", "#{window_id}"]).await;
+    assert!(still.lines().any(|l| l == window), "the window moved anyway: {still}");
+    assert!(engine.tree.leaf_by_window(&window).is_none());
+
+    // Everything else imports as before.
+    engine.apply(Action::Import(other.clone())).await.unwrap();
+    assert!(engine.tree.leaf_by_window(&other).is_some());
+}
+
 #[tokio::test]
 async fn a_window_added_with_plain_tmux_is_adopted_rather_than_hidden() {
     let tmux = TestTmux::new("adopt");
@@ -710,13 +886,28 @@ async fn a_dropped_connection_with_the_session_alive_reattaches_to_the_same_pane
 async fn wait_for_idle_starter(tmux: &TestTmux, engine: &Engine) {
     let window = engine.tree.leaf(first_leaf(engine)).unwrap().window.clone();
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = String::new();
     while Instant::now() < deadline {
-        let pid = tmux.run(&["display-message", "-p", "-t", &window, "#{pane_pid}"]).await;
-        if ttree_tile::procinfo::is_idle(pid.trim().parse().unwrap_or(0)) {
+        last = tmux
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &window,
+                "#{pane_pid} #{pane_current_command} #{window_id}",
+            ])
+            .await;
+        let pid: u32 = last.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+        if ttree_tile::procinfo::is_idle(pid) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let pid: u32 = last.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+    panic!(
+        "the starter shell never went idle: tmux says {last:?}, argv {:?}",
+        ttree_tile::procinfo::foreground_argv(pid)
+    );
 }
 
 /// Kill the private server and let the engine notice.
