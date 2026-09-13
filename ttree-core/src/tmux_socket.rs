@@ -35,6 +35,28 @@ impl TmuxSocket {
         }
     }
 
+    /// Pin the ambient socket to the server this process is running inside.
+    ///
+    /// `tmux` with no flags picks its server from `$TMUX` when that is set, so
+    /// plain commands run from inside `tmux -L work` reach `work`. The control
+    /// client has to clear `$TMUX` to attach at all, and without the variable it
+    /// reaches the default server instead: started inside `tmux -L work`,
+    /// ttree-tile created its session on one server and attached to another.
+    /// Naming the socket explicitly, as ttree does for its preview, puts every
+    /// command on the same server. `tmux_env` is `$TMUX`, whose first
+    /// comma-separated field is the socket path; explicit flags always win.
+    pub fn resolve_ambient(self, tmux_env: Option<&str>) -> Self {
+        match self {
+            TmuxSocket::Ambient => {
+                match tmux_env.and_then(|v| v.split(',').next()).map(str::trim) {
+                    Some(path) if !path.is_empty() => TmuxSocket::Path(PathBuf::from(path)),
+                    _ => TmuxSocket::Ambient,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// The leading arguments every `tmux` invocation for this server needs.
     pub fn args(&self) -> Vec<OsString> {
         match self {
@@ -62,13 +84,33 @@ impl TmuxSocket {
     /// A filename-safe tag for this server, so two ttree-tile instances on two
     /// different tmux servers get two different control sockets and layout
     /// files instead of fighting over one.
+    ///
+    /// A path inside tmux's own socket directory (`.../tmux-<uid>/<name>`) is
+    /// the server `-L <name>` reaches, and `default` is the ambient one, so it
+    /// gets their slug. Otherwise the same server seen from inside tmux (a path
+    /// from `$TMUX`) and from outside it would get two layout files and two
+    /// coordination sockets, and two instances would both become authority.
     pub fn slug(&self) -> String {
         match self {
             TmuxSocket::Ambient => "default".to_string(),
             TmuxSocket::Name(n) => format!("L-{}", sanitize(n)),
-            TmuxSocket::Path(p) => format!("S-{}", sanitize(&p.to_string_lossy())),
+            TmuxSocket::Path(p) => match tmux_dir_name(p) {
+                Some("default") => "default".to_string(),
+                Some(name) => format!("L-{}", sanitize(name)),
+                None => format!("S-{}", sanitize(&p.to_string_lossy())),
+            },
         }
     }
+}
+
+/// The `-L` name of a socket in tmux's own directory layout, `tmux-<uid>/<name>`.
+fn tmux_dir_name(path: &Path) -> Option<&str> {
+    let dir = path.parent()?.file_name()?.to_str()?;
+    let uid = dir.strip_prefix("tmux-")?;
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    path.file_name()?.to_str()
 }
 
 /// Collapse anything that isn't safe in a filename to `-`, so a socket path
@@ -141,6 +183,36 @@ mod tests {
         let s = TmuxSocket::from_flags(Some("a".into()), Some(PathBuf::from("/tmp/b")));
         assert_eq!(s, TmuxSocket::Path(PathBuf::from("/tmp/b")));
         assert_eq!(TmuxSocket::from_flags(None, None), TmuxSocket::Ambient);
+    }
+
+    #[test]
+    fn inside_tmux_the_ambient_socket_is_the_server_from_tmux() {
+        let env = Some("/tmp/tmux-1000/work,4242,0");
+        assert_eq!(
+            TmuxSocket::Ambient.resolve_ambient(env),
+            TmuxSocket::Path(PathBuf::from("/tmp/tmux-1000/work"))
+        );
+        // Outside tmux, or with a value that names no socket, tmux's own
+        // default is still the right server.
+        assert_eq!(TmuxSocket::Ambient.resolve_ambient(None), TmuxSocket::Ambient);
+        assert_eq!(TmuxSocket::Ambient.resolve_ambient(Some("")), TmuxSocket::Ambient);
+        assert_eq!(TmuxSocket::Ambient.resolve_ambient(Some(" ,1,0")), TmuxSocket::Ambient);
+        // An explicit flag is never overridden by the environment.
+        let named = TmuxSocket::Name("tile".into());
+        assert_eq!(named.clone().resolve_ambient(env), named);
+    }
+
+    #[test]
+    fn a_socket_in_tmuxs_own_directory_keeps_the_slug_its_name_has() {
+        // The same server reached from inside tmux (a path from $TMUX) and from
+        // outside it (no flag, or -L) must share one layout file and one
+        // coordination socket, or two instances would both become authority.
+        assert_eq!(TmuxSocket::Path(PathBuf::from("/tmp/tmux-1000/default")).slug(), "default");
+        assert_eq!(
+            TmuxSocket::Path(PathBuf::from("/run/user/tmux-1000/work")).slug(),
+            TmuxSocket::Name("work".into()).slug()
+        );
+        assert_eq!(TmuxSocket::Path(PathBuf::from("/tmp/tmux-x/work")).slug(), "S-tmp-tmux-x-work");
     }
 
     #[test]

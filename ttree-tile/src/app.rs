@@ -49,7 +49,8 @@ pub struct Cli {
     session: String,
 
     /// tmux socket name, like `tmux -L`. Defaults to the server your other
-    /// sessions are already on, which is what makes importing them possible.
+    /// sessions are already on (the one ttree-tile is running inside, if any),
+    /// which is what makes importing them possible.
     #[arg(short = 'L', long = "socket-name")]
     socket_name: Option<String>,
 
@@ -81,7 +82,8 @@ pub struct Cli {
 /// Parse the command line and run, as either the authority or a follower.
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone());
+    let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone())
+        .resolve_ambient(std::env::var("TMUX").ok().as_deref());
 
     if which_tmux().is_none() {
         anyhow::bail!("tmux is not on PATH; ttree-tile needs it as the terminal engine");

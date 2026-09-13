@@ -122,7 +122,12 @@ directly by tests.
 - **Ambient socket, dedicated session.** ttree-tile runs on the user's normal
   tmux server so `move-window` can import already-running work, and isolates
   itself at the session level with `window-size manual` (restored on exit,
-  including from the panic hook). `-L`/`-S` are the escape hatch.
+  including from the panic hook). `-L`/`-S` are the escape hatch. Inside tmux
+  the ambient server is resolved once from `$TMUX` and passed as `-S` to every
+  command, because the control client must clear `$TMUX` to attach and would
+  otherwise reach the default server while everything else reached this one. A
+  socket in tmux's own directory keeps the slug of its `-L` name, so the same
+  server seen from inside and outside tmux shares one layout and one authority.
 - **Weights, not rects.** Weights are the state; rects are recomputed from them
   top-down every pass, and the equality guard on each leaf's cached rect is what
   keeps tmux calls proportional to real change rather than to frames.
