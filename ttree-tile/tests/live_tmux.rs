@@ -619,6 +619,84 @@ async fn the_window_ttree_tile_runs_in_is_never_imported() {
     assert!(engine.tree.leaf_by_window(&other).is_some());
 }
 
+/// The sessions view's `n`, `r` and `x`, on this test's own server: a session
+/// is created detached, sessions and windows are renamed and killed by id.
+#[tokio::test]
+async fn the_sessions_view_creates_renames_and_kills_sessions_and_windows() {
+    let tmux = TestTmux::new("manage");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+
+    engine.apply(Action::NewSession("scratch".into())).await.unwrap();
+    let id = tmux.run(&["display-message", "-p", "-t", "scratch:", "#{session_id}"]).await;
+    let id = id.trim().to_string();
+    assert!(id.starts_with('$'), "no session was created: {id:?}");
+    // Detached: nothing is attached to it, and the workspace still has its own.
+    let clients = tmux.run(&["list-clients", "-t", &id, "-F", "#{client_tty}"]).await;
+    assert_eq!(clients.trim(), "", "the new session was attached somewhere");
+
+    engine
+        .apply(Action::RenameTarget { id: id.clone(), name: "renamed session".into() })
+        .await
+        .unwrap();
+    let name = tmux.run(&["display-message", "-p", "-t", &id, "#{session_name}"]).await;
+    assert_eq!(name.trim(), "renamed session");
+
+    // A second window, so killing one leaves the session standing.
+    tmux.run(&["new-window", "-d", "-t", &id]).await;
+    let windows = tmux.run(&["list-windows", "-t", &id, "-F", "#{window_id}"]).await;
+    let window = windows.lines().next().unwrap().to_string();
+    engine
+        .apply(Action::RenameTarget { id: window.clone(), name: "build logs".into() })
+        .await
+        .unwrap();
+    let wname = tmux.run(&["display-message", "-p", "-t", &window, "#{window_name}"]).await;
+    assert_eq!(wname.trim(), "build logs");
+
+    engine.apply(Action::KillTarget(window.clone())).await.unwrap();
+    let left = tmux.run(&["list-windows", "-t", &id, "-F", "#{window_id}"]).await;
+    assert!(!left.lines().any(|l| l == window), "the window is still there: {left}");
+    assert_eq!(left.lines().count(), 1, "only that window went: {left}");
+
+    engine.apply(Action::KillTarget(id.clone())).await.unwrap();
+    let sessions = tmux.run(&["list-sessions", "-F", "#{session_id}"]).await;
+    assert!(!sessions.lines().any(|l| l == id), "the session is still there: {sessions}");
+    assert!(sessions.lines().any(|l| l == engine.session.id), "the workspace went too");
+}
+
+#[tokio::test]
+async fn the_workspace_session_and_bad_targets_are_refused() {
+    let tmux = TestTmux::new("refuse");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    let own = engine.session.id.clone();
+    let count = || async { tmux.run(&["list-sessions", "-F", "#{session_id}"]).await };
+    let before = count().await;
+
+    // Killing it would end the workspace under the person using it.
+    let err = engine
+        .apply(Action::KillTarget(own.clone()))
+        .await
+        .expect_err("killing the workspace's own session should be refused");
+    assert!(err.to_string().contains("workspace"), "{err}");
+
+    // A name is not an id: tmux would resolve it by prefix, maybe to
+    // something nobody selected.
+    assert!(engine.apply(Action::KillTarget("tile".into())).await.is_err());
+    assert!(engine
+        .apply(Action::RenameTarget { id: "tile".into(), name: "x".into() })
+        .await
+        .is_err());
+    // A name tmux cannot hold is refused before tmux sees it, and a blank one
+    // creates nothing.
+    assert!(engine.apply(Action::NewSession("two\nlines".into())).await.is_err());
+    engine.apply(Action::NewSession("   ".into())).await.unwrap();
+
+    let after = count().await;
+    assert_eq!(after, before, "a session was created or killed");
+    assert!(after.lines().any(|l| l == own), "the workspace session is gone: {after}");
+}
+
 #[tokio::test]
 async fn a_window_added_with_plain_tmux_is_adopted_rather_than_hidden() {
     let tmux = TestTmux::new("adopt");

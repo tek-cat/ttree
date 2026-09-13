@@ -456,6 +456,44 @@ fn tab_shows_the_server_and_enter_imports_a_window_from_it() {
 }
 
 #[test]
+fn a_second_instance_opens_with_the_first_ones_sidebar_and_then_keeps_its_own() {
+    let tmux = TestTmux::new("followside");
+    let mut first = TileProcess::spawn(&tmux, "shared", 110, 30, &["--fresh"]);
+    assert!(first.wait_for("NORMAL", Duration::from_secs(20)), "{}", first.contents());
+    first.send(TAB);
+    assert!(
+        first.wait_until(Duration::from_secs(10), |s| s.starts_with(" Sessions")),
+        "{}",
+        first.contents()
+    );
+
+    let mut second = TileProcess::spawn(&tmux, "shared", 100, 26, &[]);
+    assert!(second.wait_for("NORMAL", Duration::from_secs(20)), "{}", second.contents());
+    assert!(
+        second.wait_until(Duration::from_secs(15), |s| s.starts_with(" Sessions")),
+        "the follower did not open on the authority's view:\n{}",
+        second.contents()
+    );
+
+    // Swapping the follower's view is its own business.
+    second.send(TAB);
+    assert!(
+        second.wait_until(Duration::from_secs(10), |s| s.starts_with(" Workspace")),
+        "{}",
+        second.contents()
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        second.contents().starts_with(" Workspace"),
+        "a later snapshot put the authority's view back:\n{}",
+        second.contents()
+    );
+    assert!(first.contents().starts_with(" Sessions"), "{}", first.contents());
+    second.quit();
+    first.quit();
+}
+
+#[test]
 fn a_second_instance_follows_the_first_at_its_own_size() {
     let tmux = TestTmux::new("follow");
     let mut first = TileProcess::spawn(&tmux, "shared", 120, 34, &["--fresh"]);
@@ -835,6 +873,81 @@ fn clicking_a_sidebar_row_focuses_that_pane() {
         tile.contents().lines().find(|l| l.contains("VIA-SIDEBAR")).unwrap_or_default().to_string();
     let column = line.find("VIA-SIDEBAR").unwrap_or(999);
     assert!((SIDEBAR as usize..64).contains(&column), "focused the wrong pane: {line:?}");
+    tile.quit();
+}
+
+/// The sidebar's own columns of the screen, without the divider.
+fn sidebar_of(contents: &str) -> String {
+    contents
+        .lines()
+        .map(|l| l.chars().take(SIDEBAR as usize - 1).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn slash_narrows_the_sidebar_as_you_type_and_esc_brings_it_back() {
+    let tmux = TestTmux::new("filter");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    // Two more sessions on this private server, so the sessions view has
+    // something to narrow.
+    tmux.tmux(&["new-session", "-d", "-s", "zebra"]);
+    tmux.tmux(&["new-session", "-d", "-s", "otter"]);
+    tile.send(TAB);
+    assert!(
+        tile.wait_until(Duration::from_secs(20), |s| {
+            let side = sidebar_of(s);
+            side.contains("zebra") && side.contains("otter") && side.contains("e2e")
+        }),
+        "{}",
+        tile.contents()
+    );
+
+    tile.send(b"/zeb");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" /zeb")
+                && side.contains("zebra")
+                && !side.contains("otter")
+                && !side.contains("e2e")
+        }),
+        "the filter did not narrow the sidebar:\n{}",
+        tile.contents()
+    );
+
+    // Esc takes it off and every session is back.
+    tile.send(b"\x1b");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" Sessions") && side.contains("otter") && side.contains("e2e")
+        }),
+        "{}",
+        tile.contents()
+    );
+    tile.quit();
+}
+
+#[test]
+fn the_wheel_over_the_workspace_sidebar_moves_the_selection() {
+    let (_tmux, mut tile) = two_panes("wheelside");
+    // The new pane on the right is selected. Rows: title, the root container,
+    // then the two panes on rows 2 and 3. One notch up, over the tree, selects
+    // the left pane, as the wheel moves ttree's own sidebar selection.
+    tile.send(&sgr(64, 5, 3, true));
+    std::thread::sleep(Duration::from_millis(250));
+    tile.type_in_pane(b"printf 'VIA-THE-WHEEL\\n'");
+    assert!(tile.wait_for("VIA-THE-WHEEL", Duration::from_secs(20)), "{}", tile.contents());
+    let line = tile
+        .contents()
+        .lines()
+        .find(|l| l.contains("VIA-THE-WHEEL"))
+        .unwrap_or_default()
+        .to_string();
+    let column = line.find("VIA-THE-WHEEL").unwrap_or(999);
+    assert!((SIDEBAR as usize..64).contains(&column), "the wheel did not move left: {line:?}");
     tile.quit();
 }
 

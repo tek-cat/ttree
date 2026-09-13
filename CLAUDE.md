@@ -89,8 +89,9 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`tmux_layout.rs`** - parses tmux's `#{window_layout}` string (`{}` side by
   side, `[]` stacked, trailing number = numeric pane id, not index), which
   `Tree::graft` turns into containers when a split window is unpacked.
-- **`sidebar.rs`** - the left pane's two views (workspace container tree, and
-  the server's sessions for importing), as pure row builders.
+- **`sidebar.rs`** - the left pane's three views (workspace container tree,
+  the server's sessions for importing, and the saved snapshots), and the `/`
+  filter over them, as pure row builders.
 - **`app.rs`** - terminal setup and the event loop, with input handling written
   once for both roles.
 - **`ipc.rs`** - ttree-tile's own Unix socket: the first instance for a session
@@ -266,6 +267,50 @@ directly by tests.
   in the active color) with its panes unfocused, and the selection reaches
   followers inside the tree snapshot. `a`/`d` are normal-mode only: inside a
   pane those keys, and Alt+d, are the program's.
+- **One filter rule for every sidebar view.** `/` narrows the rows with
+  `fuzzy-matcher`, as ttree's filter does, and a matching row keeps every row
+  above it with a smaller depth, which is its containers or its session in any
+  view. Rows are filtered inside `sidebar_rows`, so drawing, clicks, the cursor
+  and scrolling agree. Each edit moves the selection to the first row that
+  matches the query itself (a pane before a container in the workspace view)
+  unless the selected row still matches, so nothing acts on a hidden row.
+  While typing, letters are the query; `Enter` stops typing and then does what
+  `Enter` does in that view, and `Esc` clears the filter before it means
+  anything else. The filter is not persisted, and a view change drops it.
+  The wheel over the sidebar moves its selection in every view, as ttree's
+  does; in the workspace view the highlight is `Tree::focused`, so a notch
+  asks for `FocusNode` on the next row, and nothing at either end.
+- **The sidebar's state lives in `sidebar::Prefs`.** Shown, width, view,
+  folded sessions (`collapsed`, a `BTreeSet` of session ids so an unchanged
+  sidebar writes the same file) and the sessions view's cursor (`browse`) are
+  saved in the layout file, every new field with a serde default so older
+  files load. One live cursor (`UiState::browse`) serves the sessions and
+  snapshots views; `remember_browse` copies it into the prefs only in the
+  sessions view, since the snapshots list is re-read on every open. A
+  follower has no layout file to read them from, so every tree snapshot
+  carries the authority's prefs and a follower adopts only the first one's
+  (`ClientWs::got_prefs`); later snapshots keep sending them and are ignored
+  for it, so a follower's own changes stick.
+- **Sessions are managed through ttree-core's guarded actions.** The sessions
+  view's `n`, `r` and `x` become `Action::NewSession`, `RenameTarget` and
+  `KillTarget`, so a follower forwards them and only the authority runs tmux.
+  The engine calls `ttree_core::actions::Actions::*_on` with its own
+  `TmuxSocket` (the plain forms run bare `tmux`, which is the default server,
+  not necessarily this one), so every target is a checked `$id` or `@id` and
+  never a name tmux would resolve by prefix. Killing the workspace's own
+  session is refused in the view with a note and again in the engine.
+- **Attaching hands the terminal over and takes it back.** `A` only records
+  the session in `UiState::attach`; the loop, which owns the terminal, does the
+  rest. Inside tmux on the same server (`own_pane` is set) it runs
+  `switch-client`, as ttree does, and touches nothing. Otherwise `hand_over`
+  pauses input, restores the terminal, runs `tmux attach-session` with `TMUX`
+  unset, then re-enters the terminal, clears ratatui's buffer and resumes input,
+  whether tmux attached or failed. The input thread waits with `event::poll`
+  (100 ms) instead of blocking in `event::read`, because a blocked read cannot
+  be called off and would take keystrokes meant for tmux; `InputGate::pause`
+  returns only once the reader has parked. The workspace's own session is
+  refused. tmux options are untouched by attaching, so nothing needs restoring
+  on the way back.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

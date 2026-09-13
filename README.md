@@ -77,11 +77,20 @@ ttree-tile --import @4            # pull an existing window in, still running
   swaps it for every session and window on the tmux server, where `Enter` pulls
   the selected window in with its process still running. The window ttree-tile
   itself is running in is refused, since tiling it would draw ttree-tile inside
-  itself. `t` shows or hides it;
+  itself. The sessions view also manages sessions with ttree's keys: `n`
+  creates one (detached), `r` renames the session or window under the cursor,
+  `x` kills it after naming what will die, and `A` attaches the session in
+  this terminal, coming back to ttree-tile when you detach (inside tmux on the
+  same server it switches your client instead, as ttree does). ttree-tile's
+  own session can be neither killed nor attached from there. `/` filters whichever view is showing as you type, keeping the
+  containers or session above anything that matches; the selection follows
+  the match, `Enter` acts on it as usual, and `Esc` clears the filter.
+  `t` shows or hides it;
   `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
   stacks indent their title rows by nesting level.
-- Mouse: click to focus, click a tab or a sidebar row, scroll over any header
-  to scroll the focused pane, drag a border to resize,
+- Mouse: click to focus, click a tab or a sidebar row, scroll over the sidebar
+  to move its selection (in the workspace view that moves pane focus), scroll
+  over any header to scroll the focused pane, drag a border to resize,
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane belongs to the program
   running there when it asked for the mouse; otherwise it selects text, as tmux
@@ -97,7 +106,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   `Enter`, or a key sent to the pane returns to the live screen. A second
   instance following the workspace stays on the live screen: history is read
   through the one tmux connection the first instance holds.
-- The arrangement and the sidebar's state are saved automatically to
+- The arrangement and the sidebar's state (shown or hidden, width, view, which
+  sessions are folded and where the sessions view's cursor was) are saved
+  automatically to
   `~/.config/ttree/tile-layout-<session>.toml`, so quitting and starting again
   reattaches to every window still running, and anything someone else added
   to the session is picked up. Nothing is started by it: a pane whose window is
@@ -131,7 +142,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   rules file is ignored if other users can write to it, and snapshots are
   written readable by you only, since command lines can hold secrets.
 - Start it a second time in another terminal and it follows the first, rendering
-  the same tree at its own size rather than fighting over window sizes.
+  the same tree at its own size rather than fighting over window sizes. It opens
+  with the first one's sidebar (view, width, folds and cursor), and from then on
+  its sidebar is its own.
 - **Convert an existing session** with `ttree-tile --session <name> --unpack`.
   Every window is adopted in place, and any window you split into tmux panes is
   unpacked: each pane moves into a window of its own with `break-pane`, keeping

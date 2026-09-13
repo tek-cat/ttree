@@ -37,12 +37,34 @@ pub struct Prompt {
 
 /// What the renderer needs to draw the left pane.
 pub struct SidebarCtx<'a> {
-    pub prefs: sidebar::Prefs,
+    pub prefs: &'a sidebar::Prefs,
     pub rows: &'a [sidebar::Row],
     /// Index into `rows` of the highlighted row.
     pub selected: Option<usize>,
     /// First row drawn, so the highlight stays on screen in a long tree.
     pub offset: usize,
+    /// The filter narrowing the rows, if one is on.
+    pub filter: Option<&'a str>,
+    /// Keys are still going into the filter.
+    pub filter_typing: bool,
+}
+
+/// The sidebar's title row: the view's name, or the filter while one is on.
+///
+/// The filter sits where the title was rather than in the bar, so it is right
+/// above the rows it is narrowing, and an applied one says how to take it off:
+/// otherwise rows that are missing look like rows that are gone.
+pub fn sidebar_title(view: View, filter: Option<&str>, typing: bool) -> String {
+    match filter {
+        Some(query) if typing => format!(" /{query}█"),
+        Some(query) => format!(" /{query}  Esc clears"),
+        None => match view {
+            View::Workspace => " Workspace ",
+            View::Sessions => " Sessions ",
+            View::Snapshots => " Snapshots ",
+        }
+        .to_string(),
+    }
 }
 
 pub struct RenderCtx<'a> {
@@ -115,7 +137,7 @@ pub fn sidebar_rows_area(sidebar: Rect) -> Rect {
 
 pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
     let full = frame.area();
-    let layout = areas(full, &ctx.sidebar.prefs);
+    let layout = areas(full, ctx.sidebar.prefs);
     let body = layout.body;
 
     if let Some(rect) = layout.sidebar {
@@ -494,14 +516,19 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
     frame.render_widget(Paragraph::new("").style(bar_style), bar);
 
     let p = ctx.prefix_label;
+    let typing = ctx.sidebar.filter_typing;
     let hints = match (ctx.mode, ctx.sidebar.prefs.view, ctx.sidebar.prefs.visible) {
+        (Mode::Normal, _, true) if typing => {
+            "type to filter  Enter act on the selection  Esc clear".to_string()
+        }
         (Mode::Normal, View::Sessions, true) => {
-            "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string()
+            "j/k select  Enter import  h/l fold  n new  r rename  x kill  A attach  / filter  Tab workspace  ? help  q quit"
+                .to_string()
         }
         (Mode::Normal, View::Snapshots, true) => {
-            "j/k select  Enter restore  x delete  Esc back  ? help  q quit".to_string()
+            "j/k select  Enter restore  x delete  / filter  Esc back  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  / filter  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
@@ -557,14 +584,11 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
         frame.buffer_mut()[(divider.x, y)].set_symbol("█").set_style(bar);
     }
 
-    let title = match ctx.sidebar.prefs.view {
-        View::Workspace => " Workspace ",
-        View::Sessions => " Sessions ",
-        View::Snapshots => " Snapshots ",
-    };
+    let title =
+        sidebar_title(ctx.sidebar.prefs.view, ctx.sidebar.filter, ctx.sidebar.filter_typing);
     let inner_width = rect.width.saturating_sub(1);
     frame.render_widget(
-        Paragraph::new(truncate(title, inner_width as usize))
+        Paragraph::new(truncate(&title, inner_width as usize))
             .style(Style::default().fg(theme.active).add_modifier(Modifier::BOLD)),
         Rect::new(rect.x, rect.y, inner_width, 1),
     );
@@ -818,7 +842,14 @@ mod tests {
                     prompt: None,
                     followers: 0,
                     session: "ttree-tile",
-                    sidebar: SidebarCtx { prefs, rows, selected, offset: 0 },
+                    sidebar: SidebarCtx {
+                        prefs: &prefs,
+                        rows,
+                        selected,
+                        offset: 0,
+                        filter: None,
+                        filter_typing: false,
+                    },
                     prefix_label: "C-b",
                     confirm,
                     selection: h.selection,
@@ -840,7 +871,7 @@ mod tests {
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"abc\x1b[2D");
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%2", b"typed\x1b[3D");
         let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
-        let frame = |mode| render_to(&h, area, mode, None, false, hidden, &[], None, None);
+        let frame = |mode| render_to(&h, area, mode, None, false, hidden.clone(), &[], None, None);
         let reversed = |t: &Terminal<TestBackend>, x, y| {
             t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED)
         };
@@ -880,7 +911,7 @@ mod tests {
         // The body starts under the tab strip: its corners are the shown pane's.
         let (top_left, bottom_right, title, hidden_tab) = ((0, 1), (79, 22), (2, 1), (1, 0));
 
-        let pane = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let pane = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&pane, top_left.0, top_left.1);
         assert_eq!(corner.symbol(), "┌");
         assert_eq!(corner.fg, theme.active);
@@ -890,7 +921,7 @@ mod tests {
         assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).fg, theme.bar_fg);
 
         h.tree.focus(h.tree.root);
-        let group = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let group = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&group, top_left.0, top_left.1);
         assert_eq!(corner.symbol(), "┌");
         assert_eq!(corner.fg, theme.active, "the outline is in the active color");
@@ -905,7 +936,7 @@ mod tests {
         // In a split, only the outside edge is outlined, not the border between.
         let (mut h, a, _b) = harness();
         h.tree.focus(h.tree.root);
-        let split = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let split = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let rects = h.tree.layout(body_area(area, &hidden));
         let inner_edge = rects[a].x + rects[a].width - 1;
         assert_eq!(cell(&split, 0, 5).fg, theme.active);
@@ -967,7 +998,7 @@ mod tests {
         let rects = h.tree.layout(body_area(area, &hidden));
         let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
         h.selection = Some(crate::copy::Selection { id: a, anchor: (6, 0), head: (1, 1) });
-        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let reversed =
             |x: u16, y: u16| t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED);
         assert!(!reversed(left.x + 5, left.y), "before the start");
@@ -1109,7 +1140,7 @@ mod tests {
         rows: &[sidebar::Row],
         sel: Option<usize>,
     ) -> String {
-        let prefs = sidebar::Prefs { visible: true, width: 26, view };
+        let prefs = sidebar::Prefs { visible: true, width: 26, view, ..sidebar::Prefs::default() };
         draw_with(h, Rect::new(0, 0, 100, 24), Mode::Normal, None, false, prefs, rows, sel, None)
     }
 
@@ -1149,6 +1180,19 @@ mod tests {
         assert!(!out.contains("@9 agent ●"), "an untiled window is not marked: {out}");
         // The bar explains what the keys mean in this view.
         assert!(out.lines().last().unwrap().contains("Enter import"));
+    }
+
+    #[test]
+    fn a_filter_takes_the_place_of_the_sidebar_title() {
+        use sidebar::View;
+        assert_eq!(sidebar_title(View::Sessions, None, false), " Sessions ");
+        // While typing, a cursor shows where the next letter goes, as in
+        // ttree's own filter line.
+        assert_eq!(sidebar_title(View::Sessions, Some("bui"), true), " /bui█");
+        assert_eq!(sidebar_title(View::Workspace, Some(""), true), " /█");
+        // Applied and no longer typing: still plainly on, so missing rows
+        // are explained.
+        assert_eq!(sidebar_title(View::Snapshots, Some("old"), false), " /old  Esc clears");
     }
 
     #[test]

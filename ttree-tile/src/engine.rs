@@ -84,6 +84,16 @@ pub enum Action {
     RestoreSnapshot(String),
     /// Remove a saved snapshot.
     DeleteSnapshot(String),
+    /// Create a detached tmux session with this name, from the sessions view.
+    NewSession(String),
+    /// Rename a tmux session or window, by id, from the sessions view.
+    RenameTarget {
+        id: String,
+        name: String,
+    },
+    /// Kill a tmux session or window, by id, from the sessions view. The
+    /// workspace's own session is refused.
+    KillTarget(String),
     /// Name a pane by renaming its tmux window. An empty name hands naming
     /// back to tmux, which then follows the running command again.
     Rename {
@@ -257,7 +267,7 @@ impl Engine {
             area,
             status: Status::Live,
             layout_file,
-            sidebar: saved.as_ref().map(|s| s.sidebar).unwrap_or_default(),
+            sidebar: saved.as_ref().map(|s| s.sidebar.clone()).unwrap_or_default(),
             layout_unsaved: None,
             retry_at: None,
             message: None,
@@ -486,6 +496,55 @@ impl Engine {
                         Ok(()) => self.note(format!("deleted snapshot {name}")),
                         Err(e) => self.note(format!("could not delete snapshot {name}: {e}")),
                     }
+                }
+            }
+            Action::NewSession(name) => {
+                // An empty prompt is a change of mind, not a session.
+                let name = name.trim();
+                if name.is_empty() {
+                    return Ok(());
+                }
+                // Through ttree-core's guarded calls, on this workspace's own
+                // server, as ttree's `n` makes one: detached, so nothing moves.
+                let id = ttree_core::actions::Actions::new_session_on(&self.socket, name).await?;
+                self.note(format!("created session {name} ({id})"));
+            }
+            Action::RenameTarget { id, name } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Ok(());
+                }
+                // The sigil is what tells tmux the kind, and the guarded calls
+                // refuse anything that is not a real id of that kind.
+                match id.chars().next() {
+                    Some('$') => {
+                        ttree_core::actions::Actions::rename_session_on(&self.socket, &id, name)
+                            .await?
+                    }
+                    Some('@') => {
+                        ttree_core::actions::Actions::rename_window_on(&self.socket, &id, name)
+                            .await?
+                    }
+                    _ => anyhow::bail!("not renaming {id:?}: not a session or window id"),
+                }
+            }
+            Action::KillTarget(id) => {
+                // The workspace's session holds every pane on screen: killing
+                // it would end ttree-tile under the person using it.
+                if id == self.session.id {
+                    anyhow::bail!(
+                        "not killing {}: it is this workspace's own session",
+                        self.session.name
+                    );
+                }
+                match id.chars().next() {
+                    Some('$') => {
+                        ttree_core::actions::Actions::kill_session_on(&self.socket, &id).await?
+                    }
+                    Some('@') => {
+                        ttree_core::actions::Actions::kill_window_on(&self.socket, &id).await?
+                    }
+                    _ => anyhow::bail!("not killing {id:?}: not a session or window id"),
                 }
             }
             Action::Import(window) => {
@@ -1084,7 +1143,8 @@ impl Engine {
                 self.capture_programs(id, info);
             }
         }
-        let snapshot = persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar);
+        let snapshot =
+            persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar.clone());
         match persist::save(&path, &snapshot) {
             Ok(()) => {
                 let n = self.tree.leaves().len();
@@ -1212,7 +1272,7 @@ impl Engine {
 
     pub fn save_layout_now(&mut self) {
         let Some(path) = self.layout_file.clone() else { return };
-        let saved = persist::to_saved(&self.tree, &self.session.name, self.sidebar);
+        let saved = persist::to_saved(&self.tree, &self.session.name, self.sidebar.clone());
         if let Err(e) = persist::save(&path, &saved) {
             self.note(format!("could not save the layout: {e}"));
         }
@@ -1220,9 +1280,9 @@ impl Engine {
     }
 
     /// Record the sidebar's state, saving it with the layout if it changed.
-    pub fn set_sidebar(&mut self, prefs: sidebar::Prefs) {
-        if prefs != self.sidebar {
-            self.sidebar = prefs;
+    pub fn set_sidebar(&mut self, prefs: &sidebar::Prefs) {
+        if *prefs != self.sidebar {
+            self.sidebar = prefs.clone();
             self.layout_unsaved = Some(Instant::now());
         }
     }
@@ -1289,6 +1349,9 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         | Action::SaveSnapshot(_)
         | Action::RestoreSnapshot(_)
         | Action::DeleteSnapshot(_)
+        | Action::NewSession(_)
+        | Action::RenameTarget { .. }
+        | Action::KillTarget(_)
         | Action::Rename { .. }
         | Action::Unpack
         | Action::UnpackAll

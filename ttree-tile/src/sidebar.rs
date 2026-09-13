@@ -12,11 +12,16 @@
 //! - **Snapshots**: the saved snapshots, newest first, opened with `R`. Its
 //!   cursor picks one, `Enter` restores it and `x` deletes it.
 //!
+//! `/` filters whichever view is shown, as ttree's `/` filters its tree: a
+//! row that matches keeps the rows it hangs from, so the tree stays a tree.
+//!
 //! Rows are built by pure functions from the tree and from one parsed tmux
 //! query, so everything here is unit tested without a terminal.
 
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::tree::{NodeId, Tree};
 
@@ -41,7 +46,7 @@ pub enum View {
 }
 
 /// What persists about the sidebar, in the layout file beside the tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     #[serde(default = "yes")]
     pub visible: bool,
@@ -49,6 +54,15 @@ pub struct Prefs {
     pub width: u16,
     #[serde(default)]
     pub view: View,
+    /// Sessions folded in the sessions view, by session id, the way ttree
+    /// remembers its expanded rows. A sorted set, so saving a sidebar that
+    /// has not changed writes the same file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed: BTreeSet<String>,
+    /// The sessions view's cursor, by row id. Only that view's: the snapshots
+    /// list is read from disk again every time it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browse: Option<String>,
 }
 
 fn yes() -> bool {
@@ -61,7 +75,13 @@ fn default_width() -> u16 {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { visible: true, width: DEFAULT_WIDTH, view: View::Workspace }
+        Prefs {
+            visible: true,
+            width: DEFAULT_WIDTH,
+            view: View::Workspace,
+            collapsed: BTreeSet::new(),
+            browse: None,
+        }
     }
 }
 
@@ -243,6 +263,17 @@ pub fn parse_server(text: &str) -> Vec<Session> {
     sessions
 }
 
+/// The session a sessions-view row belongs to, with the window when the row is
+/// one. Grouped sessions list a window under each; the first one wins.
+pub fn locate<'a>(sessions: &'a [Session], id: &str) -> Option<(&'a Session, Option<&'a Window>)> {
+    sessions.iter().find_map(|s| {
+        if s.id == id {
+            return Some((s, None));
+        }
+        s.windows.iter().find(|w| w.id == id).map(|w| (s, Some(w)))
+    })
+}
+
 /// The window holding `pane`, if any window on the server does.
 pub fn window_holding<'a>(sessions: &'a [Session], pane: &str) -> Option<&'a Window> {
     sessions.iter().flat_map(|s| &s.windows).find(|w| w.panes.iter().any(|p| p == pane))
@@ -257,7 +288,7 @@ pub fn session_rows(
     sessions: &[Session],
     own_session: &str,
     tiled: &HashSet<String>,
-    collapsed: &HashSet<String>,
+    collapsed: &BTreeSet<String>,
 ) -> Vec<Row> {
     let mut ordered: Vec<&Session> = sessions.iter().collect();
     ordered.sort_by_key(|s| s.id != own_session && s.name != own_session);
@@ -318,6 +349,42 @@ fn ago(then: std::time::SystemTime, now: std::time::SystemTime) -> String {
         3600..=86_399 => format!("{}h ago", secs / 3600),
         _ => format!("{}d ago", secs / 86_400),
     }
+}
+
+/// Narrow rows to the ones whose label fuzzy-matches `query`, as ttree's own
+/// filter does, keeping every row above a match that it hangs from.
+///
+/// A pane or window that matches means little on its own, so its containers
+/// or session stay too and the tree stays a tree. Rows come parents first
+/// with a depth each, which is all it takes to know what hangs from what, so
+/// one rule serves all three views. An empty query keeps everything.
+pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
+    if query.is_empty() {
+        return rows;
+    }
+    let matcher = SkimMatcherV2::default();
+    let mut keep = vec![false; rows.len()];
+    // The rows the current one hangs from, outermost first.
+    let mut above: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        while above.last().is_some_and(|&a| rows[a].depth >= row.depth) {
+            above.pop();
+        }
+        if matcher.fuzzy_match(&row.label, query).is_some() {
+            keep[i] = true;
+            for &a in &above {
+                keep[a] = true;
+            }
+        }
+        above.push(i);
+    }
+    rows.into_iter().zip(keep).filter_map(|(row, kept)| kept.then_some(row)).collect()
+}
+
+/// Whether a row matches the query itself, as opposed to being kept only
+/// because something under it does.
+pub fn matches(row: &Row, query: &str) -> bool {
+    query.is_empty() || SkimMatcherV2::default().fuzzy_match(&row.label, query).is_some()
 }
 
 /// Move a cursor kept by id through a list of rows, clamped at both ends.
@@ -442,6 +509,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sessions_row_is_found_in_its_session() {
+        let sessions = parse_server(&server_text());
+        let (session, window) = locate(&sessions, "$1").unwrap();
+        assert_eq!((session.name.as_str(), window), ("kairos", None));
+        let (session, window) = locate(&sessions, "@4").unwrap();
+        assert_eq!(session.name, "kairos");
+        assert_eq!(window.map(|w| w.name.as_str()), Some("agent"));
+        assert!(locate(&sessions, "@99").is_none());
+    }
+
+    #[test]
     fn the_query_is_one_tmux_invocation_with_two_commands() {
         let args = server_query_args();
         assert_eq!(args.iter().filter(|a| *a == ";").count(), 1);
@@ -453,7 +531,7 @@ mod tests {
     fn the_sessions_view_puts_the_workspace_first_and_marks_tiled_windows() {
         let sessions = parse_server(&server_text());
         let tiled: HashSet<String> = ["@1".to_string(), "@2".to_string()].into();
-        let rows = session_rows(&sessions, "ttree-tile", &tiled, &HashSet::new());
+        let rows = session_rows(&sessions, "ttree-tile", &tiled, &BTreeSet::new());
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -479,7 +557,7 @@ mod tests {
     #[test]
     fn a_collapsed_session_hides_its_windows() {
         let sessions = parse_server(&server_text());
-        let collapsed: HashSet<String> = ["$1".to_string()].into();
+        let collapsed: BTreeSet<String> = ["$1".to_string()].into();
         let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &collapsed);
         let kairos = rows.iter().position(|r| r.label == "kairos").unwrap();
         assert!(!rows[kairos].expanded);
@@ -489,7 +567,7 @@ mod tests {
     #[test]
     fn the_cursor_moves_by_id_and_stops_at_the_ends() {
         let sessions = parse_server(&server_text());
-        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &HashSet::new());
+        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &BTreeSet::new());
         let first = step(&rows, None, 1).unwrap();
         assert_eq!(first, "$0", "no selection starts at the top");
         let next = step(&rows, Some("$0"), 1).unwrap();
@@ -499,6 +577,53 @@ mod tests {
         // A selection whose row vanished lands somewhere real.
         assert_eq!(step(&rows, Some("@99"), 1).unwrap(), "$0");
         assert_eq!(step(&[], Some("@1"), 1), None);
+    }
+
+    fn labels(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_filter_keeps_matches_and_the_containers_they_hang_from() {
+        let (t, _a, _b, _c) = sample_tree();
+        let rows = filter_rows(workspace_rows(&t), "carg");
+        // The pane alone would not say where it is, so its groups stay.
+        assert_eq!(labels(&rows), vec!["splith (2)", "tabbed (2)", "cargo"]);
+        // A container can match on its own, without dragging its panes in.
+        let rows = filter_rows(workspace_rows(&t), "tabbed");
+        assert_eq!(labels(&rows), vec!["splith (2)", "tabbed (2)"]);
+    }
+
+    #[test]
+    fn a_filter_keeps_a_window_under_its_session() {
+        let sessions = parse_server(&server_text());
+        let all = session_rows(&sessions, "ttree-tile", &HashSet::new(), &BTreeSet::new());
+        let rows = filter_rows(all.clone(), "agent");
+        assert_eq!(labels(&rows), vec!["kairos", "@4 agent"]);
+        // The session is there for context; only the window is a match.
+        assert!(!matches(&rows[0], "agent") && matches(&rows[1], "agent"));
+        // A session matching by name keeps only itself; its windows did not match.
+        let rows = filter_rows(all.clone(), "cswap");
+        assert_eq!(labels(&rows), vec!["cswap"]);
+        // Fuzzy, as ttree's is: letters in order, not a substring.
+        let rows = filter_rows(all.clone(), "agnt");
+        assert_eq!(labels(&rows), vec!["kairos", "@4 agent"]);
+        // Nothing typed yet hides nothing, and nothing matching hides everything.
+        assert_eq!(filter_rows(all.clone(), ""), all);
+        assert!(filter_rows(all, "zzzz").is_empty());
+    }
+
+    #[test]
+    fn a_filter_narrows_a_flat_list_too() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let snaps: Vec<_> = ["work", "old", "weekend"]
+            .into_iter()
+            .map(|name| crate::persist::SnapshotInfo { name: name.into(), panes: 2, saved: now })
+            .collect();
+        let rows = filter_rows(snapshot_rows(&snaps, now), "wk");
+        let names: Vec<&str> = rows.iter().map(|r| r.label.split("  ").next().unwrap()).collect();
+        assert_eq!(names, vec!["work", "weekend"]);
     }
 
     #[test]
@@ -566,7 +691,7 @@ mod tests {
 
     #[test]
     fn nudging_a_hidden_sidebar_brings_it_back_unchanged() {
-        let mut p = Prefs { visible: false, width: 40, view: View::Workspace };
+        let mut p = Prefs { visible: false, width: 40, ..Prefs::default() };
         p.nudge(STEP as i16, 120);
         assert!(p.visible);
         assert_eq!(p.width, 40);
@@ -579,10 +704,10 @@ mod tests {
         assert_eq!(p.view, View::Workspace);
         assert_eq!(p.clamped_width(200), DEFAULT_WIDTH);
         // A width saved on a big screen does not swallow a small one.
-        let wide = Prefs { width: 150, ..p };
+        let wide = Prefs { width: 150, ..p.clone() };
         assert_eq!(wide.clamped_width(100), 80);
         // Nor does a tiny saved width become unreadable.
-        let thin = Prefs { width: 2, ..p };
+        let thin = Prefs { width: 2, ..p.clone() };
         assert_eq!(thin.clamped_width(100), MIN_WIDTH);
         // On a terminal narrower than the minimum, it simply fits.
         assert_eq!(p.clamped_width(8), 8);
@@ -595,13 +720,26 @@ mod tests {
             #[serde(default)]
             sidebar: Prefs,
         }
-        let text = toml::to_string(&Holder {
-            sidebar: Prefs { visible: false, width: 40, view: View::Sessions },
-        })
-        .unwrap();
+        let prefs = Prefs {
+            visible: false,
+            width: 40,
+            view: View::Sessions,
+            collapsed: ["$4".to_string(), "$1".to_string()].into(),
+            browse: Some("@7".into()),
+        };
+        let text = toml::to_string(&Holder { sidebar: prefs.clone() }).unwrap();
         let back: Holder = toml::from_str(&text).unwrap();
-        assert_eq!(back.sidebar, Prefs { visible: false, width: 40, view: View::Sessions });
+        assert_eq!(back.sidebar, prefs);
+        assert!(text.contains(r#"collapsed = ["$1", "$4"]"#), "in a stable order: {text}");
         let old: Holder = toml::from_str("").unwrap();
         assert_eq!(old.sidebar, Prefs::default());
+        // A sidebar table from before folds and the cursor were kept.
+        let older: Holder =
+            toml::from_str("[sidebar]\nvisible = false\nwidth = 33\nview = \"sessions\"\n")
+                .unwrap();
+        assert_eq!(
+            older.sidebar,
+            Prefs { visible: false, width: 33, view: View::Sessions, ..Prefs::default() }
+        );
     }
 }
