@@ -93,6 +93,12 @@ pub const RESIZE_STEP: f32 = 0.03;
 pub fn resolve(mode: Mode, key: &KeyEvent) -> Command {
     match mode {
         Mode::Normal => {
+            // Paging belongs to whatever is running in the pane (a pager, an
+            // editor, a scrollback), and no command wants these keys, so they
+            // go through without having to enter the pane first.
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                return Command::Forward;
+            }
             // Ctrl+C quits, as it does in ttree's tree: in normal mode it is not
             // going to a pane, so it cannot mean anything else.
             if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -245,6 +251,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("h/j/k/l", "focus left / down / up / right"),
     ("H/J/K/L", "move the pane"),
     ("Enter", "type into the focused pane"),
+    ("PgUp / PgDn", "sent straight to the focused pane"),
     ("% / \"", "new pane beside / below (also b / v)"),
     ("w / s / e", "tabbed / stacked / toggle split orientation"),
     ("r", "resize mode: h/j/k/l move the pane's border that way, Esc leaves"),
@@ -473,6 +480,16 @@ mod tests {
         assert_eq!(toggle_split(Layout::SplitV), Layout::SplitH);
         assert_eq!(toggle_split(Layout::Tabbed), Layout::SplitH);
         assert_eq!(toggle_split(Layout::Stacked), Layout::SplitH);
+    }
+
+    #[test]
+    fn page_keys_reach_the_pane_from_normal_mode() {
+        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+            for mods in [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::CONTROL] {
+                let key = KeyEvent::new(code, mods);
+                assert_eq!(resolve(Mode::Normal, &key), Command::Forward, "{key:?}");
+            }
+        }
     }
 
     #[test]

@@ -51,7 +51,8 @@ ttree-tile --import @4            # pull an existing window in, still running
   proportions when another is added. `,` renames a pane (tmux's own binding):
   it renames the tmux window, so the name sticks and shows in plain tmux too,
   and an empty name goes back to automatic naming. Clicking the NORMAL /
-  INTERACT label in the bar switches modes.
+  INTERACT label in the bar switches modes. `PageUp` / `PageDown` go straight
+  to the focused pane, so a pager or editor can be paged without entering it.
 - **`Enter` goes into the focused pane**, where every key reaches the program
   running there. Your tmux prefix is reserved exactly as it is in ttree's
   preview: `prefix d` comes back out, `prefix <key>` runs a command, and

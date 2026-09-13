@@ -1211,3 +1211,22 @@ fn clicking_a_stack_title_shows_that_pane() {
     assert!(panes.lines().any(|l| l.contains("alpha") && !l.contains('┌')), "{panes}");
     tile.quit();
 }
+
+#[test]
+fn page_keys_reach_the_pane_from_normal_mode() {
+    let (_tmux, mut tile) = two_panes("pagekeys");
+    // `cat -v` echoes what arrives, escape sequences spelled out.
+    tile.type_in_pane(b"cat -v");
+    std::thread::sleep(Duration::from_millis(400));
+    tile.leave_pane();
+
+    tile.send(b"\x1b[5~");
+    tile.send(b"\x1b[6~");
+    assert!(
+        tile.wait_for("^[[5~^[[6~", Duration::from_secs(10)),
+        "PageUp and PageDown should reach the pane:\n{}",
+        tile.contents()
+    );
+    assert!(tile.contents().contains("NORMAL"), "paging must not leave normal mode");
+    tile.quit();
+}

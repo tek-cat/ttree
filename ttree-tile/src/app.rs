@@ -1938,6 +1938,21 @@ mod tests {
     }
 
     #[test]
+    fn page_keys_go_to_the_focused_pane_without_entering_it() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::PageUp);
+        press(&mut ws, &mut ui, KeyCode::PageDown);
+        assert_eq!(ui.mode, Mode::Normal, "paging must not switch modes");
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\x1b[5~".to_vec() },
+                Action::InputTo { node: b, bytes: b"\x1b[6~".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
     fn it_starts_in_normal_mode_where_keys_are_commands() {
         let (mut ws, mut ui, _a, _b) = two_panes();
         assert_eq!(ui.mode, Mode::Normal);
