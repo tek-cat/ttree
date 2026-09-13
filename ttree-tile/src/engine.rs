@@ -37,6 +37,10 @@ pub enum Action {
     /// Focus a specific node (a mouse click, or a client's request).
     FocusNode(NodeId),
     FocusDir(Direction),
+    /// Select the parent container of the selection (`a`).
+    FocusParent,
+    /// Select one level back down from a selected container (`d`).
+    FocusChild,
     MoveDir(Direction),
     /// Split the focused leaf and run `command` (or the shell) in the new one.
     Split {
@@ -276,8 +280,12 @@ impl Engine {
         if engine.tree.leaves().is_empty() {
             engine.spawn_first_leaf().await?;
         }
-        if engine.tree.focused_leaf().is_none() {
-            if let Some(first) = engine.tree.leaves().first().copied() {
+        // Start on a pane, never on a container: a fresh tree's focus is its
+        // root, which would otherwise be a selected workspace.
+        if !engine.tree.is_leaf(engine.tree.focused) {
+            if let Some(first) =
+                engine.tree.focused_leaf().or(engine.tree.leaves().first().copied())
+            {
                 engine.tree.focus(first);
             }
         }
@@ -375,24 +383,28 @@ impl Engine {
 
     /// The single mutation entry point.
     pub async fn apply(&mut self, action: Action) -> Result<()> {
+        if let Some(changed) = arrange(&mut self.tree, &action) {
+            if changed {
+                self.layout_unsaved = Some(Instant::now());
+            }
+            return Ok(());
+        }
         match action {
-            Action::FocusNode(id) => {
-                let target = self.tree.descend_focus(id).unwrap_or(id);
-                self.tree.focus(target);
-            }
-            Action::FocusDir(dir) => {
-                self.tree.focus_dir(dir);
-            }
-            Action::MoveDir(dir) => {
-                if let Some(focused) = self.tree.focused_leaf() {
-                    self.tree.move_node(focused, dir);
-                    self.layout_unsaved = Some(Instant::now());
-                }
-            }
+            Action::FocusNode(_)
+            | Action::FocusDir(_)
+            | Action::FocusParent
+            | Action::FocusChild
+            | Action::MoveDir(_)
+            | Action::Retype(_)
+            | Action::Resize { .. }
+            | Action::SetSplit { .. }
+            | Action::ReparentBeside { .. }
+            | Action::ReparentIntoGroup { .. } => {}
             Action::Split { layout, command } => {
-                let Some(target) = self.tree.focused_leaf().or(Some(self.tree.root)) else {
-                    return Ok(());
-                };
+                // Beside the selection, so a selected container gets the new
+                // pane next to the whole of it. An empty workspace's selection
+                // is its root, which just takes the pane.
+                let target = self.tree.focused;
                 let key = crate::restore::new_key();
                 let spawn: Vec<String> = command.iter().cloned().collect();
                 let (window, pane) = self.new_window(&spawn, None, &key).await?;
@@ -409,55 +421,20 @@ impl Engine {
                 }
                 self.layout_unsaved = Some(Instant::now());
             }
-            Action::Retype(layout) => {
-                if let Some(focused) = self.tree.focused_leaf() {
-                    self.tree.retype(focused, layout);
-                    self.layout_unsaved = Some(Instant::now());
-                }
-            }
-            Action::Close => {
-                if let Some(focused) = self.tree.focused_leaf() {
-                    self.close_node(focused);
-                }
-            }
+            // The whole selection, a container with every pane in it included.
+            Action::Close => self.close_node(self.tree.focused),
             Action::CloseNode(id) => self.close_node(id),
-            Action::Resize { dir, step } => {
-                if let Some(focused) = self.tree.focused_leaf() {
-                    self.tree.resize(focused, dir, step);
-                    self.layout_unsaved = Some(Instant::now());
-                }
-            }
-            Action::SetSplit { container, index, share } => {
-                self.tree.set_split(container, index, share);
-                self.layout_unsaved = Some(Instant::now());
-            }
-            Action::ReparentBeside { id, target, layout, after } => {
-                self.tree.reparent_beside(id, target, layout, after);
-                self.layout_unsaved = Some(Instant::now());
-            }
-            Action::ReparentIntoGroup { id, target, layout } => {
-                self.tree.reparent_into_group(id, target, layout);
-                self.layout_unsaved = Some(Instant::now());
-            }
             Action::Import(window) => {
                 let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
                 let info = tmux_tile::import_window(ctl, &self.session.id, &window).await?;
-                let target = self.tree.focused_leaf();
                 let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());
                 leaf.title = info.name.clone();
                 leaf.panes = info.panes;
                 let content = content_rect(self.area);
                 self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
-                match target {
-                    Some(t) => {
-                        self.tree.split(t, Layout::SplitH, leaf);
-                    }
-                    None => {
-                        let root = self.tree.root;
-                        let id = self.tree.push_leaf(root, leaf);
-                        self.tree.focus(id);
-                    }
-                }
+                // Beside the selection, as a split puts it; an empty workspace
+                // is its root, which takes the pane.
+                self.tree.split(self.tree.focused, Layout::SplitH, leaf);
                 self.layout_unsaved = Some(Instant::now());
             }
             Action::Rename { node, name } => {
@@ -495,7 +472,13 @@ impl Engine {
                 self.layout_unsaved = Some(Instant::now());
             }
             Action::Unpack => {
-                let Some(focused) = self.tree.focused_leaf() else { return Ok(()) };
+                // A tmux window belongs to a pane; a selected container has
+                // none of its own, and unpacking whichever pane is inside it
+                // would act on something nobody picked.
+                let focused = self.tree.focused;
+                if !self.tree.is_leaf(focused) {
+                    return Ok(());
+                }
                 match self.unpack(focused).await? {
                     0 => self.note("this pane is a single tmux pane; nothing to unpack".into()),
                     n => self.note(format!("unpacked {n} tmux panes into tiles")),
@@ -1017,6 +1000,54 @@ impl Engine {
         self.save_layout_now();
         self.session.restore_blocking(&self.socket);
     }
+}
+
+/// Apply an action that only rearranges the tree, returning whether the layout
+/// changed; `None` for the actions that need tmux.
+///
+/// Apart from [`Engine::apply`] so that what each action acts on is tested
+/// without a server. Layout commands act on the selection, which after `a` is a
+/// whole container; focus changes land on a pane, except `a` and `d`.
+pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
+    let changed = match action {
+        Action::FocusNode(id) => {
+            let target = tree.descend_focus(*id).unwrap_or(*id);
+            tree.focus(target);
+            false
+        }
+        Action::FocusDir(dir) => {
+            tree.focus_dir(*dir);
+            false
+        }
+        Action::FocusParent => {
+            tree.focus_parent();
+            false
+        }
+        Action::FocusChild => {
+            tree.focus_child();
+            false
+        }
+        Action::MoveDir(dir) => tree.move_node(tree.focused, *dir),
+        Action::Retype(layout) => tree.retype(tree.focused, *layout),
+        Action::Resize { dir, step } => tree.resize(tree.focused, *dir, *step),
+        Action::SetSplit { container, index, share } => tree.set_split(*container, *index, *share),
+        Action::ReparentBeside { id, target, layout, after } => {
+            tree.reparent_beside(*id, *target, *layout, *after)
+        }
+        Action::ReparentIntoGroup { id, target, layout } => {
+            tree.reparent_into_group(*id, *target, *layout)
+        }
+        Action::Split { .. }
+        | Action::Close
+        | Action::CloseNode(_)
+        | Action::Import(_)
+        | Action::Rename { .. }
+        | Action::Unpack
+        | Action::UnpackAll
+        | Action::Input(_)
+        | Action::InputTo { .. } => return None,
+    };
+    Some(changed)
 }
 
 /// Pump one control connection's notifications into the shared queue.

@@ -196,6 +196,8 @@ trait Workspace {
     fn session(&self) -> &str;
     fn status(&self) -> Status;
     fn message(&self) -> Option<String>;
+    /// Put a short line in this instance's bar.
+    fn note(&mut self, text: String);
 }
 
 struct ServerWs {
@@ -221,6 +223,9 @@ impl Workspace for ServerWs {
     }
     fn message(&self) -> Option<String> {
         self.engine.current_message().map(str::to_string)
+    }
+    fn note(&mut self, text: String) {
+        self.engine.note(text);
     }
 }
 
@@ -253,6 +258,9 @@ impl Workspace for ClientWs {
             Some((text, at)) if at.elapsed() < Duration::from_secs(4) => Some(text.clone()),
             _ => None,
         }
+    }
+    fn note(&mut self, text: String) {
+        self.note = Some((text, Instant::now()));
     }
 }
 
@@ -502,11 +510,15 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
 
     match command {
         Command::Do(action) => {
+            if action == Action::Unpack && container_selected(ws.tree()) {
+                ws.note("u unpacks a pane; d goes back down to one".into());
+                return;
+            }
             // A pane appearing gets an animation, which needs the rect it is
             // happening at before the tree changes.
             if let Action::Split { .. } = &action {
                 if let Some(rect) = focused_rect(ws, ui) {
-                    ui.fx.opened(ws.tree().focused_leaf().unwrap_or(ws.tree().root), rect);
+                    ui.fx.opened(ws.tree().focused, rect);
                 }
             }
             ws.request(action);
@@ -521,29 +533,45 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             }
         }
         Command::ToggleSplit => {
-            let current = ws
-                .tree()
-                .focused_leaf()
-                .and_then(|leaf| ws.tree().parent(leaf))
-                .and_then(|parent| ws.tree().container(parent))
+            let tree = ws.tree();
+            // A selected container flips itself; a pane flips the one it is in.
+            let container = if tree.is_leaf(tree.focused) {
+                tree.parent(tree.focused)
+            } else {
+                Some(tree.focused)
+            };
+            let current = container
+                .and_then(|c| tree.container(c))
                 .map(|c| c.layout)
                 .unwrap_or(Layout::SplitH);
             ws.request(Action::Retype(crate::keymap::toggle_split(current)));
         }
         Command::Close => {
-            let Some(id) = ws.tree().focused_leaf() else { return };
-            let Some(leaf) = ws.tree().leaf(id) else { return };
-            let name = if leaf.title.is_empty() { leaf.window.clone() } else { leaf.title.clone() };
-            ui.confirm = Some((
-                format!("Close {name}? This stops what is running in it."),
-                Action::CloseNode(id),
-            ));
+            let tree = ws.tree();
+            let id = tree.focused;
+            let question = match (tree.leaf(id), tree.container(id)) {
+                (Some(leaf), _) => {
+                    let name = if leaf.title.is_empty() {
+                        leaf.window.clone()
+                    } else {
+                        leaf.title.clone()
+                    };
+                    format!("Close {name}? This stops what is running in it.")
+                }
+                // Everything inside goes too, so the question says how much.
+                (None, Some(c)) => {
+                    let label = c.layout.label();
+                    match tree.subtree(id).into_iter().filter(|n| tree.is_leaf(*n)).count() {
+                        0 => return,
+                        1 => format!("Close {label} and its 1 pane? What runs in it stops."),
+                        n => format!("Close {label} and its {n} panes? What runs in them stops."),
+                    }
+                }
+                (None, None) => return,
+            };
+            ui.confirm = Some((question, Action::CloseNode(id)));
         }
-        Command::EnterInteractive => {
-            if ws.tree().focused_leaf().is_some() {
-                ui.mode = Mode::Interactive;
-            }
-        }
+        Command::EnterInteractive => enter_pane(ws, ui),
         Command::LeaveInteractive => ui.mode = Mode::Normal,
         Command::EnterResize => {
             ui.resize_from = if ui.mode == Mode::Resize { ui.resize_from } else { ui.mode };
@@ -561,6 +589,11 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         }
         Command::PromptRename => {
             let Some(node) = ws.tree().focused_leaf() else { return };
+            // A name belongs to a pane's tmux window, and a container has none.
+            if container_selected(ws.tree()) {
+                ws.note(", renames a pane; d goes back down to one".into());
+                return;
+            }
             // Starts from the current name, so a small fix is a small edit.
             let current = ws.tree().leaf(node).map(|l| l.title.clone()).unwrap_or_default();
             ui.prompt_for = PromptFor::Rename(node);
@@ -649,8 +682,24 @@ fn on_browse(
     }
 }
 
+/// Where the selection is on screen: a pane, or a whole selected container.
 fn focused_rect(ws: &dyn Workspace, ui: &UiState) -> Option<Rect> {
-    ws.tree().focused_leaf().and_then(|id| ui.rects.get(id).copied())
+    ui.rects.get(ws.tree().focused).copied()
+}
+
+/// Whether `a` has put the selection on a container rather than a pane.
+fn container_selected(tree: &Tree) -> bool {
+    tree.focused_leaf().is_some_and(|leaf| leaf != tree.focused)
+}
+
+/// Go into the focused pane. A selected container hands the selection back to
+/// that pane first, since it is the one the keys will reach.
+fn enter_pane(ws: &mut dyn Workspace, ui: &mut UiState) {
+    let Some(leaf) = ws.tree().focused_leaf() else { return };
+    if ws.tree().focused != leaf {
+        ws.request(Action::FocusNode(leaf));
+    }
+    ui.mode = Mode::Interactive;
 }
 
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
@@ -764,14 +813,13 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
 /// Clicking the mode label switches modes: from normal into the focused pane
 /// (as Enter does), from inside a pane back to normal (as `prefix d` does), and
 /// out of resize mode to wherever resizing started.
-fn toggle_mode(ws: &dyn Workspace, ui: &mut UiState) {
+fn toggle_mode(ws: &mut dyn Workspace, ui: &mut UiState) {
     ui.dirty = true;
-    ui.mode = match ui.mode {
-        Mode::Normal if ws.tree().focused_leaf().is_some() => Mode::Interactive,
-        Mode::Normal => Mode::Normal,
-        Mode::Interactive | Mode::Prefix => Mode::Normal,
-        Mode::Resize => ui.resize_from,
-    };
+    match ui.mode {
+        Mode::Normal => enter_pane(ws, ui),
+        Mode::Interactive | Mode::Prefix => ui.mode = Mode::Normal,
+        Mode::Resize => ui.mode = ui.resize_from,
+    }
 }
 
 /// The sidebar's share of the mouse: its divider first, then its rows.
@@ -1729,6 +1777,7 @@ mod tests {
         tree: Tree,
         terms: Arc<Terms>,
         asked: Vec<Action>,
+        notes: Vec<String>,
     }
 
     impl Workspace for TestWs {
@@ -1750,6 +1799,9 @@ mod tests {
         fn message(&self) -> Option<String> {
             None
         }
+        fn note(&mut self, text: String) {
+            self.notes.push(text);
+        }
     }
 
     /// Two panes side by side in a 100x30 terminal with the sidebar hidden, so
@@ -1769,7 +1821,7 @@ mod tests {
         let mut ui = UiState::new(Theme::default(), Prefix::default(), false, prefs);
         ui.place(Rect::new(0, 0, 100, 30));
         tree.layout_into(ui.areas.body, &mut ui.rects);
-        (TestWs { tree, terms, asked: Vec::new() }, ui, a, b)
+        (TestWs { tree, terms, asked: Vec::new(), notes: Vec::new() }, ui, a, b)
     }
 
     fn press(ws: &mut TestWs, ui: &mut UiState, code: KeyCode) {
@@ -2524,6 +2576,160 @@ mod tests {
             .map(|r| r.id())
             .collect();
         assert_eq!(tiled, vec!["@1", "@2"]);
+    }
+
+    // ---- a selected container ----
+
+    /// Apply what the input handling asked for to the test tree, the way the
+    /// engine does for every action that needs no tmux.
+    fn settle(ws: &mut TestWs, ui: &mut UiState) {
+        for action in std::mem::take(&mut ws.asked) {
+            crate::engine::arrange(&mut ws.tree, &action);
+        }
+        ui.rects.clear();
+        ws.tree.layout_into(ui.areas.body, &mut ui.rects);
+    }
+
+    /// `left | tabbed[right, third]`, focus on third, with the group selected.
+    fn group_selected() -> (TestWs, UiState, NodeId, NodeId, NodeId, NodeId) {
+        let (mut ws, mut ui, a, b) = two_panes();
+        let c =
+            ws.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("third")).unwrap();
+        ws.tree.retype(c, Layout::Tabbed);
+        let group = ws.tree.parent(c).unwrap();
+        press(&mut ws, &mut ui, KeyCode::Char('a'));
+        assert_eq!(ws.asked, vec![Action::FocusParent]);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, group);
+        (ws, ui, a, b, c, group)
+    }
+
+    #[test]
+    fn a_climbs_to_the_group_and_the_root_and_d_comes_back_down() {
+        let (mut ws, mut ui, _a, _b, c, group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char('a'));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, ws.tree.root);
+        press(&mut ws, &mut ui, KeyCode::Char('a'));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, ws.tree.root, "the root is the top");
+        press(&mut ws, &mut ui, KeyCode::Char('d'));
+        assert_eq!(ws.asked, vec![Action::FocusChild]);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, group);
+        press(&mut ws, &mut ui, KeyCode::Char('d'));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, c);
+        // And the sidebar row follows the selection.
+        let rows = sidebar::workspace_rows(&ws.tree);
+        press(&mut ws, &mut ui, KeyCode::Char('a'));
+        settle(&mut ws, &mut ui);
+        let row = sidebar_selected(&ws, &ui, &rows).unwrap();
+        assert_eq!(rows[row].kind, RowKind::Container(group));
+    }
+
+    #[test]
+    fn a_selected_group_moves_resizes_and_retypes_as_a_whole() {
+        let (mut ws, mut ui, a, _b, c, group) = group_selected();
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert_eq!(ws.asked, vec![Action::MoveDir(crate::tree::Direction::Left)]);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.children(ws.tree.root), &[group, a]);
+        assert_eq!(ws.tree.focused, group, "still selected, so it can keep moving");
+
+        press(&mut ws, &mut ui, KeyCode::Char('r'));
+        press(&mut ws, &mut ui, KeyCode::Char('l'));
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        settle(&mut ws, &mut ui);
+        let w = &ws.tree.container(ws.tree.root).unwrap().weights;
+        assert!(w[0] > 0.5, "the group's own border moved right: {w:?}");
+
+        press(&mut ws, &mut ui, KeyCode::Char('s'));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.container(group).unwrap().layout, Layout::Stacked);
+        assert_eq!(ws.tree.container(ws.tree.root).unwrap().layout, Layout::SplitH);
+
+        // `e` flips the selected container itself, here the root.
+        press(&mut ws, &mut ui, KeyCode::Char('a'));
+        settle(&mut ws, &mut ui);
+        press(&mut ws, &mut ui, KeyCode::Char('e'));
+        assert_eq!(ws.asked, vec![Action::Retype(Layout::SplitV)]);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.container(ws.tree.root).unwrap().layout, Layout::SplitV);
+        assert_eq!(ws.tree.container(group).unwrap().layout, Layout::Stacked);
+        assert_eq!(ws.tree.focused_leaf(), Some(c));
+    }
+
+    #[test]
+    fn a_split_goes_beside_the_selected_group() {
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        ui.fx = Animations::new();
+        press(&mut ws, &mut ui, KeyCode::Char('%'));
+        assert_eq!(ws.asked, vec![Action::Split { layout: Layout::SplitH, command: None }]);
+        // The engine splits the selection; this is the tree half of that.
+        let target = ws.tree.focused;
+        assert_eq!(target, group);
+        let d = ws.tree.split(target, Layout::SplitH, Leaf::new("@4", "%4")).unwrap();
+        assert_eq!(ws.tree.parent(d), Some(ws.tree.root));
+        assert_eq!(ws.tree.children(group).len(), 2);
+    }
+
+    #[test]
+    fn closing_a_selected_group_asks_about_every_pane_in_it() {
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        let (question, action) = ui.confirm.clone().expect("closing asks first");
+        assert_eq!(question, "Close tabbed and its 2 panes? What runs in them stops.");
+        assert_eq!(action, Action::CloseNode(group));
+        assert!(ws.asked.is_empty());
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::CloseNode(group)]);
+    }
+
+    #[test]
+    fn enter_from_a_selected_group_types_into_its_pane_and_selects_it() {
+        let (mut ws, mut ui, _a, _b, c, _group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert_eq!(ws.asked, vec![Action::FocusNode(c)]);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, c);
+        press(&mut ws, &mut ui, KeyCode::Char('z'));
+        assert_eq!(ws.asked, vec![Action::InputTo { node: c, bytes: b"z".to_vec() }]);
+    }
+
+    #[test]
+    fn focus_keys_and_clicks_leave_a_selected_group_for_a_pane() {
+        let (mut ws, mut ui, a, b, _c, _group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, a);
+
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        // The strip's first tab is `right`, in the right half of the screen.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 60, 0));
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, b);
+        assert_ne!(ws.tree.focused, group);
+    }
+
+    #[test]
+    fn rename_and_unpack_explain_themselves_on_a_selected_group() {
+        let (mut ws, mut ui, _a, _b, _c, _group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        assert!(ui.prompt.is_none(), "a container has no tmux window to name");
+        press(&mut ws, &mut ui, KeyCode::Char('u'));
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+        assert_eq!(ws.notes.len(), 2, "{:?}", ws.notes);
+        assert!(ws.notes.iter().all(|n| n.contains("d goes back down")), "{:?}", ws.notes);
+    }
+
+    #[test]
+    fn clicking_the_mode_label_on_a_selected_group_enters_its_pane() {
+        let (mut ws, mut ui, _a, _b, c, _group) = group_selected();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 3, 29));
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert_eq!(ws.asked, vec![Action::FocusNode(c)]);
     }
 
     #[test]

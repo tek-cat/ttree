@@ -53,6 +53,18 @@ ttree-tile --import @4            # pull an existing window in, still running
   and an empty name goes back to automatic naming. Clicking the NORMAL /
   INTERACT label in the bar switches modes. `PageUp` / `PageDown` go straight
   to the focused pane, so a pager or editor can be paged without entering it.
+- **Groups.** Moving the first or last tab of a tabbed group left or right (or
+  the top or bottom pane of a stack up or down) takes it out to sit beside the
+  group, and moving it back puts it in as the nearest tab again. A group left
+  with one tab stays a group; moving that last pane in any direction dissolves
+  the group where it stands.
+- **Selecting a container.** `a` selects the container around the focused pane,
+  and again for the one around that, up to the whole workspace; `d` comes back
+  down. With a container selected, `H`/`J`/`K`/`L` move all of it, `w`/`s`/`e`
+  retype it, `r` resizes it, the split keys put the new pane beside it, and `x`
+  closes every pane in it after saying how many. `Enter` goes into its pane,
+  and `h`/`j`/`k`/`l` or a click go back to focusing panes. Renaming and
+  unpacking are for panes only.
 - **`Enter` goes into the focused pane**, where every key reaches the program
   running there. Your tmux prefix is reserved exactly as it is in ttree's
   preview: `prefix d` comes back out, `prefix <key>` runs a command, and

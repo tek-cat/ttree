@@ -3,9 +3,9 @@
 //! It has two views, swapped with `Tab`:
 //!
 //! - **Workspace**: the container tree of what is tiled, splits and tabs and
-//!   stacks with their panes under them. Its highlight *is* pane focus, so
+//!   stacks with their panes under them. Its highlight *is* the selection, so
 //!   moving focus with `h`/`j`/`k`/`l` moves it, the way ttree's selection
-//!   moves through its tree.
+//!   moves through its tree, and `a` puts it on a container row.
 //! - **Sessions**: every session and window on the tmux server, with the ones
 //!   already tiled marked. This view is for finding something to pull in, so it
 //!   has its own cursor and `Enter` imports the window under it.
@@ -155,10 +155,13 @@ fn push_node(tree: &Tree, id: NodeId, depth: u16, rows: &mut Vec<Row>) {
     }
 }
 
-/// The row a workspace view highlights: the focused pane.
+/// The row a workspace view highlights: the selection, which is a pane or,
+/// after `a`, a container.
 pub fn workspace_selected(tree: &Tree, rows: &[Row]) -> Option<usize> {
-    let focused = tree.focused_leaf()?;
-    rows.iter().position(|r| r.kind == RowKind::Leaf(focused))
+    let selected = tree.focused;
+    rows.iter().position(
+        |r| matches!(r.kind, RowKind::Leaf(id) | RowKind::Container(id) if id == selected),
+    )
 }
 
 /// One session on the server, with its windows.
@@ -329,6 +332,17 @@ mod tests {
         assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(c));
         t.focus(a);
         assert_eq!(rows[workspace_selected(&t, &rows).unwrap()].kind, RowKind::Leaf(a));
+    }
+
+    #[test]
+    fn a_selected_container_highlights_its_own_row() {
+        let (mut t, _a, _b, c) = sample_tree();
+        let rows = workspace_rows(&t);
+        let group = t.parent(c).unwrap();
+        t.focus(group);
+        let selected = workspace_selected(&t, &rows).unwrap();
+        assert_eq!(rows[selected].kind, RowKind::Container(group));
+        assert_eq!(rows[selected].label, "tabbed (2)");
     }
 
     fn server_text() -> String {

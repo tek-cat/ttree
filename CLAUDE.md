@@ -178,6 +178,31 @@ directly by tests.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.
+- **Groups are left at their edge.** Moving the first or last child of a tabbed
+  container left/right, or of a stacked one up/down, puts it beside the group:
+  a sibling when the group's parent runs along that axis, otherwise the group
+  is wrapped where it stands in a new split holding it and the moved node
+  (a tabbed root included, where the general move rules found nothing to move
+  along and did nothing). Moving back re-enters as the nearest tab through the
+  general rule, so the two moves undo each other.
+- **One-tab groups persist.** `prune` keeps a tabbed or stacked container with
+  one child, since it is still a group on screen to move panes back into; plain
+  split wrappers are still pruned, including a one-tab group retyped to a split.
+  Moving a group's only child, in any direction, dissolves the group into its
+  slot with `replace_child` and does nothing else on that press. A split of a
+  one-tab group's pane wraps the pane inside the group rather than retyping it.
+- **The selection can be a container.** `Tree::focused` is any node: `a` climbs
+  to the parent (i3's focus parent, stopping at the root) and `d` goes back
+  down the focus order. Moves, splits, retypes, resizes and closes act on
+  `focused`, so a selected container acts as a whole; input, paging and `Enter`
+  use `focused_leaf()`, and `,` and `u` answer a container with a note because
+  only a pane has a tmux window. `engine::arrange` is the tree-only half of
+  `Engine::apply`, so which node each action acts on is unit tested. Start-up
+  and `reconcile` select a pane, never the root a fresh tree is focused on. A
+  selected container is drawn as an outline (the box-drawing cells on its edge
+  in the active color) with its panes unfocused, and the selection reaches
+  followers inside the tree snapshot. `a`/`d` are normal-mode only: inside a
+  pane those keys, and Alt+d, are the program's.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

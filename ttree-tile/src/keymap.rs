@@ -6,8 +6,9 @@
 //! - **Normal** (where ttree-tile starts): plain keys are tiling commands.
 //!   `h`/`j`/`k`/`l` move focus, `Shift` plus a direction moves the pane, and
 //!   the layout keys are i3's (`w` tabbed, `s` stacked, `e` toggle) alongside
-//!   ttree's own split keys (`%` beside, `"` below). Nothing is typed into a
-//!   pane.
+//!   ttree's own split keys (`%` beside, `"` below). `a` selects the parent
+//!   container and `d` comes back down, i3's focus parent and child, so those
+//!   keys can act on a whole container. Nothing is typed into a pane.
 //! - **Interactive**, entered with `Enter`: keys go to the focused pane
 //!   untouched, and the user's tmux prefix is reserved exactly as ttree's
 //!   preview reserves it. `prefix d` goes back to normal mode, `prefix <key>`
@@ -108,6 +109,14 @@ pub fn resolve(mode: Mode, key: &KeyEvent) -> Command {
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 return Command::Ignore;
+            }
+            // Selecting containers is for normal mode only. Inside a pane the
+            // selection is that pane, and these letters (and Alt+d, a shell's
+            // delete-word) belong to what runs there.
+            match key.code {
+                KeyCode::Char('a') => return Command::Do(Action::FocusParent),
+                KeyCode::Char('d') => return Command::Do(Action::FocusChild),
+                _ => {}
             }
             command_for(key)
         }
@@ -249,13 +258,14 @@ pub fn toggle_split(current: Layout) -> Layout {
 pub const HELP: &[(&str, &str)] = &[
     ("Normal mode", ""),
     ("h/j/k/l", "focus left / down / up / right"),
-    ("H/J/K/L", "move the pane"),
+    ("H/J/K/L", "move the pane, or the selected container; out of a group at its end"),
+    ("a / d", "select the parent container / back down towards the pane"),
     ("Enter", "type into the focused pane"),
     ("PgUp / PgDn", "sent straight to the focused pane"),
-    ("% / \"", "new pane beside / below (also b / v)"),
+    ("% / \"", "new pane beside / below the selection (also b / v)"),
     ("w / s / e", "tabbed / stacked / toggle split orientation"),
-    ("r", "resize mode: h/j/k/l move the pane's border that way, Esc leaves"),
-    ("x", "close the pane (asks first)"),
+    ("r", "resize mode: h/j/k/l move the selection's border that way, Esc leaves"),
+    ("x", "close the pane, or every pane in the selection (asks first)"),
     ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
     (",", "rename the pane (its tmux window; empty restores automatic naming)"),
@@ -371,10 +381,23 @@ mod tests {
     fn normal_mode_types_nothing_into_a_pane() {
         // Unbound keys do nothing, rather than leaking into the focused pane
         // the way they would in interactive mode.
-        for c in ['z', 'a', '1', 'y'] {
+        for c in ['z', 'g', '1', 'y'] {
             assert_eq!(resolve(Mode::Normal, &plain(c)), Command::Ignore, "{c}");
         }
         assert_eq!(resolve(Mode::Normal, &key('z', KeyModifiers::CONTROL)), Command::Ignore);
+    }
+
+    #[test]
+    fn a_and_d_select_containers_from_normal_mode_only() {
+        assert_eq!(resolve(Mode::Normal, &plain('a')), Command::Do(Action::FocusParent));
+        assert_eq!(resolve(Mode::Normal, &plain('d')), Command::Do(Action::FocusChild));
+        // Inside a pane they are the pane's: Alt+d deletes a word in a shell,
+        // and prefix d already means back to normal mode.
+        assert_eq!(resolve(Mode::Interactive, &alt('a')), Command::Forward);
+        assert_eq!(resolve(Mode::Interactive, &alt('d')), Command::Forward);
+        assert_eq!(resolve(Mode::Prefix, &plain('a')), Command::Forward);
+        assert_eq!(resolve(Mode::Prefix, &plain('d')), Command::LeaveInteractive);
+        assert_eq!(resolve(Mode::Resize, &plain('a')), Command::Ignore);
     }
 
     #[test]
