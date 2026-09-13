@@ -222,6 +222,10 @@ impl LeafTerm {
     }
 }
 
+/// Where a finished clipboard write goes: the terminal ttree-tile is running
+/// in, or a test's collector.
+pub type ClipboardOut = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// The pane-keyed table of screens.
 pub struct Terms {
     terms: RwLock<HashMap<String, Arc<Mutex<LeafTerm>>>>,
@@ -233,7 +237,7 @@ pub struct Terms {
     paused: Mutex<Vec<String>>,
     /// Where a complete clipboard write from any pane goes: the real terminal,
     /// or a test.
-    clipboard_out: Box<dyn Fn(&[u8]) + Send + Sync>,
+    clipboard_out: ClipboardOut,
     wake: Mutex<Option<Arc<Wake>>>,
 }
 
@@ -255,7 +259,7 @@ impl Terms {
     }
 
     /// A table whose clipboard writes go to `out` instead of the terminal.
-    pub fn with_clipboard(out: Box<dyn Fn(&[u8]) + Send + Sync>) -> Arc<Self> {
+    pub fn with_clipboard(out: ClipboardOut) -> Arc<Self> {
         Arc::new(Terms { clipboard_out: out, ..Terms::default() })
     }
 
