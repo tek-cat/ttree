@@ -184,6 +184,10 @@ directly by tests.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.
+- **A press owns the pointer.** The pane a mouse press went to gets the drag
+  and release that follow, clamped into its content, before the sidebar or
+  hit testing see them; otherwise a selection dragged past the pane's edge
+  never ends, because its release is dropped elsewhere.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

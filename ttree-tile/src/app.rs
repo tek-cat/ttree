@@ -276,6 +276,9 @@ struct UiState {
     resize_from: Mode,
     show_help: bool,
     drag: Option<Drag>,
+    /// The pane a press inside it went to, which gets the drag and the release
+    /// that follow wherever the pointer is by then.
+    mouse_owner: Option<NodeId>,
     prompt: Option<Prompt>,
     /// A yes/no question and what a yes does.
     confirm: Option<(String, Action)>,
@@ -334,6 +337,7 @@ impl UiState {
             resize_from: Mode::Normal,
             show_help: false,
             drag: None,
+            mouse_owner: None,
             prompt: None,
             confirm: None,
             fx: if animate { Animations::new() } else { Animations::disabled() },
@@ -670,6 +674,29 @@ fn focused_rect(ws: &dyn Workspace, ui: &UiState) -> Option<Rect> {
 }
 
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
+    // A press inside a pane owns the pointer until its button comes up, as
+    // ttree's preview keeps a drag clamped into its grid. Before this, a
+    // selection dragged past the pane's edge never ended: the release landed
+    // on another pane, the bar or the sidebar and was dropped. Checked first,
+    // so nothing else can swallow the release.
+    if matches!(m.kind, MouseEventKind::Down(_)) {
+        ui.mouse_owner = None;
+    } else if let (Some(owner), MouseEventKind::Drag(_) | MouseEventKind::Up(_)) =
+        (ui.mouse_owner, m.kind)
+    {
+        if matches!(m.kind, MouseEventKind::Up(_)) {
+            ui.mouse_owner = None;
+        }
+        let content = ui.rects.get(owner).map(|r| content_rect(*r));
+        if let Some(c) = content.filter(|c| c.width > 0 && c.height > 0) {
+            let local = (
+                m.column.saturating_sub(c.x).min(c.width - 1),
+                m.row.saturating_sub(c.y).min(c.height - 1),
+            );
+            forward_mouse(ws, owner, local, m);
+        }
+        return;
+    }
     if ui.prompt.is_some() || ui.show_help || ui.confirm.is_some() {
         return;
     }
@@ -745,6 +772,7 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
                         // re-parent does not require aiming at a border.
                         ui.drag = Some(Drag::Pane { id, over: None });
                     } else {
+                        ui.mouse_owner = Some(id);
                         forward_mouse(ws, id, local, m);
                     }
                 }
@@ -770,6 +798,9 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         },
         MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_) => {
             if let Hit::Leaf { id, local } = hit {
+                if matches!(m.kind, MouseEventKind::Down(_)) {
+                    ui.mouse_owner = Some(id);
+                }
                 forward_mouse(ws, id, local, m);
             }
         }
@@ -1846,6 +1877,36 @@ mod tests {
             vec![Action::FocusNode(b), Action::InputTo { node: b, bytes: expected }],
             "the click should arrive in pane-local coordinates"
         );
+    }
+
+    #[test]
+    fn a_drag_and_release_outside_the_pane_still_reach_the_pane_that_got_the_press() {
+        // A selection dragged past a pane's edge never ended: the release
+        // landed on another pane, the bar or the sidebar and was dropped, so
+        // the program in the pane kept selecting.
+        let (mut ws, mut ui, _a, b) = two_panes();
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        ws.asked.clear();
+        // Into the left pane, then released over the bar. The right pane's
+        // content is columns 51..99 and rows 1..28, so both clamp to its edge.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 20, 29));
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\x1b[<32;1;10M".to_vec() },
+                Action::InputTo { node: b, bytes: b"\x1b[<0;1;27m".to_vec() },
+            ]
+        );
+
+        // Released over the sidebar, it is still the pane's, not a row click.
+        let (mut ws, mut ui, _a, b) = with_sidebar(shown(View::Workspace));
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 80, 10));
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 5, 2));
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"\x1b[<0;1;2m".to_vec() }]);
     }
 
     #[test]
