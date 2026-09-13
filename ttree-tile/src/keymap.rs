@@ -281,7 +281,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("h/j/k/l", "focus left / down / up / right"),
     ("H/J/K/L", "move the pane, or the selected container; out of a group at its end"),
     ("a / d", "select the parent container / back down towards the pane"),
-    ("Enter", "type into the focused pane"),
+    ("Enter", "interact mode: your keys go to the focused pane"),
     ("PgUp / PgDn", "sent straight to the focused pane"),
     ("% / \"", "new pane beside / below the selection (also b / v)"),
     ("w / s / e", "tabbed / stacked / toggle split orientation"),

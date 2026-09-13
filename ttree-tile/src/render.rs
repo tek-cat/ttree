@@ -528,7 +528,7 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
         (Mode::Normal, View::Snapshots, true) => {
             "j/k select  Enter restore  x delete  / filter  Esc back  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  / filter  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter interact  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  / filter  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
