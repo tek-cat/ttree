@@ -440,13 +440,7 @@ impl Engine {
             return Ok(());
         }
         self.save_layout_now();
-        // Resizes are sent without waiting for their replies, and one still
-        // queued when the session is handed back would set `window-size
-        // manual` again as it lands. A reply means tmux has run everything
-        // sent before it.
-        if let Some(ctl) = &self.ctl {
-            let _ = ctl.command("display-message -p settled").await;
-        }
+        self.settle().await;
         self.session.restore_blocking(&self.socket);
 
         let content = content_rect(self.area);
@@ -1570,6 +1564,26 @@ impl Engine {
 
     pub fn note(&mut self, text: String) {
         self.message = Some((text, Instant::now()));
+    }
+
+    /// Wait until tmux has run everything already sent to it.
+    ///
+    /// Resizes go out without waiting for their replies, and one still queued
+    /// when a session is handed back would set `window-size manual` on it again
+    /// as it lands. A reply to this means tmux has run everything sent before
+    /// it. Bounded, so a tmux that stopped answering cannot hold up quitting.
+    pub async fn settle(&self) {
+        if let Some(ctl) = &self.ctl {
+            let reply = ctl.command("display-message -p settled");
+            let _ = tokio::time::timeout(Duration::from_secs(2), reply).await;
+        }
+    }
+
+    /// When the current message ages out, so an idle loop can wake to clear it.
+    pub fn message_expires(&self) -> Option<Instant> {
+        let (_, at) = self.message.as_ref()?;
+        let until = *at + Duration::from_secs(4);
+        (until > Instant::now()).then_some(until)
     }
 
     /// The message to show, if it has not aged out.

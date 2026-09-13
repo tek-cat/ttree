@@ -480,6 +480,10 @@ trait Workspace {
     fn message(&self) -> Option<String>;
     /// Put a short line in this instance's bar.
     fn note(&mut self, text: String);
+    /// When the note in the bar ages out, if one is showing.
+    fn message_expires(&self) -> Option<Instant> {
+        None
+    }
     /// Scroll a pane through its tmux history, positive going back.
     fn scroll_history(&mut self, node: NodeId, lines: i32);
 }
@@ -507,6 +511,9 @@ impl Workspace for ServerWs {
     }
     fn message(&self) -> Option<String> {
         self.engine.current_message().map(str::to_string)
+    }
+    fn message_expires(&self) -> Option<Instant> {
+        self.engine.message_expires()
     }
     fn note(&mut self, text: String) {
         self.engine.note(text);
@@ -551,6 +558,11 @@ impl Workspace for ClientWs {
             Some((text, at)) if at.elapsed() < Duration::from_secs(4) => Some(text.clone()),
             _ => None,
         }
+    }
+    fn message_expires(&self) -> Option<Instant> {
+        let (_, at) = self.note.as_ref()?;
+        let until = *at + Duration::from_secs(4);
+        (until > Instant::now()).then_some(until)
     }
     fn note(&mut self, text: String) {
         self.note = Some((text, Instant::now()));
@@ -667,6 +679,8 @@ struct UiState {
     /// Something happened that the screen does not show yet.
     dirty: bool,
     last_writes: u64,
+    /// The note the bar showed last, so its expiry redraws.
+    shown_note: Option<String>,
     last_draw: Instant,
 }
 
@@ -718,6 +732,7 @@ impl UiState {
             quit: false,
             dirty: true,
             last_writes: 0,
+            shown_note: None,
             last_draw: Instant::now() - FRAME,
         }
     }
@@ -2232,7 +2247,7 @@ async fn run_server(
 
         // Wait for the next thing to do. With nothing in flight this blocks
         // outright: an idle tiling view costs nothing.
-        let deadline = next_deadline(&ui, ws.terms());
+        let deadline = next_deadline(&ui, ws.terms(), ws.message_expires());
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_event(&mut ws, &mut ui, ev, &mut term_area);
@@ -2271,6 +2286,7 @@ async fn run_server(
     *sock_path = coord.path.clone();
     // Quitting, a signal and a lost terminal all leave the same way.
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
+    ws.engine.settle().await;
     ws.engine.shutdown();
     drop(guard);
     if let Some(e) = draw_failed {
@@ -2683,7 +2699,7 @@ async fn run_client(
             break;
         }
 
-        let deadline = next_deadline(&ui, ws.terms());
+        let deadline = next_deadline(&ui, ws.terms(), ws.message_expires());
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_event(&mut ws, &mut ui, ev, &mut term_area);
@@ -2837,6 +2853,11 @@ fn maybe_draw<W: Workspace>(
     ws: &mut W,
     ui: &mut UiState,
 ) -> Result<bool> {
+    let note = ws.message();
+    if note != ui.shown_note {
+        ui.shown_note = note;
+        ui.dirty = true;
+    }
     let writes = ws.terms().write_count();
     if writes != ui.last_writes {
         ui.last_writes = writes;
@@ -2898,7 +2919,7 @@ fn land_switch<W: Workspace>(ws: &W, ui: &mut UiState) {
 }
 
 /// When the loop should wake on its own: only while something is in flight.
-fn next_deadline(ui: &UiState, terms: &Terms) -> Option<Instant> {
+fn next_deadline(ui: &UiState, terms: &Terms, note_expires: Option<Instant>) -> Option<Instant> {
     let own = if ui.fx.is_running() || ui.dirty {
         Some(ui.last_draw + FRAME)
     } else if ui.sessions_view() {
@@ -2908,11 +2929,9 @@ fn next_deadline(ui: &UiState, terms: &Terms) -> Option<Instant> {
         None
     };
     // A synchronized update left open is drawn when it times out, even if the
-    // pane says nothing more.
-    match (own, terms.sync_deadline()) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    // pane says nothing more, and a note in the bar is cleared when it ages
+    // out rather than whenever something else happens to redraw.
+    [own, terms.sync_deadline(), note_expires].into_iter().flatten().min()
 }
 
 async fn sleep_until(deadline: Option<Instant>) {
@@ -4772,25 +4791,34 @@ mod tests {
     }
 
     #[test]
+    fn an_expiring_note_is_the_only_wake_an_idle_loop_schedules() {
+        let (ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        ui.dirty = false;
+        assert!(next_deadline(&ui, &ws.terms, None).is_none());
+        let expires = Instant::now() + Duration::from_secs(3);
+        assert_eq!(next_deadline(&ui, &ws.terms, Some(expires)), Some(expires));
+    }
+
+    #[test]
     fn only_the_sessions_view_ever_polls() {
         // The idle workspace view must not schedule any wake-up of its own,
         // which is the performance rule; browsing sessions refreshes slowly.
         let (ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
         ui.dirty = false;
-        assert!(next_deadline(&ui, &ws.terms).is_none());
+        assert!(next_deadline(&ui, &ws.terms, None).is_none());
         assert!(!ui.wants_server());
         ui.sidebar.view = View::Sessions;
         assert!(ui.wants_server());
         ui.server_stale = false;
         ui.server_fetched = Some(Instant::now());
         assert!(!ui.wants_server(), "a fresh copy is trusted for a while");
-        assert!(next_deadline(&ui, &ws.terms).is_some());
+        assert!(next_deadline(&ui, &ws.terms, None).is_some());
 
         // The workspaces list is read when asked for, never on a timer.
         ui.sidebar.view = View::Workspaces;
         ui.server_fetched = Some(Instant::now() - SERVER_REFRESH * 2);
         assert!(!ui.wants_server());
-        assert!(next_deadline(&ui, &ws.terms).is_none());
+        assert!(next_deadline(&ui, &ws.terms, None).is_none());
         ui.server_stale = true;
         assert!(ui.wants_server());
     }
