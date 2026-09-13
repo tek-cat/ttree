@@ -72,6 +72,12 @@ pub enum Action {
     },
     /// Pull an existing window from elsewhere on the same tmux server in.
     Import(String),
+    /// Name a pane by renaming its tmux window. An empty name hands naming
+    /// back to tmux, which then follows the running command again.
+    Rename {
+        node: NodeId,
+        name: String,
+    },
     /// Turn the focused leaf's tmux panes into tiles of their own, keeping the
     /// split structure tmux had.
     Unpack,
@@ -384,6 +390,40 @@ impl Engine {
                         let id = self.tree.push_leaf(root, leaf);
                         self.tree.focus(id);
                     }
+                }
+                self.layout_unsaved = Some(Instant::now());
+            }
+            Action::Rename { node, name } => {
+                let Some(window) =
+                    self.tree.leaf(node).map(|l| l.window.clone()).filter(|w| !w.is_empty())
+                else {
+                    return Ok(());
+                };
+                let ctl =
+                    self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    ctl.send(format!(
+                        "set-option -w -t {} automatic-rename on",
+                        tmux_tile::quote(&window)
+                    ))?;
+                    self.note("the pane is named automatically again".into());
+                } else {
+                    // The window, not a ttree-tile label: a label would be
+                    // overwritten the next time tmux auto-renamed the window,
+                    // and renaming turns that off for it, so the name sticks
+                    // and every other tmux client sees it too. `--` so a name
+                    // starting with `-` is not read as a flag.
+                    ctl.send(format!(
+                        "rename-window -t {} -- {}",
+                        tmux_tile::quote(&window),
+                        tmux_tile::quote(&name)
+                    ))?;
+                    // Shown now rather than when tmux's notification comes back.
+                    if let Some(leaf) = self.tree.leaf_mut(node) {
+                        leaf.title = name;
+                    }
+                    self.tree.mark_dirty(node);
                 }
                 self.layout_unsaved = Some(Instant::now());
             }

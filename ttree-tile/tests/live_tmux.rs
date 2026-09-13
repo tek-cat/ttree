@@ -871,3 +871,62 @@ async fn unpack_all_converts_every_split_window_in_a_session() {
     assert!(shape.contains("(splith") && shape.contains("(splitv"), "{shape}");
     assert!(engine.tree.leaves().iter().all(|id| engine.tree.leaf(*id).unwrap().panes == 1));
 }
+
+#[tokio::test]
+async fn renaming_a_pane_renames_its_tmux_window_and_the_name_sticks() {
+    let tmux = TestTmux::new("rename");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    let leaf = first_leaf(&engine);
+    let window = engine.tree.leaf(leaf).unwrap().window.clone();
+    let tmux_name = |tmux: &TestTmux, window: &str| {
+        let (tmux, window) = (tmux.socket.clone(), window.to_string());
+        async move {
+            tmux_socket::run(&tmux, &["display-message", "-p", "-t", &window, "#{window_name}"])
+                .await
+                .unwrap_or_default()
+        }
+    };
+
+    // A name that would break naive quoting: spaces, a quote, a semicolon
+    // (tmux's command separator) and a leading dash (read as a flag).
+    let tricky = "-build 'logs'; tail";
+    engine.apply(Action::Rename { node: leaf, name: tricky.into() }).await.unwrap();
+    assert_eq!(engine.tree.leaf(leaf).unwrap().title, tricky, "the tile shows it at once");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tmux_name(&tmux, &window).await != tricky && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tmux_name(&tmux, &window).await, tricky, "tmux's own name for the window");
+    let auto = tmux.run(&["show-options", "-w", "-t", &window, "-v", "automatic-rename"]).await;
+    assert_eq!(auto.trim(), "off", "renaming must stop tmux renaming it back");
+
+    // The name survives the running command changing, which is exactly when
+    // automatic naming would have replaced it.
+    engine.send_input(leaf, b"sleep 2\n");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    engine.drain_notifications();
+    assert_eq!(tmux_name(&tmux, &window).await, tricky);
+    assert_eq!(engine.tree.leaf(leaf).unwrap().title, tricky);
+
+    // An empty name hands naming back to tmux, and the tile follows it.
+    engine.apply(Action::Rename { node: leaf, name: String::new() }).await.unwrap();
+    let auto = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v =
+                tmux.run(&["show-options", "-w", "-t", &window, "-v", "automatic-rename"]).await;
+            if v.trim() == "on" || Instant::now() > deadline {
+                break v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    assert_eq!(auto.trim(), "on");
+    let followed = eventually(&mut engine, Duration::from_secs(10), |e| {
+        e.tree.leaf(leaf).map(|l| l.title != tricky && !l.title.is_empty()).unwrap_or(false)
+    })
+    .await;
+    assert!(followed, "the title should follow tmux's automatic name again");
+    assert_ne!(tmux_name(&tmux, &window).await, tricky);
+}

@@ -250,8 +250,16 @@ impl Workspace for ClientWs {
 // UI state and input handling, shared by both roles
 // ---------------------------------------------------------------------------
 
+/// What an open prompt is for, decided when it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptFor {
+    Import,
+    Rename(NodeId),
+}
+
 struct UiState {
     mode: Mode,
+    prompt_for: PromptFor,
     /// Where resize mode goes back to when it ends.
     resize_from: Mode,
     show_help: bool,
@@ -306,6 +314,7 @@ impl UiState {
             // Normal mode first, as ttree starts in its tree: nothing typed
             // reaches a pane until Enter says so.
             mode: Mode::Normal,
+            prompt_for: PromptFor::Import,
             resize_from: Mode::Normal,
             show_help: false,
             drag: None,
@@ -424,9 +433,15 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             KeyCode::Enter => {
                 let value = prompt.input.trim().to_string();
                 ui.prompt = None;
-                if !value.is_empty() {
-                    ui.server_stale = true;
-                    ws.request(Action::Import(value));
+                match ui.prompt_for {
+                    PromptFor::Import if !value.is_empty() => {
+                        ui.server_stale = true;
+                        ws.request(Action::Import(value));
+                    }
+                    PromptFor::Import => {}
+                    // An empty name is a real answer: it hands naming back
+                    // to tmux.
+                    PromptFor::Rename(node) => ws.request(Action::Rename { node, name: value }),
                 }
             }
             KeyCode::Backspace => {
@@ -522,10 +537,22 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         Command::LeaveMode => ui.mode = ui.resize_from,
         Command::ToggleHelp => ui.show_help = !ui.show_help,
         Command::PromptImport => {
+            ui.prompt_for = PromptFor::Import;
             ui.prompt = Some(Prompt {
                 title: "Import a tmux window".into(),
                 input: String::new(),
                 hint: "window id (@4) or name, from anywhere on this tmux server".into(),
+            })
+        }
+        Command::PromptRename => {
+            let Some(node) = ws.tree().focused_leaf() else { return };
+            // Starts from the current name, so a small fix is a small edit.
+            let current = ws.tree().leaf(node).map(|l| l.title.clone()).unwrap_or_default();
+            ui.prompt_for = PromptFor::Rename(node);
+            ui.prompt = Some(Prompt {
+                title: "Rename pane".into(),
+                input: current,
+                hint: "names its tmux window; leave empty for automatic naming".into(),
             })
         }
         Command::ToggleSidebar => ui.sidebar.visible = !ui.sidebar.visible,
@@ -612,6 +639,14 @@ fn focused_rect(ws: &dyn Workspace, ui: &UiState) -> Option<Rect> {
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
     if ui.prompt.is_some() || ui.show_help || ui.confirm.is_some() {
         return;
+    }
+    // The mode label is a switch.
+    if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+        let pill = crate::render::mode_pill(ui.areas.bar, ui.mode);
+        if m.row == pill.y && m.column >= pill.x && m.column < pill.x + pill.width {
+            toggle_mode(ws, ui);
+            return;
+        }
     }
     if on_sidebar_mouse(ws, ui, m) {
         return;
@@ -704,6 +739,19 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         }
         MouseEventKind::Moved => {}
     }
+}
+
+/// Clicking the mode label switches modes: from normal into the focused pane
+/// (as Enter does), from inside a pane back to normal (as `prefix d` does), and
+/// out of resize mode to wherever resizing started.
+fn toggle_mode(ws: &dyn Workspace, ui: &mut UiState) {
+    ui.dirty = true;
+    ui.mode = match ui.mode {
+        Mode::Normal if ws.tree().focused_leaf().is_some() => Mode::Interactive,
+        Mode::Normal => Mode::Normal,
+        Mode::Interactive | Mode::Prefix => Mode::Normal,
+        Mode::Resize => ui.resize_from,
+    };
 }
 
 /// The sidebar's share of the mouse: its divider first, then its rows.
@@ -1954,6 +2002,92 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Char('i'));
         press(&mut ws, &mut ui, KeyCode::Esc);
         assert!(ui.prompt.is_none());
+    }
+
+    #[test]
+    fn comma_renames_the_focused_pane_starting_from_its_name() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        let prompt = ui.prompt.as_ref().expect("a rename prompt");
+        assert_eq!(prompt.input, "right", "it starts from the current name");
+        assert!(ws.asked.is_empty());
+        for _ in 0.."right".len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        for c in "build logs".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Rename { node: b, name: "build logs".into() }]);
+        assert!(ui.prompt.is_none());
+
+        // Emptied and confirmed: naming goes back to tmux.
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        for _ in 0.."right".len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Rename { node: b, name: String::new() }]);
+
+        // Escape changes nothing.
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert!(ws.asked.is_empty());
+        assert!(ui.prompt.is_none());
+    }
+
+    #[test]
+    fn the_import_prompt_still_imports_after_a_rename_prompt() {
+        // The prompt's purpose is set each time one opens, so the last rename
+        // cannot leak into the next import.
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
+        for c in "@9".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Import("@9".into())]);
+    }
+
+    #[test]
+    fn clicking_the_mode_label_switches_modes() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        // The bar is the last row of the 100x30 terminal; the label starts at
+        // its left edge.
+        let click = |ws: &mut TestWs, ui: &mut UiState| {
+            on_mouse(ws, ui, mouse(MouseEventKind::Down(MouseButton::Left), 3, 29))
+        };
+        click(&mut ws, &mut ui);
+        assert_eq!(ui.mode, Mode::Interactive, "normal to interactive, as Enter");
+        click(&mut ws, &mut ui);
+        assert_eq!(ui.mode, Mode::Normal, "and back, as prefix d");
+        assert!(ws.asked.is_empty(), "switching modes sends nothing to a pane");
+
+        // Out of resize mode, back to where resizing started.
+        ui.mode = Mode::Interactive;
+        ui.resize_from = Mode::Interactive;
+        ui.mode = Mode::Resize;
+        click(&mut ws, &mut ui);
+        assert_eq!(ui.mode, Mode::Interactive);
+
+        // The rest of the bar is not the label.
+        ui.mode = Mode::Normal;
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 40, 29));
+        assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn an_empty_workspace_has_no_pane_to_switch_into() {
+        let (mut ws, mut ui, a, b) = two_panes();
+        ws.tree.close(a);
+        ws.tree.close(b);
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 3, 29));
+        assert_eq!(ui.mode, Mode::Normal);
     }
 
     #[test]

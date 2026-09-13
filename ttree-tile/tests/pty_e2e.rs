@@ -1050,3 +1050,36 @@ fn repeated_splits_give_every_pane_the_same_width() {
     assert_eq!(sizes, vec![23, 23, 23, 23], "every pane should be the same width");
     tile.quit();
 }
+
+#[test]
+fn comma_renames_a_pane_and_clicking_the_mode_label_switches_modes() {
+    let tmux = TestTmux::new("renameclick");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    // `,` opens the prompt on the current name; clear it and type a new one.
+    tile.send(b",");
+    assert!(tile.wait_for("Rename pane", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(&[0x7f; 40]);
+    tile.send(b"my logs\r");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.contains("┌ my logs")),
+        "the pane's frame should carry the new name:\n{}",
+        tile.contents()
+    );
+    // The sidebar row too, and tmux itself.
+    assert!(tile.contents().contains("• my logs"), "{}", tile.contents());
+    let names = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_name}"]);
+    assert_eq!(names.trim(), "my logs", "tmux should know the name");
+
+    // The mode label, on the bar's first columns, is a switch.
+    tile.send(&press(3, 29));
+    tile.send(&release(3, 29));
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(&press(3, 29));
+    tile.send(&release(3, 29));
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(10)), "{}", tile.contents());
+
+    tile.quit();
+}

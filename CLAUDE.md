@@ -159,6 +159,11 @@ directly by tests.
   into its own window (pane ids, processes and scrollback survive), list the
   windows to learn where each pane went, and graft the parsed layout into the
   leaf's slot with tmux's proportions as weights.
+- **A pane's name is its tmux window's name.** Renaming (`,`) runs
+  `rename-window -- <name>`, which also turns `automatic-rename` off for that
+  window, and the `%window-renamed` notification keeps the leaf title in step.
+  A ttree-tile-only label would be overwritten the next time tmux auto-renamed
+  the window. An empty name sets `automatic-rename on` again.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.

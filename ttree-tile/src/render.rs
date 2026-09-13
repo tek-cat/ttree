@@ -28,7 +28,7 @@ use crate::sidebar::{self, RowKind, View};
 use crate::terms::Terms;
 use crate::tree::{content_rect, Layout, NodeId, Tree, MIN_LEAF};
 
-/// A modal text prompt (importing a window by id or name).
+/// A modal text prompt (importing a window, renaming a pane).
 pub struct Prompt {
     pub title: String,
     pub input: String,
@@ -414,35 +414,44 @@ fn draw_banner(frame: &mut Frame, body: Rect, attempts: u32, reason: Option<&str
     );
 }
 
+/// The mode label in the bar, which doubles as the button that switches modes.
+pub fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => " NORMAL ",
+        Mode::Interactive => " INTERACT ",
+        Mode::Resize => " RESIZE ",
+        Mode::Prefix => " PREFIX ",
+    }
+}
+
+/// Where the mode label sits. Drawing and clicking both go through this, so a
+/// click on the label cannot miss it when the label changes width.
+pub fn mode_pill(bar: Rect, mode: Mode) -> Rect {
+    Rect::new(bar.x, bar.y, (mode_label(mode).len() as u16).min(bar.width), 1)
+}
+
 fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
     let theme = ctx.theme;
     let bar_style = Style::default().bg(theme.bar_bg).fg(theme.bar_fg);
     frame.render_widget(Paragraph::new("").style(bar_style), bar);
 
     let p = ctx.prefix_label;
-    let (label, hints) = match (ctx.mode, ctx.sidebar.prefs.view, ctx.sidebar.prefs.visible) {
-        (Mode::Normal, View::Sessions, true) => (
-            " NORMAL ",
-            "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string(),
-        ),
-        (Mode::Normal, _, _) => (
-            " NORMAL ",
-            "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  x close  t/Tab sidebar  ? help  q quit"
-                .to_string(),
-        ),
-        (Mode::Interactive, _, _) => (
-            " INTERACT ",
-            format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane"),
-        ),
-        (Mode::Resize, _, _) => {
-            (" RESIZE ", "h/j/k/l move the border that way  Esc done".to_string())
+    let hints = match (ctx.mode, ctx.sidebar.prefs.view, ctx.sidebar.prefs.visible) {
+        (Mode::Normal, View::Sessions, true) => {
+            "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string()
         }
-        (Mode::Prefix, _, _) => (
-            " PREFIX ",
-            format!("d  back to normal    a command key    {p} again sends it through"),
-        ),
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  t/Tab sidebar  ? help  q quit"
+            .to_string(),
+        (Mode::Interactive, _, _) => {
+            format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
+        }
+        (Mode::Resize, _, _) => "h/j/k/l move the border that way  Esc done".to_string(),
+        (Mode::Prefix, _, _) => {
+            format!("d  back to normal    a command key    {p} again sends it through")
+        }
     };
-    let pill = Rect::new(bar.x, bar.y, (label.len() as u16).min(bar.width), 1);
+    let label = mode_label(ctx.mode);
+    let pill = mode_pill(bar, ctx.mode);
     frame.render_widget(
         Paragraph::new(label).style(
             Style::default().bg(theme.pill_bg).fg(theme.pill_fg).add_modifier(Modifier::BOLD),
@@ -850,6 +859,22 @@ mod tests {
             let last = out.lines().last().unwrap();
             assert!(last.contains(want), "{mode:?} bar was {last}");
         }
+    }
+
+    #[test]
+    fn the_mode_label_is_drawn_exactly_where_a_click_is_looked_for() {
+        let (h, _a, _b) = harness();
+        for mode in [Mode::Normal, Mode::Interactive, Mode::Resize, Mode::Prefix] {
+            let out = draw(&h, Rect::new(0, 0, 100, 24), mode, None, false);
+            let last: Vec<char> = out.lines().last().unwrap().chars().collect();
+            let pill = mode_pill(Rect::new(0, 23, 100, 1), mode);
+            let drawn: String =
+                last[pill.x as usize..(pill.x + pill.width) as usize].iter().collect();
+            assert_eq!(drawn, mode_label(mode), "{mode:?}");
+            assert_eq!(pill.y, 23);
+        }
+        // A bar narrower than the label clips it rather than overflowing.
+        assert_eq!(mode_pill(Rect::new(0, 0, 4, 1), Mode::Interactive).width, 4);
     }
 
     #[test]

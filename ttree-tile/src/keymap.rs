@@ -61,6 +61,8 @@ pub enum Command {
     ToggleHelp,
     /// Ask which window to pull in from elsewhere on the tmux server.
     PromptImport,
+    /// Ask for a new name for the focused pane's tmux window.
+    PromptRename,
     ToggleSidebar,
     /// Swap the sidebar between the workspace tree and the server tree.
     SwitchSidebarView,
@@ -162,6 +164,8 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('u') => Command::Do(Action::Unpack),
         KeyCode::Char('r') => Command::EnterResize,
         KeyCode::Char('i') => Command::PromptImport,
+        // tmux's own rename-window binding.
+        KeyCode::Char(',') => Command::PromptRename,
         KeyCode::Char('t') => Command::ToggleSidebar,
         KeyCode::Tab => Command::SwitchSidebarView,
         KeyCode::Char('?') => Command::ToggleHelp,
@@ -243,6 +247,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("x", "close the pane (asks first)"),
     ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
+    (",", "rename the pane (its tmux window; empty restores automatic naming)"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
     ("q / C-c", "quit (panes keep running in tmux)"),
     ("", ""),
@@ -299,6 +304,9 @@ mod tests {
         assert_eq!(resolve(Mode::Normal, &plain('e')), Command::ToggleSplit);
         assert_eq!(resolve(Mode::Normal, &plain('r')), Command::EnterResize);
         assert_eq!(resolve(Mode::Normal, &plain('i')), Command::PromptImport);
+        assert_eq!(resolve(Mode::Normal, &plain(',')), Command::PromptRename);
+        // And from inside a pane, through the prefix, as in tmux.
+        assert_eq!(resolve(Mode::Prefix, &plain(',')), Command::PromptRename);
         assert_eq!(resolve(Mode::Normal, &plain('u')), Command::Do(Action::Unpack));
         assert_eq!(resolve(Mode::Normal, &plain('t')), Command::ToggleSidebar);
         assert_eq!(
