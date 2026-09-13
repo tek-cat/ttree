@@ -1297,3 +1297,123 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
     drop(tmux);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Each row of what a pane draws: its history view when one is open.
+fn shown_rows(terms: &Terms, pane: &str) -> Vec<String> {
+    terms
+        .get(pane)
+        .and_then(|t| {
+            t.lock().ok().map(|t| {
+                let cols = t.shown().size().1;
+                t.shown().rows(0, cols).collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn live_rows(terms: &Terms, pane: &str) -> Vec<String> {
+    terms
+        .get(pane)
+        .and_then(|t| {
+            t.lock().ok().map(|t| {
+                let cols = t.parser.screen().size().1;
+                t.parser.screen().rows(0, cols).collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// The number in a `LINE-<n>` row.
+fn line_number(row: &str) -> Option<u32> {
+    row.trim().strip_prefix("LINE-")?.parse().ok()
+}
+
+#[tokio::test]
+async fn the_wheel_reads_a_panes_tmux_history_and_comes_back_to_the_live_screen() {
+    let tmux = TestTmux::new("history");
+    let area = Rect::new(0, 0, 80, 24);
+    let (mut engine, terms) = start(&tmux, "tile", area, false).await;
+    let _ = engine.relayout(area);
+    let leaf = first_leaf(&engine);
+    let (window, pane) = {
+        let l = engine.tree.leaf(leaf).unwrap();
+        (l.window.clone(), l.pane.clone())
+    };
+    // A few hundred lines of output, then a program that sits there, started
+    // by tmux rather than typed at a shell that may still be starting.
+    tmux.run(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        &window,
+        "sh -c 'i=1; while [ $i -le 300 ]; do echo LINE-$i; i=$((i+1)); done; exec cat'",
+    ])
+    .await;
+    assert!(
+        eventually(&mut engine, Duration::from_secs(20), |_| {
+            live_rows(&terms, &pane).iter().any(|r| r.trim() == "LINE-300")
+        })
+        .await,
+        "the output never arrived: {:?}",
+        live_rows(&terms, &pane)
+    );
+    let live = live_rows(&terms, &pane);
+    let top = line_number(&live[0]).expect("the screen starts with a line of output");
+    assert!(top > 200, "not enough output to scroll through: {live:?}");
+
+    // Up one step: the three lines above the screen come into view at the top.
+    engine.apply(Action::ScrollHistory { node: leaf, lines: 3 }).await.unwrap();
+    assert!(
+        eventually(&mut engine, Duration::from_secs(10), |_| terms.history_offset(&pane)
+            == Some(3))
+        .await,
+        "the history view never opened"
+    );
+    let shown = shown_rows(&terms, &pane);
+    assert_eq!(line_number(&shown[0]), Some(top - 3), "{shown:?}");
+    assert_eq!(shown.len(), live.len(), "exactly the rows the pane shows");
+
+    // Output keeps arriving into the live screen underneath, and the view
+    // stays where it is.
+    tmux.run(&["send-keys", "-t", &pane, "-l", "TYPED-WHILE-BACK"]).await;
+    assert!(
+        eventually(&mut engine, Duration::from_secs(10), |_| {
+            live_rows(&terms, &pane).iter().any(|r| r.contains("TYPED-WHILE-BACK"))
+        })
+        .await,
+        "live output stopped while the history view was open"
+    );
+    assert_eq!(shown_rows(&terms, &pane), shown, "live output disturbed the view");
+
+    // Far past the oldest line is the oldest line, not a nearly empty screen.
+    engine.apply(Action::ScrollHistory { node: leaf, lines: 100_000 }).await.unwrap();
+    assert!(
+        eventually(&mut engine, Duration::from_secs(10), |_| {
+            shown_rows(&terms, &pane).first().map(|r| r.trim().to_string()).as_deref()
+                == Some("LINE-1")
+        })
+        .await,
+        "the top of history was not shown: {:?}",
+        shown_rows(&terms, &pane)
+    );
+    assert_eq!(line_number(&shown_rows(&terms, &pane)[1]), Some(2));
+
+    // All the way back down is the live screen again, as it is by now.
+    engine.apply(Action::ScrollHistory { node: leaf, lines: -100_000 }).await.unwrap();
+    assert_eq!(terms.history_offset(&pane), None);
+    let back = shown_rows(&terms, &pane);
+    assert!(back.iter().any(|r| r.trim() == "LINE-300"), "{back:?}");
+    assert!(back.iter().any(|r| r.contains("TYPED-WHILE-BACK")), "{back:?}");
+
+    // A key sent to the pane leaves its history too.
+    engine.apply(Action::ScrollHistory { node: leaf, lines: 3 }).await.unwrap();
+    assert!(
+        eventually(&mut engine, Duration::from_secs(10), |_| terms.history_offset(&pane)
+            == Some(3))
+        .await
+    );
+    engine.apply(Action::InputTo { node: leaf, bytes: b"x".to_vec() }).await.unwrap();
+    assert_eq!(terms.history_offset(&pane), None, "typing is about the live screen");
+
+    engine.shutdown();
+}

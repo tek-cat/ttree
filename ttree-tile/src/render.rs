@@ -255,7 +255,13 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     };
 
     // The title carries the facts that change how the pane behaves: extra tmux
-    // panes inside the window, flow control kicking in.
+    // panes inside the window, flow control kicking in, and how far back into
+    // its history it is scrolled.
+    let (paused, history) = ctx
+        .terms
+        .get(&leaf.pane)
+        .and_then(|t| t.lock().ok().map(|t| (t.paused, t.history_offset())))
+        .unwrap_or((false, None));
     let mut title = String::new();
     title.push(' ');
     if leaf.title.is_empty() {
@@ -267,12 +273,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         // Only the active pane is drawn, so say so, and say how to fix it.
         title.push_str(&format!(" [{} tmux panes, u unpacks]", leaf.panes));
     }
-    if ctx
-        .terms
-        .get(&leaf.pane)
-        .map(|t| t.lock().map(|t| t.paused).unwrap_or(false))
-        .unwrap_or(false)
-    {
+    if let Some(offset) = history {
+        title.push_str(&format!(" [history -{offset}]"));
+    }
+    if paused {
         title.push_str(" [paused]");
     }
     title.push(' ');
@@ -308,7 +312,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         return;
     };
     let Ok(guard) = term.lock() else { return };
-    let screen = guard.parser.screen();
+    // A pane scrolled back shows its history view; its live screen keeps
+    // taking output underneath.
+    let screen = guard.shown();
+    let scrolled_back = guard.history_offset().is_some();
 
     // A screen whose size does not match the rect is a pane tmux has not been
     // told about yet (mid-drag, or one frame behind a resize). Clearing first
@@ -323,9 +330,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     let cursor = tui_term::widget::Cursor::default().visibility(false);
     frame.render_widget(tui_term::widget::PseudoTerminal::new(screen).cursor(cursor), content);
 
-    // And only where keys actually go: in normal mode they are commands.
+    // And only where keys actually go: in normal mode they are commands, and
+    // nothing is typed into history.
     let typing = matches!(ctx.mode, Mode::Interactive | Mode::Prefix);
-    if focused && typing && !screen.hide_cursor() {
+    if focused && typing && !scrolled_back && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
         if row < content.height && col < content.width {
             frame.set_cursor_position((content.x + col, content.y + row));
@@ -901,6 +909,30 @@ mod tests {
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"hello from tmux");
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
         assert!(out.contains("hello from tmux"), "{out}");
+    }
+
+    #[test]
+    fn a_scrolled_back_pane_draws_its_history_and_says_how_far_back() {
+        let (h, _a, _b) = harness();
+        let area = Rect::new(0, 0, 80, 24);
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"live output");
+        h.terms.aim_history("%1", 42, 100, 22, 38);
+        h.terms.fill_history("%1", 42, 22, 38, Some(b"\x1b[H\x1b[2JLINE-7"));
+        let out = draw(&h, area, Mode::Normal, None, false);
+        assert!(out.contains("LINE-7"), "{out}");
+        assert!(!out.contains("live output"), "the live screen shows through:\n{out}");
+        assert!(out.contains("left [history -42]"), "the chrome does not say so:\n{out}");
+
+        // History has no cursor to type at, even in the focused pane inside it.
+        h.terms.aim_history("%2", 3, 100, 22, 38);
+        h.terms.fill_history("%2", 3, 22, 38, Some(b"old"));
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let typing = render_to(&h, area, Mode::Interactive, None, false, hidden, &[], None, None);
+        assert!(!typing.backend().cursor_visible(), "a cursor was placed over history");
+
+        h.terms.close_history("%1");
+        let out = draw(&h, area, Mode::Normal, None, false);
+        assert!(out.contains("live output") && !out.contains("left [history"), "{out}");
     }
 
     #[test]

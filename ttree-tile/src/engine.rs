@@ -104,6 +104,13 @@ pub enum Action {
         node: NodeId,
         bytes: Vec<u8>,
     },
+    /// Scroll a leaf's pane through its tmux history, `lines` back (negative
+    /// towards the live screen). Only the authority's own wheel asks for this;
+    /// see [`crate::history`].
+    ScrollHistory {
+        node: NodeId,
+        lines: i32,
+    },
 }
 
 /// tmux notifications, queued for the render loop.
@@ -568,6 +575,43 @@ impl Engine {
                 }
             }
             Action::InputTo { node, bytes } => self.send_input(node, &bytes),
+            Action::ScrollHistory { node, lines } => self.scroll_history(node, lines).await?,
+        }
+        Ok(())
+    }
+
+    /// Scroll a pane's history view and read what it shows at the new offset.
+    ///
+    /// Two requests over the one control connection, no process and nothing
+    /// polled. The history size is asked for first, every step, because the
+    /// offset has to be clamped before capturing: a start above the oldest line
+    /// makes `capture-pane` return a single line, not the top screenful, and a
+    /// pane keeps writing history while its view is open. The capture then
+    /// fills the view on the reader task when it comes back. Only one capture
+    /// per pane is out at a time; a step taken meanwhile is dropped.
+    async fn scroll_history(&mut self, id: NodeId, lines: i32) -> Result<()> {
+        let Some(leaf) = self.tree.leaf(id) else { return Ok(()) };
+        let (pane, content) = (leaf.pane.clone(), content_rect(leaf.rect));
+        if pane.is_empty() || self.terms.history_pending(&pane) {
+            return Ok(());
+        }
+        let Some(ctl) = self.ctl.as_ref() else { return Ok(()) };
+        let reply = ctl.command(crate::history::size_cmd(&pane)).await?;
+        let Some(history) = crate::history::parse_size(&reply) else { return Ok(()) };
+        let (rows, cols) = (content.height.max(1), content.width.max(1));
+        let Some(offset) = self.terms.aim_history(&pane, lines, history, rows, cols) else {
+            return Ok(());
+        };
+        let terms = self.terms.clone();
+        let target = pane.clone();
+        let sent =
+            ctl.command_then(&[crate::history::capture_cmd(&pane, offset, rows)], move |replies| {
+                let painted = replies.first().and_then(|r| crate::history::painted(r, rows));
+                terms.fill_history(&target, offset, rows, cols, painted.as_deref());
+            });
+        if sent.is_err() {
+            // Nothing will come back, so the view must not wait for it.
+            self.terms.fill_history(&pane, offset, rows, cols, None);
         }
         Ok(())
     }
@@ -668,6 +712,9 @@ impl Engine {
         if leaf.pane.is_empty() {
             return;
         }
+        // Whatever is sent is about the live screen, so a pane scrolled back
+        // into its history shows that again.
+        self.terms.close_history(&leaf.pane);
         if let Some(ctl) = &self.ctl {
             let _ = ctl.send(tmux_tile::send_keys_cmd(&leaf.pane, bytes));
         }
@@ -1245,7 +1292,8 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         | Action::Unpack
         | Action::UnpackAll
         | Action::Input(_)
-        | Action::InputTo { .. } => return None,
+        | Action::InputTo { .. }
+        | Action::ScrollHistory { .. } => return None,
     };
     Some(changed)
 }

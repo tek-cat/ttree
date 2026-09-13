@@ -85,6 +85,14 @@ ttree-tile --import @4            # pull an existing window in, still running
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program
   running there.
+- **The wheel scrolls a pane's tmux history** when the program in it did not ask
+  for the mouse (a shell, a build log), and still goes to the program when it
+  did. ttree-tile reads the rows the pane shows at each step with `capture-pane`
+  and draws them in place of the live screen, with `[history -N]` in the pane's
+  title; output keeps arriving underneath. Scrolling back to the bottom,
+  `Enter`, or a key sent to the pane returns to the live screen. A second
+  instance following the workspace stays on the live screen: history is read
+  through the one tmux connection the first instance holds.
 - The arrangement and the sidebar's state are saved automatically to
   `~/.config/ttree/tile-layout-<session>.toml`, so quitting and starting again
   reattaches to every window still running, and anything someone else added

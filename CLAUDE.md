@@ -75,6 +75,10 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   leaves whose rect actually changed.
 - **`terms.rs`** - per-pane vt100 screens keyed by pane id, fed straight from
   the control client's reader task, plus the `Wake` the render loop waits on.
+  Each can hold a history view drawn in its place.
+- **`history.rs`** - the wheel over a pane: the forward-or-scroll decision,
+  offset clamping, and the `capture-pane` commands and replies, as pure
+  functions.
 - **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
   strips and stacks, and the shared geometry the mouse hit-tests against.
 - **`keymap.rs`** - two modes mirroring ttree's tree and preview: normal mode
@@ -202,6 +206,23 @@ directly by tests.
   and release that follow, clamped into its content, before the sidebar or
   hit testing see them; otherwise a selection dragged past the pane's edge
   never ends, because its release is dropped elsewhere.
+- **History is captured, not copy mode.** A wheel over a pane whose program
+  did not ask for the mouse scrolls the pane's tmux history. tmux's copy mode
+  cannot show it here: a control client gets only a program's bytes in
+  `%output`, never tmux's drawing, so a pane in copy mode sends nothing. Each
+  step asks `#{history_size}` and then `capture-pane -p -e -N -S -<offset>`
+  for exactly the rows the pane shows, over the control connection, into a
+  `vt100::Parser` of its own that is drawn in place of the live screen, with
+  `[history -N]` in the title. The offset is clamped before capturing, because
+  a start above the oldest line returns one line rather than the top
+  screenful. One capture per pane is out at a time (a step meanwhile is
+  dropped), and nothing polls. Live output keeps going into the real screen
+  underneath. Offset 0, `Enter`, any input sent to the pane, a resize or a
+  reseed drop the view. History stays with the authority: `capture-pane`
+  needs the one control connection, and the view is per viewer, so serving
+  followers would mean a view per follower on the authority and a screen
+  shipped back per step. A follower's wheel over such a pane leaves it on the
+  live screen and says in the bar where scrolling works.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

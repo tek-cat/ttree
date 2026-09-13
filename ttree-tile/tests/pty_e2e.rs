@@ -1558,3 +1558,70 @@ fn a_named_snapshot_is_saved_with_s_and_listed_with_r() {
     assert!(tile.wait_for(" Workspace", Duration::from_secs(10)), "{}", tile.contents());
     tile.quit();
 }
+
+fn wheel_up(col: u16, row: u16) -> Vec<u8> {
+    sgr(64, col, row, true)
+}
+
+fn wheel_down(col: u16, row: u16) -> Vec<u8> {
+    sgr(65, col, row, true)
+}
+
+/// The numbers of the `LINE-<n>` rows on screen.
+fn line_numbers(screen: &str) -> Vec<u32> {
+    screen
+        .lines()
+        .filter_map(|l| {
+            let at = l.find("LINE-")?;
+            l[at + 5..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn the_wheel_over_a_shell_scrolls_its_tmux_history_and_the_chrome_says_so() {
+    let tmux = TestTmux::new("history");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(
+        &tmux,
+        &window,
+        "sh -c 'i=1; while [ $i -le 300 ]; do echo LINE-$i; i=$((i+1)); done; exec cat'",
+    );
+    assert!(tile.wait_for("LINE-300", Duration::from_secs(20)), "{}", tile.contents());
+    std::thread::sleep(Duration::from_millis(300));
+    let lowest = line_numbers(&tile.panes()).into_iter().min().expect("output on screen");
+    assert!(lowest > 200, "not enough output to scroll through:\n{}", tile.contents());
+
+    // A plain shell never asked for the mouse, so the wheel over it reads the
+    // pane's tmux history. A notch sent while a capture is out is dropped, so
+    // keep turning until an earlier line shows.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut back = false;
+    while Instant::now() < deadline {
+        tile.send(&wheel_up(SIDEBAR + 10, 10));
+        if tile.wait_until(Duration::from_millis(300), |s| {
+            line_numbers(s).iter().any(|n| *n < lowest) && s.contains("[history -")
+        }) {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "the wheel did not show earlier output:\n{}", tile.contents());
+
+    // And all the way back down is the live screen again.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && tile.contents().contains("[history -") {
+        tile.send(&wheel_down(SIDEBAR + 10, 10));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        tile.wait_until(Duration::from_secs(5), |s| !s.contains("[history -")
+            && s.contains("LINE-300")),
+        "never came back to the live screen:\n{}",
+        tile.contents()
+    );
+    tile.quit();
+}

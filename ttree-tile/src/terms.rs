@@ -76,6 +76,46 @@ pub struct LeafTerm {
     /// output land inside a copy split across chunks, and a bell there ended
     /// the copy early with the wrong text.
     clipboard: Osc52Relay,
+    /// The pane scrolled back into its tmux history, drawn instead of the live
+    /// screen while it is open. See [`crate::history`].
+    history: Option<History>,
+}
+
+/// A pane scrolled back into its tmux history.
+///
+/// A parser of its own, so the live screen keeps taking the pane's output
+/// underneath while this is on screen and nothing is missed or disturbed:
+/// leaving shows the live screen as it is by then.
+struct History {
+    /// Lines back from the live screen. Never 0 once filled: coming back to 0
+    /// drops the view.
+    offset: u32,
+    /// A capture is out for this pane.
+    pending: bool,
+    /// The first capture has come back; until then the live screen shows.
+    filled: bool,
+    parser: vt100::Parser,
+}
+
+impl History {
+    fn new(rows: u16, cols: u16) -> Self {
+        History {
+            offset: 0,
+            pending: false,
+            filled: false,
+            parser: vt100::Parser::new(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN), 0),
+        }
+    }
+
+    /// Draw a capture of the view at `offset`, at the size it was read for.
+    fn fill(&mut self, offset: u32, rows: u16, cols: u16, bytes: &[u8]) {
+        let mut parser = vt100::Parser::new(rows.max(MIN_SCREEN), cols.max(MIN_SCREEN), 0);
+        parser.process(bytes);
+        self.parser = parser;
+        self.offset = offset;
+        self.pending = false;
+        self.filled = true;
+    }
 }
 
 /// How long an open synchronized update may hold a pane's output back before
@@ -127,6 +167,7 @@ impl LeafTerm {
             held: Vec::new(),
             held_since: None,
             clipboard: Osc52Relay::default(),
+            history: None,
         }
     }
 
@@ -189,11 +230,27 @@ impl LeafTerm {
         }
     }
 
+    /// The screen to draw: the history view while one is on screen, otherwise
+    /// the live one.
+    pub fn shown(&self) -> &vt100::Screen {
+        match self.history.as_ref().filter(|h| h.filled) {
+            Some(view) => view.parser.screen(),
+            None => self.parser.screen(),
+        }
+    }
+
+    /// How far back this pane is scrolled, when its history view is on screen.
+    pub fn history_offset(&self) -> Option<u32> {
+        self.history.as_ref().filter(|h| h.filled).map(|h| h.offset)
+    }
+
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let screen = self.parser.screen();
         if screen.size() == (rows.max(MIN_SCREEN), cols.max(MIN_SCREEN)) {
             return;
         }
+        // The history view's lines were captured for the old width.
+        self.history = None;
         // Held output was laid out for the old size; let it land first.
         if self.held_since.is_some() {
             self.release();
@@ -214,6 +271,10 @@ impl LeafTerm {
             parser.screen_mut().set_size(size.0, size.1);
         }
         self.parser = parser;
+        // A reseed follows a reconnect or a pane change, and a history capture
+        // that was out went with the old connection: keeping the view would
+        // leave the pane waiting for a reply that never comes.
+        self.history = None;
         // Held bytes and an open update belonged to the screen just replaced.
         self.sync = SyncScan::default();
         self.held.clear();
@@ -349,6 +410,97 @@ impl Terms {
     /// The screen's generation, for the renderer's skip check.
     pub fn generation(&self, pane: &str) -> u64 {
         self.get(pane).and_then(|t| t.lock().ok().map(|t| t.generation)).unwrap_or(0)
+    }
+
+    /// Whether a history capture is already out for this pane.
+    pub fn history_pending(&self, pane: &str) -> bool {
+        self.get(pane)
+            .and_then(|t| t.lock().ok().map(|t| t.history.as_ref().is_some_and(|h| h.pending)))
+            .unwrap_or(false)
+    }
+
+    /// Scroll a pane's history view `lines` from where it is (positive going
+    /// back), for a pane tmux says holds `history` lines, drawn at `rows` x
+    /// `cols`.
+    ///
+    /// Returns the offset to capture, and marks the capture as out. `None`
+    /// when there is nothing to ask tmux for: a capture is already out (one
+    /// at a time, so a spun wheel cannot queue a hundred), the view is already
+    /// as far as it goes, or it came back to the live screen, which drops it.
+    pub fn aim_history(
+        &self,
+        pane: &str,
+        lines: i32,
+        history: u32,
+        rows: u16,
+        cols: u16,
+    ) -> Option<u32> {
+        let term = self.get(pane)?;
+        let mut term = term.lock().ok()?;
+        if term.history.as_ref().is_some_and(|h| h.pending) {
+            return None;
+        }
+        let current = term.history.as_ref().map(|h| h.offset).unwrap_or(0);
+        let next = crate::history::clamp_offset(current, lines, history);
+        if next == 0 {
+            // Everything the pane printed meanwhile is already on the live
+            // screen, so dropping the view is all leaving takes.
+            if term.history.take().is_some() {
+                drop(term);
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.wake_loop();
+            }
+            return None;
+        }
+        if next == current {
+            return None;
+        }
+        let view = term.history.get_or_insert_with(|| History::new(rows, cols));
+        view.pending = true;
+        Some(next)
+    }
+
+    /// A history capture came back: `bytes` draws the whole view at `offset`,
+    /// or is `None` when the capture failed, which puts the pane back on its
+    /// live screen rather than leaving it waiting.
+    pub fn fill_history(
+        &self,
+        pane: &str,
+        offset: u32,
+        rows: u16,
+        cols: u16,
+        bytes: Option<&[u8]>,
+    ) {
+        let Some(term) = self.get(pane) else { return };
+        if let Ok(mut term) = term.lock() {
+            match bytes {
+                // A view closed while its capture was out stays closed.
+                Some(bytes) => {
+                    if let Some(view) = term.history.as_mut() {
+                        view.fill(offset, rows, cols, bytes);
+                    }
+                }
+                None => term.history = None,
+            }
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.wake_loop();
+    }
+
+    /// Leave a pane's history view. Returns whether one was open.
+    pub fn close_history(&self, pane: &str) -> bool {
+        let Some(term) = self.get(pane) else { return false };
+        let closed = term.lock().ok().and_then(|mut t| t.history.take()).is_some();
+        if closed {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.wake_loop();
+        }
+        closed
+    }
+
+    /// How far back a pane is scrolled, when its history view is on screen.
+    pub fn history_offset(&self, pane: &str) -> Option<u32> {
+        self.get(pane).and_then(|t| t.lock().ok().and_then(|t| t.history_offset()))
     }
 }
 
@@ -583,6 +735,100 @@ mod tests {
             .contains("fresh and after"));
         // A pane closed before its seed came back is not brought back.
         terms.reset("%9", 3, 10, b"ghost");
+        assert!(terms.get("%9").is_none());
+    }
+
+    fn shown(terms: &Terms, pane: &str) -> String {
+        terms.get(pane).unwrap().lock().unwrap().shown().contents()
+    }
+
+    #[test]
+    fn a_history_view_is_drawn_in_place_of_the_live_screen_until_it_is_back_at_zero() {
+        let terms = Terms::new();
+        terms.ensure("%1", 3, 20);
+        terms.output("%1", b"live");
+        assert_eq!(terms.history_offset("%1"), None);
+
+        // Nothing is shown until the capture comes back, and only one capture
+        // may be out for a pane at a time.
+        assert_eq!(terms.aim_history("%1", 3, 100, 3, 20), Some(3));
+        assert!(terms.history_pending("%1"));
+        assert_eq!(
+            terms.aim_history("%1", 3, 100, 3, 20),
+            None,
+            "a second request while one is out"
+        );
+        assert_eq!(terms.history_offset("%1"), None);
+        assert!(shown(&terms, "%1").contains("live"));
+
+        let writes = terms.write_count();
+        terms.fill_history("%1", 3, 3, 20, Some(b"\x1b[H\x1b[2JLINE-7"));
+        assert!(terms.write_count() > writes, "the loop has to draw it");
+        assert!(!terms.history_pending("%1"));
+        assert_eq!(terms.history_offset("%1"), Some(3));
+        assert_eq!(shown(&terms, "%1").trim(), "LINE-7");
+
+        // Output keeps landing on the live screen underneath, untouched by the
+        // view and not shown over it.
+        terms.output("%1", b" and more");
+        assert_eq!(shown(&terms, "%1").trim(), "LINE-7");
+        let live = terms.get("%1").unwrap().lock().unwrap().parser.screen().contents();
+        assert_eq!(live.trim(), "live and more");
+
+        // Already at the oldest line: nothing to fetch.
+        terms.fill_history("%1", 3, 3, 20, Some(b"LINE-7"));
+        assert_eq!(terms.aim_history("%1", 3, 3, 3, 20), None);
+
+        // Back down to zero drops the view, with no request, and the live
+        // screen shows everything that arrived meanwhile.
+        let writes = terms.write_count();
+        assert_eq!(terms.aim_history("%1", -3, 100, 3, 20), None);
+        assert_eq!(terms.history_offset("%1"), None);
+        assert!(terms.write_count() > writes, "the loop has to draw the live screen again");
+        assert_eq!(shown(&terms, "%1").trim(), "live and more");
+
+        // A pane with no history never opens a view.
+        assert_eq!(terms.aim_history("%1", 3, 0, 3, 20), None);
+        assert_eq!(terms.history_offset("%1"), None);
+    }
+
+    #[test]
+    fn a_failed_capture_a_close_a_resize_or_a_reseed_leave_the_history_view() {
+        let open = |terms: &Terms| {
+            terms.aim_history("%1", 3, 100, 3, 20);
+            terms.fill_history("%1", 3, 3, 20, Some(b"LINE-7"));
+            assert_eq!(terms.history_offset("%1"), Some(3));
+        };
+        let terms = Terms::new();
+        terms.ensure("%1", 3, 20);
+
+        // A capture that failed (the pane went away) is the live screen again,
+        // and not stuck waiting for a reply that will never come.
+        terms.aim_history("%1", 3, 100, 3, 20);
+        terms.fill_history("%1", 3, 3, 20, None);
+        assert_eq!(terms.history_offset("%1"), None);
+        assert!(!terms.history_pending("%1"));
+
+        open(&terms);
+        assert!(terms.close_history("%1"));
+        assert_eq!(terms.history_offset("%1"), None);
+        assert!(!terms.close_history("%1"), "nothing left to close");
+
+        // The lines were captured for the old width.
+        open(&terms);
+        terms.resize("%1", 5, 30);
+        assert_eq!(terms.history_offset("%1"), None);
+
+        // A reseed replaces the screen, and a reply that was out went with the
+        // old connection.
+        terms.aim_history("%1", 3, 100, 5, 30);
+        terms.reset("%1", 5, 30, b"fresh");
+        assert!(!terms.history_pending("%1"));
+        assert_eq!(terms.aim_history("%1", 3, 100, 5, 30), Some(3), "scrolling works again");
+
+        // Unknown panes have nothing to scroll.
+        assert_eq!(terms.aim_history("%9", 3, 100, 3, 20), None);
+        terms.fill_history("%9", 3, 3, 20, Some(b"ghost"));
         assert!(terms.get("%9").is_none());
     }
 

@@ -15,6 +15,7 @@
 pub mod app;
 pub mod engine;
 pub mod fx;
+pub mod history;
 pub mod hit;
 pub mod ipc;
 pub mod keymap;

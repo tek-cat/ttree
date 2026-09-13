@@ -263,6 +263,8 @@ trait Workspace {
     fn message(&self) -> Option<String>;
     /// Put a short line in this instance's bar.
     fn note(&mut self, text: String);
+    /// Scroll a pane through its tmux history, positive going back.
+    fn scroll_history(&mut self, node: NodeId, lines: i32);
 }
 
 struct ServerWs {
@@ -291,6 +293,9 @@ impl Workspace for ServerWs {
     }
     fn note(&mut self, text: String) {
         self.engine.note(text);
+    }
+    fn scroll_history(&mut self, node: NodeId, lines: i32) {
+        self.pending.push(Action::ScrollHistory { node, lines });
     }
 }
 
@@ -326,6 +331,14 @@ impl Workspace for ClientWs {
     }
     fn note(&mut self, text: String) {
         self.note = Some((text, Instant::now()));
+    }
+    /// History stays with the authority. Reading it takes `capture-pane`,
+    /// which only the one control connection may send, and the view is this
+    /// instance's own, so the authority would have to keep a view per follower
+    /// and ship each screen back. A follower stays on the live screen and says
+    /// where the wheel does work.
+    fn scroll_history(&mut self, _node: NodeId, _lines: i32) {
+        self.note("scrolling history works in the ttree-tile holding this workspace".into());
     }
 }
 
@@ -867,6 +880,10 @@ fn container_selected(tree: &Tree) -> bool {
 /// that pane first, since it is the one the keys will reach.
 fn enter_pane(ws: &mut dyn Workspace, ui: &mut UiState) {
     let Some(leaf) = ws.tree().focused_leaf() else { return };
+    // Typing is about the live screen, so going in leaves the pane's history.
+    if let Some(pane) = ws.tree().leaf(leaf).map(|l| l.pane.clone()) {
+        ws.terms().close_history(&pane);
+    }
     if ws.tree().focused != leaf {
         ws.request(Action::FocusNode(leaf));
     }
@@ -983,14 +1000,14 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         | MouseEventKind::ScrollDown
         | MouseEventKind::ScrollLeft
         | MouseEventKind::ScrollRight => match hit {
-            Hit::Leaf { id, local } => forward_mouse(ws, id, local, m),
+            Hit::Leaf { id, local } => wheel(ws, ui, id, local, m),
             // A header has nothing of its own to scroll, so the wheel there
             // scrolls the pane in use, as if over the middle of it.
             Hit::Tab { .. } | Hit::Chrome { .. } => {
                 if let Some(id) = ws.tree().focused_leaf() {
                     if let Some(content) = ui.rects.get(id).map(|r| content_rect(*r)) {
                         let local = (content.width / 2, content.height / 2);
-                        forward_mouse(ws, id, local, m);
+                        wheel(ws, ui, id, local, m);
                     }
                 }
             }
@@ -1096,6 +1113,29 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
     true
 }
 
+/// The mouse mode the program in a pane asked for.
+fn mouse_mode(ws: &dyn Workspace, id: NodeId) -> vt100::MouseProtocolMode {
+    ws.tree()
+        .leaf(id)
+        .and_then(|l| ws.terms().get(&l.pane))
+        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_mode()))
+        .unwrap_or(vt100::MouseProtocolMode::None)
+}
+
+/// A wheel over a pane: the program's when it asked for the mouse, and
+/// otherwise a scroll through the pane's tmux history, which over a shell or a
+/// build log used to do nothing at all.
+fn wheel(ws: &mut dyn Workspace, ui: &mut UiState, id: NodeId, local: (u16, u16), m: MouseEvent) {
+    match crate::history::wheel(&m.kind, mouse_mode(ws, id)) {
+        crate::history::Wheel::Forward => forward_mouse(ws, id, local, m),
+        crate::history::Wheel::Scroll(lines) => {
+            ui.dirty = true;
+            ws.scroll_history(id, lines);
+        }
+        crate::history::Wheel::Ignore => {}
+    }
+}
+
 /// Hand a mouse event to the program in a pane, in that pane's own
 /// coordinates, but only if it asked for mouse events at all.
 fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: MouseEvent) {
@@ -1103,12 +1143,7 @@ fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: Mouse
     if pane.is_empty() {
         return;
     }
-    let mode = ws
-        .terms()
-        .get(&pane)
-        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_mode()))
-        .unwrap_or(vt100::MouseProtocolMode::None);
-    if !should_forward_mouse(&m.kind, mode) {
+    if !should_forward_mouse(&m.kind, mouse_mode(ws, id)) {
         return;
     }
     // `encode_mouse` subtracts the offsets it is given, so handing it the local
@@ -1615,9 +1650,10 @@ fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
     }
 }
 
-/// Whether an action changes the layout, as opposed to just feeding a pane.
+/// Whether an action changes the layout, as opposed to just feeding a pane or
+/// scrolling this instance's view of one.
 fn is_structural(action: &Action) -> bool {
-    !matches!(action, Action::InputTo { .. } | Action::Input(_))
+    !matches!(action, Action::InputTo { .. } | Action::Input(_) | Action::ScrollHistory { .. })
 }
 
 fn snapshot_of(engine: &Engine) -> crate::ipc::ToClient {
@@ -2078,6 +2114,9 @@ mod tests {
         fn note(&mut self, text: String) {
             self.notes.push(text);
         }
+        fn scroll_history(&mut self, node: NodeId, lines: i32) {
+            self.asked.push(Action::ScrollHistory { node, lines });
+        }
     }
 
     /// Two panes side by side in a 100x30 terminal with the sidebar hidden, so
@@ -2217,6 +2256,45 @@ mod tests {
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
         assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
+    }
+
+    #[test]
+    fn a_wheel_over_a_pane_that_did_not_ask_for_the_mouse_scrolls_its_history() {
+        // Over a shell or a build log the wheel used to do nothing at all.
+        let (mut ws, mut ui, a, b) = two_panes();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::ScrollHistory { node: a, lines: crate::history::STEP },
+                Action::ScrollHistory { node: a, lines: -crate::history::STEP },
+            ]
+        );
+        assert!(ui.dirty, "the view has to be drawn again");
+
+        // Over a header it is the focused pane's history, as a forwarded
+        // wheel would have been.
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
+        assert_eq!(ws.asked, vec![Action::ScrollHistory { node: b, lines: crate::history::STEP }]);
+
+        // Once the program asks for the mouse, the wheel is its own again.
+        wants_mouse(&ws, "%1");
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert!(matches!(ws.asked.as_slice(), [Action::InputTo { node, .. }] if *node == a));
+    }
+
+    #[test]
+    fn entering_a_scrolled_back_pane_goes_back_to_its_live_screen() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        ws.terms.aim_history("%2", 3, 100, 27, 48);
+        ws.terms.fill_history("%2", 3, 27, 48, Some(b"old"));
+        assert_eq!(ws.terms.history_offset("%2"), Some(3));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert_eq!(ws.terms.history_offset("%2"), None, "typing is about the live screen");
     }
 
     #[test]
