@@ -168,31 +168,38 @@ struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
-        // Nothing here uses focus reporting, but an outer tmux, mosh or the
-        // terminal itself can leave mode 1004 on. Over a slow link crossterm
-        // can then split `\e[I` / `\e[O` into Escape, `[` and `I` keypresses,
-        // which in interactive mode reach the pane. ttree turns it off too.
-        let _ = execute!(io::stdout(), DisableFocusChange);
-        // Blank the alternate screen before the first frame. ratatui diffs
-        // against a buffer it assumes is empty and writes only the cells it
-        // paints, and mosh and GNU screen do not clear the alternate screen on
-        // entry, so whatever was there (a login greeting) showed through.
-        // ttree clears it for the same reason. A plain erase rather than
-        // `Terminal::clear`, which first asks the terminal where its cursor is
-        // and fails on one that does not answer.
-        execute!(io::stdout(), Clear(ClearType::All))?;
-        // Ask the terminal to report modified keys unambiguously, as ttree
-        // does. Without it Shift+Enter arrives as a plain `\r`, and Claude Code
-        // in a pane submits instead of starting a new line. A terminal that
-        // does not know the request ignores it.
-        let _ = execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
+        enter_terminal()?;
         Ok(TerminalGuard)
     }
+}
+
+/// Put the terminal in the state ttree-tile draws in. Apart from the guard so
+/// the terminal can be taken back after `tmux attach-session` had it.
+fn enter_terminal() -> Result<()> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    // Nothing here uses focus reporting, but an outer tmux, mosh or the
+    // terminal itself can leave mode 1004 on. Over a slow link crossterm
+    // can then split `\e[I` / `\e[O` into Escape, `[` and `I` keypresses,
+    // which in interactive mode reach the pane. ttree turns it off too.
+    let _ = execute!(io::stdout(), DisableFocusChange);
+    // Blank the alternate screen before the first frame. ratatui diffs
+    // against a buffer it assumes is empty and writes only the cells it
+    // paints, and mosh and GNU screen do not clear the alternate screen on
+    // entry, so whatever was there (a login greeting) showed through.
+    // ttree clears it for the same reason. A plain erase rather than
+    // `Terminal::clear`, which first asks the terminal where its cursor is
+    // and fails on one that does not answer.
+    execute!(io::stdout(), Clear(ClearType::All))?;
+    // Ask the terminal to report modified keys unambiguously, as ttree
+    // does. Without it Shift+Enter arrives as a plain `\r`, and Claude Code
+    // in a pane submits instead of starting a new line. A terminal that
+    // does not know the request ignores it.
+    let _ = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    Ok(())
 }
 
 impl Drop for TerminalGuard {
@@ -225,24 +232,197 @@ fn install_panic_hook(cleanup: Arc<dyn Fn() + Send + Sync>) {
     }));
 }
 
+/// How long the input thread waits for a key before checking whether it has
+/// been asked to leave the terminal alone.
+const INPUT_POLL: Duration = Duration::from_millis(100);
+
 /// Read terminal events on a dedicated thread.
 ///
-/// `event::read` blocks, and the loop has to wait on tmux output and socket
-/// traffic at the same time, so input arrives as messages like everything else.
-fn spawn_input_thread(wake: Arc<Wake>) -> mpsc::UnboundedReceiver<Event> {
+/// The loop has to wait on tmux output and socket traffic at the same time,
+/// so input arrives as messages like everything else. The thread waits with
+/// `event::poll` rather than blocking in `event::read`, because a blocked read
+/// cannot be called off: while `tmux attach-session` had the terminal it would
+/// have taken every other keystroke meant for tmux. See [`InputGate`].
+fn spawn_input_thread(wake: Arc<Wake>, gate: Arc<InputGate>) -> mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("ttree-tile-input".into())
-        .spawn(move || {
-            while let Ok(ev) = event::read() {
-                if tx.send(ev).is_err() {
-                    break;
-                }
-                wake.notify();
+        .spawn(move || loop {
+            if gate.hold() {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            match event::poll(INPUT_POLL) {
+                Ok(false) => {}
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                        wake.notify();
+                    }
+                    Err(_) => break,
+                },
+                Err(_) => break,
             }
         })
         .expect("spawning the input thread");
     rx
+}
+
+/// Lets the loop stop the input thread reading the terminal, so a program the
+/// terminal is handed to is its only reader.
+#[derive(Default)]
+struct InputGate {
+    /// The loop wants the terminal left alone.
+    paused: AtomicBool,
+    /// The reader has seen that and is not reading.
+    parked: AtomicBool,
+}
+
+impl InputGate {
+    /// Ask the reader to stop, and wait until it has.
+    ///
+    /// A reader mid-poll finishes that wait, and if a key was there reads it
+    /// first; that key was typed at ttree-tile, so it is ttree-tile's. `false`
+    /// if it never parked, which only happens when the thread is gone and so
+    /// is not reading either.
+    fn pause(&self, timeout: Duration) -> bool {
+        self.paused.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        while !self.parked.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// The reader's side: whether to leave the terminal alone for now.
+    ///
+    /// Clears `parked` before looking, so a `true` the loop sees can only be
+    /// one stored after this reader saw the pause, never a stale one from
+    /// before it went back to reading.
+    fn hold(&self) -> bool {
+        self.parked.store(false, Ordering::SeqCst);
+        if self.paused.load(Ordering::SeqCst) {
+            self.parked.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+}
+
+/// How to show another session from this terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachPlan {
+    /// Inside tmux on this workspace's server: move the client ttree-tile is
+    /// shown in, as ttree does, and leave the terminal alone.
+    SwitchClient,
+    /// Anywhere else: hand this terminal to a real `tmux attach-session` and
+    /// take it back when that detaches.
+    Attach,
+}
+
+/// `own_pane` is only set when ttree-tile runs in a pane on its own server,
+/// which is exactly when its client can simply be switched.
+fn attach_plan(own_pane: Option<&str>) -> AttachPlan {
+    match own_pane {
+        Some(_) => AttachPlan::SwitchClient,
+        None => AttachPlan::Attach,
+    }
+}
+
+fn attach_args(plan: AttachPlan, target: &str) -> [&str; 3] {
+    match plan {
+        AttachPlan::SwitchClient => ["switch-client", "-t", target],
+        AttachPlan::Attach => ["attach-session", "-t", target],
+    }
+}
+
+/// Hand the terminal to `run` and take it back afterwards.
+///
+/// The steps come in as arguments so their order is tested without a terminal:
+/// input stops before anything else can read the keys, the terminal is plain
+/// before tmux draws on it, and it is reclaimed, with input resumed, whatever
+/// `run` returned. ttree restores its terminal on every path the same way.
+async fn hand_over<T, Fut>(
+    gate: &InputGate,
+    release: impl FnOnce(),
+    run: impl FnOnce() -> Fut,
+    reclaim: impl FnOnce(),
+) -> T
+where
+    Fut: std::future::Future<Output = T>,
+{
+    gate.pause(Duration::from_secs(1));
+    release();
+    let out = run().await;
+    reclaim();
+    gate.resume();
+    out
+}
+
+/// Show another session from this terminal, then carry on here. `Err` is a
+/// note for the bar.
+async fn show_session(
+    socket: &TmuxSocket,
+    target: &str,
+    own_pane: Option<&str>,
+    gate: &InputGate,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> std::result::Result<(), String> {
+    let plan = attach_plan(own_pane);
+    let args = attach_args(plan, target);
+    match plan {
+        AttachPlan::SwitchClient => {
+            tmux_socket::run(socket, &args).await.map(|_| ()).map_err(|e| e.to_string())
+        }
+        AttachPlan::Attach => {
+            let status = hand_over(
+                gate,
+                restore_terminal,
+                || {
+                    let mut cmd = socket.command();
+                    // The socket already names the server; without these tmux
+                    // would refuse to nest inside whatever tmux this runs in.
+                    cmd.env_remove("TMUX").env_remove("TMUX_PANE").args(args);
+                    async move { cmd.status().await }
+                },
+                || {
+                    let _ = enter_terminal();
+                    // Every cell is tmux's now, not what ratatui last drew.
+                    let _ = terminal.clear();
+                },
+            )
+            .await;
+            match status {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!("tmux attach-session {target} ended with {s}")),
+                Err(e) => Err(format!("could not run tmux attach-session: {e}")),
+            }
+        }
+    }
+}
+
+/// After another program had the terminal: its size may have changed, every
+/// cell has to be drawn again, and the sessions view is out of date.
+fn after_handover(
+    terminal: &Terminal<CrosstermBackend<io::Stdout>>,
+    ui: &mut UiState,
+    term_area: &mut Rect,
+) {
+    if let Ok(size) = terminal.size() {
+        *term_area = Rect::new(0, 0, size.width, size.height);
+    }
+    ui.dirty = true;
+    ui.server_stale = true;
+    ui.last_draw = Instant::now() - FRAME;
 }
 
 // ---------------------------------------------------------------------------
@@ -340,11 +520,15 @@ impl Workspace for ClientWs {
 // ---------------------------------------------------------------------------
 
 /// What an open prompt is for, decided when it opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PromptFor {
     Import,
     Rename(NodeId),
     Snapshot,
+    /// A name for a new tmux session, from the sessions view.
+    NewSession,
+    /// A new name for the tmux session or window with this id.
+    RenameTarget(String),
 }
 
 struct UiState {
@@ -386,6 +570,9 @@ struct UiState {
     filter: Option<String>,
     /// Keys are going into the filter rather than to commands.
     filter_typing: bool,
+    /// A session to attach in this terminal, by id, for the loop to do: it
+    /// owns the terminal, which has to be handed over and taken back.
+    attach: Option<String>,
     sidebar_offset: usize,
     dragging_divider: bool,
     /// Where on the edge the drag started, relative to the divider, so the
@@ -445,6 +632,7 @@ impl UiState {
             snapshot_dir: crate::persist::snapshot_dir(),
             filter: None,
             filter_typing: false,
+            attach: None,
             sidebar_offset: 0,
             dragging_divider: false,
             divider_grab: 0,
@@ -615,6 +803,9 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     ui.fx.closed(rect);
                 }
             }
+            if matches!(action, Action::KillTarget(_)) {
+                ui.server_stale = true;
+            }
             if let Action::DeleteSnapshot(name) = &action {
                 // The list shows it gone now; the file goes when the request lands.
                 ui.snapshots.retain(|s| &s.name != name);
@@ -634,7 +825,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             KeyCode::Enter => {
                 let value = prompt.input.trim().to_string();
                 ui.prompt = None;
-                match ui.prompt_for {
+                match ui.prompt_for.clone() {
                     PromptFor::Import if !value.is_empty() => {
                         ui.server_stale = true;
                         ws.request(Action::Import(value));
@@ -645,6 +836,17 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     PromptFor::Rename(node) => ws.request(Action::Rename { node, name: value }),
                     // An empty name saves under the session's name.
                     PromptFor::Snapshot => ws.request(Action::SaveSnapshot(value)),
+                    // Unlike a pane, a session or window from this view has no
+                    // automatic name to hand back to, so empty means never mind.
+                    PromptFor::NewSession if !value.is_empty() => {
+                        ui.server_stale = true;
+                        ws.request(Action::NewSession(value));
+                    }
+                    PromptFor::RenameTarget(id) if !value.is_empty() => {
+                        ui.server_stale = true;
+                        ws.request(Action::RenameTarget { id, name: value });
+                    }
+                    PromptFor::NewSession | PromptFor::RenameTarget(_) => {}
                 }
             }
             KeyCode::Backspace => {
@@ -717,20 +919,9 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
 
     // The sessions view is for browsing, so in normal mode its movement keys
     // move its cursor rather than pane focus.
-    if ui.mode == Mode::Normal && ui.snapshots_view() && key.code == KeyCode::Char('x') {
-        let rows = sidebar_rows(ws, ui);
-        let selected = ui.browse.as_deref().and_then(|id| rows.iter().find(|r| r.id() == id));
-        if let Some(RowKind::Snapshot(name)) = selected.map(|r| r.kind.clone()) {
-            ui.confirm = Some((
-                format!("Delete snapshot {name}? Running panes are not touched."),
-                Action::DeleteSnapshot(name),
-            ));
-        }
-        return;
-    }
     if ui.mode == Mode::Normal && (ui.sessions_view() || ui.snapshots_view()) {
         let rows = sidebar_rows(ws, ui);
-        match crate::keymap::resolve_browse(&key) {
+        match crate::keymap::resolve_browse(ui.sidebar.view, &key) {
             crate::keymap::Browse::Other => {}
             browse => {
                 on_browse(ws, ui, browse, &rows);
@@ -918,6 +1109,14 @@ fn on_browse(
                 }
             }
             Browse::Back => ui.sidebar.view = View::Workspace,
+            Browse::Kill => {
+                if let Some(RowKind::Snapshot(name)) = selected.map(|r| r.kind) {
+                    ui.confirm = Some((
+                        format!("Delete snapshot {name}? Running panes are not touched."),
+                        Action::DeleteSnapshot(name),
+                    ));
+                }
+            }
             _ => {}
         }
         return;
@@ -980,9 +1179,81 @@ fn on_browse(
             _ => {}
         },
         Browse::Back => ui.sidebar.view = View::Workspace,
+        Browse::New => {
+            ui.prompt_for = PromptFor::NewSession;
+            ui.prompt = Some(Prompt {
+                title: "New session".into(),
+                input: String::new(),
+                hint: "created detached; Enter on one of its windows imports it".into(),
+            });
+        }
+        Browse::Rename => {
+            let Some(id) = selected.map(|r| r.id()) else { return };
+            let Some((session, window)) = sidebar::locate(&ui.server, &id) else { return };
+            // Starts from the current name, so a small fix is a small edit.
+            let (title, current) = match window {
+                Some(w) => ("Rename window", w.name.clone()),
+                None => ("Rename session", session.name.clone()),
+            };
+            ui.prompt_for = PromptFor::RenameTarget(id);
+            ui.prompt = Some(Prompt {
+                title: title.into(),
+                input: current,
+                hint: "renamed in tmux, for every client".into(),
+            });
+        }
+        Browse::Kill => {
+            let Some(id) = selected.map(|r| r.id()) else { return };
+            let Some((session, window)) = sidebar::locate(&ui.server, &id) else { return };
+            let own = is_own_session(ws, session);
+            let question = match window {
+                None if own => Err(format!(
+                    "not killing {}: it is this workspace's own session, with every pane here in it",
+                    session.name
+                )),
+                None => {
+                    let n = session.windows.len();
+                    let windows = if n == 1 { "1 window".to_string() } else { format!("{n} windows") };
+                    let them = if n == 1 { "it" } else { "them" };
+                    Ok(format!(
+                        "Kill session {} and its {windows}? What runs in {them} stops.",
+                        session.name
+                    ))
+                }
+                Some(w) => Ok(format!(
+                    "Kill window {} in session {}? What runs in it stops.",
+                    w.name, session.name
+                )),
+            };
+            match question {
+                Ok(question) => ui.confirm = Some((question, Action::KillTarget(id))),
+                Err(refusal) => ws.note(refusal),
+            }
+        }
+        Browse::Attach => {
+            let Some(id) = selected.map(|r| r.id()) else { return };
+            let Some((session, _)) = sidebar::locate(&ui.server, &id) else { return };
+            // A window row attaches the session it is in.
+            if is_own_session(ws, session) {
+                ws.note(format!(
+                    "not attaching {}: it is this workspace's own session, already on screen here",
+                    session.name
+                ));
+                return;
+            }
+            // The loop does it: it owns the terminal being handed over.
+            ui.attach = Some(session.id.clone());
+        }
         Browse::Other => {}
     }
     ui.remember_browse();
+}
+
+/// Whether a session on the server is the one this workspace lives in. The
+/// workspace knows itself by name, which is how the sessions view already
+/// puts it first.
+fn is_own_session(ws: &dyn Workspace, session: &sidebar::Session) -> bool {
+    session.id == ws.session() || session.name == ws.session()
 }
 
 /// Where the selection is on screen: a pane, or a whole selected container.
@@ -1573,7 +1844,8 @@ async fn run_server(
     let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<crate::ipc::ClientRequest>();
     spawn_acceptor(listener, registry.clone(), requests_tx, wake.clone());
 
-    let mut input = spawn_input_thread(wake.clone());
+    let gate = Arc::new(InputGate::default());
+    let mut input = spawn_input_thread(wake.clone(), gate.clone());
     // Which follower most recently sent input. Input focus doubles as size
     // authority: the instance being typed into is the one whose rects tmux is
     // told about.
@@ -1711,6 +1983,15 @@ async fn run_server(
                 handle_event(&mut ws, &mut ui, ev, &mut term_area);
                 // Local input takes the size authority back.
                 authority = None;
+                if let Some(target) = ui.attach.take() {
+                    let own = ui.own_pane.clone();
+                    let shown =
+                        show_session(&socket, &target, own.as_deref(), &gate, &mut terminal).await;
+                    if let Err(why) = shown {
+                        ws.note(why);
+                    }
+                    after_handover(&terminal, &mut ui, &mut term_area);
+                }
             }
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
@@ -1945,7 +2226,8 @@ async fn run_client(
         first_prefs: None,
         got_prefs: false,
     };
-    let mut input = spawn_input_thread(wake.clone());
+    let gate = Arc::new(InputGate::default());
+    let mut input = spawn_input_thread(wake.clone(), gate.clone());
     let mut farewell = false;
     let mut signal = None;
 
@@ -1994,7 +2276,20 @@ async fn run_client(
 
         let deadline = next_deadline(&ui, ws.terms());
         tokio::select! {
-            Some(ev) = input.recv() => handle_event(&mut ws, &mut ui, ev, &mut term_area),
+            Some(ev) = input.recv() => {
+                handle_event(&mut ws, &mut ui, ev, &mut term_area);
+                // A follower can show another session too: it needs no tmux
+                // state of its own, only its terminal.
+                if let Some(target) = ui.attach.take() {
+                    let own = ui.own_pane.clone();
+                    let shown =
+                        show_session(&socket, &target, own.as_deref(), &gate, &mut terminal).await;
+                    if let Err(why) = shown {
+                        ws.note(why);
+                    }
+                    after_handover(&terminal, &mut ui, &mut term_area);
+                }
+            }
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
             // A follower holds no tmux state, but it still owes its terminal
@@ -3332,6 +3627,190 @@ mod tests {
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 5, 3));
         assert!(ws.asked.is_empty(), "{:?}", ws.asked);
         assert_eq!(ws.tree.focused, b);
+    }
+
+    // ---- managing sessions from the sessions view ----
+
+    fn sessions_view_on(browse: &str) -> (TestWs, UiState) {
+        let (ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        ui.server_stale = false;
+        ui.browse = Some(browse.into());
+        (ws, ui)
+    }
+
+    #[test]
+    fn n_asks_for_a_name_and_creates_a_detached_session() {
+        let (mut ws, mut ui) = sessions_view_on("$1");
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert_eq!(ui.prompt.as_ref().map(|p| p.input.as_str()), Some(""), "a name prompt");
+        type_text(&mut ws, &mut ui, "scratch pad");
+        assert!(ws.asked.is_empty());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::NewSession("scratch pad".into())]);
+        assert!(ui.server_stale, "the new session shows up without waiting for a refresh");
+
+        // No name, no session.
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+
+        // In the workspace view n is still nothing.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert!(ui.prompt.is_none());
+    }
+
+    #[test]
+    fn r_renames_the_session_or_window_under_the_cursor_from_its_name() {
+        let (mut ws, mut ui) = sessions_view_on("$1");
+        press(&mut ws, &mut ui, KeyCode::Char('r'));
+        assert_eq!(ui.mode, Mode::Normal, "r here renames; it is not resize mode");
+        assert_eq!(ui.prompt.as_ref().map(|p| p.input.as_str()), Some("kairos"));
+        for _ in 0.."kairos".len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        type_text(&mut ws, &mut ui, "agents");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::RenameTarget { id: "$1".into(), name: "agents".into() }]);
+
+        // A window starts from its own name, not the row's label with its id.
+        ws.asked.clear();
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Char('r'));
+        assert_eq!(ui.prompt.as_ref().map(|p| p.input.as_str()), Some("build"));
+        press(&mut ws, &mut ui, KeyCode::Char('s'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::RenameTarget { id: "@7".into(), name: "builds".into() }]);
+    }
+
+    #[test]
+    fn x_kills_a_session_or_window_after_naming_what_will_die() {
+        let (mut ws, mut ui) = sessions_view_on("$1");
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
+        assert!(question.contains("kairos") && question.contains("1 window"), "{question}");
+        assert!(ws.asked.is_empty(), "nothing dies before a yes");
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert!(ws.asked.is_empty() && ui.confirm.is_none());
+
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::KillTarget("$1".into())]);
+        assert!(ui.server_stale);
+
+        ws.asked.clear();
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
+        assert!(question.contains("build") && question.contains("kairos"), "{question}");
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::KillTarget("@7".into())]);
+    }
+
+    #[test]
+    fn the_workspace_session_is_neither_killed_nor_attached_from_here() {
+        // The fake workspace's session is `test`, which is `$0` on this server.
+        let (mut ws, mut ui) = sessions_view_on("$0");
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        assert!(ui.confirm.is_none(), "refused outright, not asked about");
+        shift(&mut ws, &mut ui, 'A');
+        assert!(ui.attach.is_none());
+        // A window of it attaches its session, so that is refused as well.
+        ui.browse = Some("@1".into());
+        shift(&mut ws, &mut ui, 'A');
+        assert!(ui.attach.is_none());
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+        assert_eq!(ws.notes.len(), 3, "each refusal says why: {:?}", ws.notes);
+        assert!(ws.notes.iter().all(|n| n.contains("workspace")), "{:?}", ws.notes);
+    }
+
+    #[test]
+    fn capital_a_hands_another_session_to_the_loop_to_attach() {
+        // On a window, attaching means the session it is in.
+        let (mut ws, mut ui) = sessions_view_on("@7");
+        shift(&mut ws, &mut ui, 'A');
+        assert_eq!(ui.attach.as_deref(), Some("$1"));
+        assert!(ws.asked.is_empty(), "attaching is this terminal's business, not the workspace's");
+        assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn pausing_input_waits_until_the_reader_has_stopped_reading() {
+        use std::sync::atomic::AtomicU64;
+        let gate = Arc::new(InputGate::default());
+        let reads = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (gate, reads, stop) = (gate.clone(), reads.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if gate.hold() {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    // Stands in for a poll that found a key and the read after.
+                    std::thread::sleep(Duration::from_millis(20));
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(gate.pause(Duration::from_secs(2)), "the reader never parked");
+        let seen = reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            seen,
+            "it kept reading while tmux had the terminal"
+        );
+
+        gate.resume();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reads.load(Ordering::SeqCst) == seen && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reads.load(Ordering::SeqCst) > seen, "reading never resumed");
+        stop.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_terminal_is_handed_over_in_order_and_always_taken_back() {
+        for tmux_result in [Ok(()), Err("no such session")] {
+            let gate = InputGate::default();
+            // No reader thread in this test: count it as already parked.
+            gate.parked.store(true, Ordering::SeqCst);
+            let steps = std::cell::RefCell::new(Vec::new());
+            let out = hand_over(
+                &gate,
+                || {
+                    // Nothing may still be reading the keys tmux is about to get.
+                    assert!(gate.paused.load(Ordering::SeqCst), "released before input paused");
+                    steps.borrow_mut().push("release");
+                },
+                || {
+                    steps.borrow_mut().push("tmux");
+                    async move { tmux_result }
+                },
+                || steps.borrow_mut().push("reclaim"),
+            )
+            .await;
+            assert_eq!(out, tmux_result);
+            assert_eq!(*steps.borrow(), vec!["release", "tmux", "reclaim"], "{tmux_result:?}");
+            assert!(!gate.paused.load(Ordering::SeqCst), "input resumes either way");
+        }
+    }
+
+    #[test]
+    fn inside_tmux_on_the_same_server_attaching_switches_the_client_instead() {
+        // ttree switches its client when it runs inside tmux; a nested attach
+        // there would draw tmux inside tmux inside ttree-tile.
+        assert_eq!(attach_plan(Some("%3")), AttachPlan::SwitchClient);
+        assert_eq!(attach_plan(None), AttachPlan::Attach);
+        assert_eq!(attach_args(AttachPlan::Attach, "$4"), ["attach-session", "-t", "$4"]);
+        assert_eq!(attach_args(AttachPlan::SwitchClient, "$4"), ["switch-client", "-t", "$4"]);
     }
 
     // ---- the sidebar's remembered state ----

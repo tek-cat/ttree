@@ -27,6 +27,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::Action;
+use crate::sidebar::View;
 use crate::tree::{Direction, Layout};
 
 /// Which input mode the view is in.
@@ -209,10 +210,12 @@ fn resolve_resize(key: &KeyEvent) -> Command {
     }
 }
 
-/// What a key means while the sidebar shows the server tree in normal mode.
+/// What a key means while the sidebar shows the sessions or snapshots view in
+/// normal mode.
 ///
-/// That view is for browsing and pulling windows in, so the movement keys move
-/// its cursor instead of pane focus, the way they move ttree's tree selection.
+/// Those views are for browsing, so the movement keys move their cursor
+/// instead of pane focus, the way they move ttree's tree selection, and the
+/// sessions view manages sessions with ttree's own keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Browse {
     Up,
@@ -224,15 +227,31 @@ pub enum Browse {
     Import,
     /// Back to the workspace view.
     Back,
+    /// Kill what is under the cursor, after asking: a session or window in
+    /// the sessions view, a saved snapshot in the snapshots view.
+    Kill,
+    /// Create a session (sessions view).
+    New,
+    /// Rename the session or window under the cursor (sessions view).
+    Rename,
+    /// Attach the session under the cursor in this terminal (sessions view).
+    Attach,
     /// Not a browsing key: fall through to the normal table.
     Other,
 }
 
-pub fn resolve_browse(key: &KeyEvent) -> Browse {
+pub fn resolve_browse(view: View, key: &KeyEvent) -> Browse {
     if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
         return Browse::Other;
     }
+    let sessions = view == View::Sessions;
     match key.code {
+        KeyCode::Char('x') => Browse::Kill,
+        // ttree's own letters. Attach is capital because `a` (and `d`) select
+        // containers in normal mode, and keep doing so here.
+        KeyCode::Char('n') if sessions => Browse::New,
+        KeyCode::Char('r') if sessions => Browse::Rename,
+        KeyCode::Char('A') if sessions => Browse::Attach,
         KeyCode::Char('j') | KeyCode::Down => Browse::Down,
         KeyCode::Char('k') | KeyCode::Up => Browse::Up,
         KeyCode::Char('h') | KeyCode::Left => Browse::Collapse,
@@ -284,6 +303,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("", ""),
     ("Sidebar, sessions view", ""),
     ("j/k  h/l  Enter", "move / collapse, expand / import the window"),
+    ("n / r / x", "new session / rename the session or window / kill it (asks)"),
+    ("A", "attach the session in this terminal; detaching comes back"),
     ("", ""),
     ("Sidebar, snapshots view (R)", ""),
     ("j/k  Enter  x  Esc", "move / restore it (asks) / delete it (asks) / back"),
@@ -504,20 +525,40 @@ mod tests {
 
     #[test]
     fn browsing_the_server_tree_uses_the_movement_keys() {
-        assert_eq!(resolve_browse(&plain('j')), Browse::Down);
-        assert_eq!(resolve_browse(&plain('k')), Browse::Up);
-        assert_eq!(resolve_browse(&plain('h')), Browse::Collapse);
-        assert_eq!(resolve_browse(&plain('l')), Browse::Expand);
-        assert_eq!(resolve_browse(&plain(' ')), Browse::Toggle);
-        assert_eq!(
-            resolve_browse(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Browse::Import
-        );
-        assert_eq!(resolve_browse(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Browse::Back);
-        // Everything else (quit, help, the view swap) still works while browsing.
-        assert_eq!(resolve_browse(&plain('q')), Browse::Other);
-        assert_eq!(resolve_browse(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), Browse::Other);
-        assert_eq!(resolve_browse(&alt('j')), Browse::Other);
+        let browse = |k: KeyEvent| resolve_browse(View::Sessions, &k);
+        assert_eq!(browse(plain('j')), Browse::Down);
+        assert_eq!(browse(plain('k')), Browse::Up);
+        assert_eq!(browse(plain('h')), Browse::Collapse);
+        assert_eq!(browse(plain('l')), Browse::Expand);
+        assert_eq!(browse(plain(' ')), Browse::Toggle);
+        assert_eq!(browse(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Browse::Import);
+        assert_eq!(browse(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Browse::Back);
+        // Everything else (quit, help, the view swap, the filter) still works
+        // while browsing.
+        assert_eq!(browse(plain('q')), Browse::Other);
+        assert_eq!(browse(plain('/')), Browse::Other);
+        assert_eq!(browse(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), Browse::Other);
+        assert_eq!(browse(alt('j')), Browse::Other);
+    }
+
+    #[test]
+    fn the_sessions_view_manages_sessions_and_the_snapshots_view_only_deletes() {
+        let sessions = |k: KeyEvent| resolve_browse(View::Sessions, &k);
+        let snapshots = |k: KeyEvent| resolve_browse(View::Snapshots, &k);
+        // ttree's own letters, with attach capital: `a` and `d` select
+        // containers in normal mode and stay that.
+        assert_eq!(sessions(plain('n')), Browse::New);
+        assert_eq!(sessions(plain('r')), Browse::Rename);
+        assert_eq!(sessions(plain('x')), Browse::Kill);
+        assert_eq!(sessions(key('A', KeyModifiers::SHIFT)), Browse::Attach);
+        assert_eq!(sessions(plain('a')), Browse::Other);
+        assert_eq!(sessions(plain('d')), Browse::Other);
+        assert_eq!(sessions(key('x', KeyModifiers::CONTROL)), Browse::Other);
+        // A snapshot can be deleted, and nothing else here is new.
+        assert_eq!(snapshots(plain('x')), Browse::Kill);
+        assert_eq!(snapshots(plain('n')), Browse::Other);
+        assert_eq!(snapshots(plain('r')), Browse::Other);
+        assert_eq!(snapshots(key('A', KeyModifiers::SHIFT)), Browse::Other);
     }
 
     #[test]

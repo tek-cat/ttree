@@ -1,10 +1,16 @@
 use anyhow::{anyhow, Result};
-use tokio::process::Command;
+
+use crate::tmux_socket::TmuxSocket;
 
 /// Mutating tmux commands: everything that creates, renames or destroys a
 /// session, window or pane. Read-only queries stay in `tmux_client.rs`; keeping
 /// the destructive calls together means the target guard below only has to be
 /// audited in one file.
+///
+/// Each call has an `_on` form naming the server. ttree runs on whatever
+/// server `tmux` picks by itself; ttree-tile may be on `-L`/`-S`, and a kill
+/// sent to the default server instead could take out a session of the same id
+/// that nobody selected.
 pub struct Actions;
 
 /// Reject anything that is not a literal tmux object id of the expected kind.
@@ -53,8 +59,8 @@ fn check_name(name: &str) -> Result<()> {
 /// can ever become a separate word or a flag to a later command. On failure the
 /// error carries tmux's own stderr ("can't find session: $9"), which is more
 /// useful in the command bar than a generic message.
-async fn run(args: &[&str]) -> Result<String> {
-    let output = Command::new("tmux").args(args).output().await?;
+async fn run(socket: &TmuxSocket, args: &[&str]) -> Result<String> {
+    let output = socket.command().args(args).output().await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -66,21 +72,42 @@ async fn run(args: &[&str]) -> Result<String> {
 
 impl Actions {
     pub async fn kill_session(session_id: &str) -> Result<()> {
+        Self::kill_session_on(&TmuxSocket::Ambient, session_id).await
+    }
+
+    pub async fn kill_session_on(socket: &TmuxSocket, session_id: &str) -> Result<()> {
         check_id(session_id, '$', "session")?;
-        run(&["kill-session", "-t", session_id]).await?;
+        run(socket, &["kill-session", "-t", session_id]).await?;
         Ok(())
     }
 
     pub async fn kill_window(window_id: &str) -> Result<()> {
+        Self::kill_window_on(&TmuxSocket::Ambient, window_id).await
+    }
+
+    pub async fn kill_window_on(socket: &TmuxSocket, window_id: &str) -> Result<()> {
         check_id(window_id, '@', "window")?;
-        run(&["kill-window", "-t", window_id]).await?;
+        run(socket, &["kill-window", "-t", window_id]).await?;
         Ok(())
     }
 
     pub async fn kill_pane(pane_id: &str) -> Result<()> {
         check_id(pane_id, '%', "pane")?;
-        run(&["kill-pane", "-t", pane_id]).await?;
+        run(&TmuxSocket::Ambient, &["kill-pane", "-t", pane_id]).await?;
         Ok(())
+    }
+
+    /// Create a detached session and return its `$id`.
+    ///
+    /// Detached, so creating one never moves a client onto it. `-P -F` for
+    /// the id for the same reason as [`Actions::new_window`], and the answer is
+    /// guarded the same way.
+    pub async fn new_session_on(socket: &TmuxSocket, name: &str) -> Result<String> {
+        check_name(name)?;
+        let id =
+            run(socket, &["new-session", "-d", "-s", name, "-P", "-F", "#{session_id}"]).await?;
+        check_id(&id, '$', "session")?;
+        Ok(id)
     }
 
     /// Create a window in `session_id` and return its `@id`.
@@ -92,7 +119,11 @@ impl Actions {
     /// window created by somebody else in the meantime.
     pub async fn new_window(session_id: &str) -> Result<String> {
         check_id(session_id, '$', "session")?;
-        let id = run(&["new-window", "-t", session_id, "-P", "-F", "#{window_id}"]).await?;
+        let id = run(
+            &TmuxSocket::Ambient,
+            &["new-window", "-t", session_id, "-P", "-F", "#{window_id}"],
+        )
+        .await?;
         // Guard the answer too, so a garbled reply cannot become a selection
         // that later gets passed back to a kill.
         check_id(&id, '@', "window")?;
@@ -105,26 +136,42 @@ impl Actions {
     pub async fn split_pane(pane_id: &str, vertical: bool) -> Result<String> {
         check_id(pane_id, '%', "pane")?;
         let direction = if vertical { "-v" } else { "-h" };
-        let id = run(&["split-window", direction, "-t", pane_id, "-P", "-F", "#{pane_id}"]).await?;
+        let id = run(
+            &TmuxSocket::Ambient,
+            &["split-window", direction, "-t", pane_id, "-P", "-F", "#{pane_id}"],
+        )
+        .await?;
         check_id(&id, '%', "pane")?;
         Ok(id)
     }
 
     pub async fn rename_window(window_id: &str, name: &str) -> Result<()> {
+        Self::rename_window_on(&TmuxSocket::Ambient, window_id, name).await
+    }
+
+    pub async fn rename_window_on(socket: &TmuxSocket, window_id: &str, name: &str) -> Result<()> {
         check_id(window_id, '@', "window")?;
         check_name(name)?;
         // The name goes last, as its own argv element. A name starting with `-`
         // is left for tmux to reject as an unknown flag: that is a loud, safe
         // failure, and it beats slipping in a `--` terminator that older tmux
         // builds might store as the literal new name.
-        run(&["rename-window", "-t", window_id, name]).await?;
+        run(socket, &["rename-window", "-t", window_id, name]).await?;
         Ok(())
     }
 
     pub async fn rename_session(session_id: &str, name: &str) -> Result<()> {
+        Self::rename_session_on(&TmuxSocket::Ambient, session_id, name).await
+    }
+
+    pub async fn rename_session_on(
+        socket: &TmuxSocket,
+        session_id: &str,
+        name: &str,
+    ) -> Result<()> {
         check_id(session_id, '$', "session")?;
         check_name(name)?;
-        run(&["rename-session", "-t", session_id, name]).await?;
+        run(socket, &["rename-session", "-t", session_id, name]).await?;
         Ok(())
     }
 }

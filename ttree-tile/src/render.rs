@@ -493,7 +493,7 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
             "type to filter  Enter act on the selection  Esc clear".to_string()
         }
         (Mode::Normal, View::Sessions, true) => {
-            "j/k select  Enter import  h/l fold  / filter  Tab workspace  ? help  q quit"
+            "j/k select  Enter import  h/l fold  n new  r rename  x kill  A attach  / filter  Tab workspace  ? help  q quit"
                 .to_string()
         }
         (Mode::Normal, View::Snapshots, true) => {

@@ -263,6 +263,17 @@ pub fn parse_server(text: &str) -> Vec<Session> {
     sessions
 }
 
+/// The session a sessions-view row belongs to, with the window when the row is
+/// one. Grouped sessions list a window under each; the first one wins.
+pub fn locate<'a>(sessions: &'a [Session], id: &str) -> Option<(&'a Session, Option<&'a Window>)> {
+    sessions.iter().find_map(|s| {
+        if s.id == id {
+            return Some((s, None));
+        }
+        s.windows.iter().find(|w| w.id == id).map(|w| (s, Some(w)))
+    })
+}
+
 /// The window holding `pane`, if any window on the server does.
 pub fn window_holding<'a>(sessions: &'a [Session], pane: &str) -> Option<&'a Window> {
     sessions.iter().flat_map(|s| &s.windows).find(|w| w.panes.iter().any(|p| p == pane))
@@ -495,6 +506,17 @@ mod tests {
         assert_eq!(window_holding(&sessions, "%2").map(|w| w.id.as_str()), Some("@2"));
         assert!(window_holding(&sessions, "%9").is_none());
         assert!(server_query_args().iter().any(|a| a.contains("#{P:#{pane_id} }")));
+    }
+
+    #[test]
+    fn a_sessions_row_is_found_in_its_session() {
+        let sessions = parse_server(&server_text());
+        let (session, window) = locate(&sessions, "$1").unwrap();
+        assert_eq!((session.name.as_str(), window), ("kairos", None));
+        let (session, window) = locate(&sessions, "@4").unwrap();
+        assert_eq!(session.name, "kairos");
+        assert_eq!(window.map(|w| w.name.as_str()), Some("agent"));
+        assert!(locate(&sessions, "@99").is_none());
     }
 
     #[test]

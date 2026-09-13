@@ -77,7 +77,12 @@ ttree-tile --import @4            # pull an existing window in, still running
   swaps it for every session and window on the tmux server, where `Enter` pulls
   the selected window in with its process still running. The window ttree-tile
   itself is running in is refused, since tiling it would draw ttree-tile inside
-  itself. `/` filters whichever view is showing as you type, keeping the
+  itself. The sessions view also manages sessions with ttree's keys: `n`
+  creates one (detached), `r` renames the session or window under the cursor,
+  `x` kills it after naming what will die, and `A` attaches the session in
+  this terminal, coming back to ttree-tile when you detach (inside tmux on the
+  same server it switches your client instead, as ttree does). ttree-tile's
+  own session can be neither killed nor attached from there. `/` filters whichever view is showing as you type, keeping the
   containers or session above anything that matches; the selection follows
   the match, `Enter` acts on it as usual, and `Esc` clears the filter.
   `t` shows or hides it;

@@ -255,6 +255,26 @@ directly by tests.
   carries the authority's prefs and a follower adopts only the first one's
   (`ClientWs::got_prefs`); later snapshots keep sending them and are ignored
   for it, so a follower's own changes stick.
+- **Sessions are managed through ttree-core's guarded actions.** The sessions
+  view's `n`, `r` and `x` become `Action::NewSession`, `RenameTarget` and
+  `KillTarget`, so a follower forwards them and only the authority runs tmux.
+  The engine calls `ttree_core::actions::Actions::*_on` with its own
+  `TmuxSocket` (the plain forms run bare `tmux`, which is the default server,
+  not necessarily this one), so every target is a checked `$id` or `@id` and
+  never a name tmux would resolve by prefix. Killing the workspace's own
+  session is refused in the view with a note and again in the engine.
+- **Attaching hands the terminal over and takes it back.** `A` only records
+  the session in `UiState::attach`; the loop, which owns the terminal, does the
+  rest. Inside tmux on the same server (`own_pane` is set) it runs
+  `switch-client`, as ttree does, and touches nothing. Otherwise `hand_over`
+  pauses input, restores the terminal, runs `tmux attach-session` with `TMUX`
+  unset, then re-enters the terminal, clears ratatui's buffer and resumes input,
+  whether tmux attached or failed. The input thread waits with `event::poll`
+  (100 ms) instead of blocking in `event::read`, because a blocked read cannot
+  be called off and would take keystrokes meant for tmux; `InputGate::pause`
+  returns only once the reader has parked. The workspace's own session is
+  refused. tmux options are untouched by attaching, so nothing needs restoring
+  on the way back.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
