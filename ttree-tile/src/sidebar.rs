@@ -1,6 +1,7 @@
 //! The left tree pane, preserved from ttree.
 //!
-//! It has two views, swapped with `Tab`:
+//! It has four views. `Tab` swaps the first two, and the others open with
+//! their own keys:
 //!
 //! - **Workspace**: the container tree of what is tiled, splits and tabs and
 //!   stacks with their panes under them. Its highlight *is* the selection, so
@@ -11,6 +12,9 @@
 //!   has its own cursor and `Enter` imports the window under it.
 //! - **Snapshots**: the saved snapshots, newest first, opened with `R`. Its
 //!   cursor picks one, `Enter` restores it and `x` deletes it.
+//! - **Workspaces**: every tmux session ttree-tile tiles, opened with `W`,
+//!   numbered the way `1` to `9` count them, the one on screen marked. `Enter`
+//!   switches to the one under the cursor and `n` makes a new one.
 //!
 //! `/` filters whichever view is shown, as ttree's `/` filters its tree: a
 //! row that matches keeps the rows it hangs from, so the tree stays a tree.
@@ -43,6 +47,7 @@ pub enum View {
     Workspace,
     Sessions,
     Snapshots,
+    Workspaces,
 }
 
 /// What persists about the sidebar, in the layout file beside the tree.
@@ -117,8 +122,16 @@ pub enum RowKind {
     Container(NodeId),
     Leaf(NodeId),
     Session(String),
-    Window { id: String, tiled: bool },
+    Window {
+        id: String,
+        tiled: bool,
+    },
     Snapshot(String),
+    /// A workspace, by name, and whether it is the one on screen.
+    Workspace {
+        name: String,
+        current: bool,
+    },
 }
 
 /// One line of the sidebar, ready to draw.
@@ -142,6 +155,7 @@ impl Row {
             RowKind::Session(id) => id.clone(),
             RowKind::Window { id, .. } => id.clone(),
             RowKind::Snapshot(name) => format!("snapshot:{name}"),
+            RowKind::Workspace { name, .. } => format!("workspace:{name}"),
         }
     }
 }
@@ -334,6 +348,30 @@ pub fn snapshot_rows(
                 depth: 0,
                 label: format!("{}  {panes}, {}", s.name, ago(s.saved, now)),
                 kind: RowKind::Snapshot(s.name.clone()),
+                expanded: false,
+                dim: false,
+            }
+        })
+        .collect()
+}
+
+/// The workspaces view: one row per workspace, numbered as the number keys
+/// count them, with the one on screen marked and how many windows each holds.
+pub fn workspace_list_rows(list: &[crate::workspaces::Workspace], current: &str) -> Vec<Row> {
+    list.iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let is_current = w.name == current;
+            let mark = if is_current { " ●" } else { "" };
+            let windows = if w.windows == 1 {
+                "1 window".to_string()
+            } else {
+                format!("{} windows", w.windows)
+            };
+            Row {
+                depth: 0,
+                label: format!("{} {}{mark}  {windows}", i + 1, w.name),
+                kind: RowKind::Workspace { name: w.name.clone(), current: is_current },
                 expanded: false,
                 dim: false,
             }
@@ -648,6 +686,22 @@ mod tests {
     }
 
     #[test]
+    fn the_workspaces_view_numbers_them_marks_the_current_one_and_counts_windows() {
+        let list = crate::workspaces::parse(
+            &["$0\u{1f}work\u{1f}3\u{1f}1", "$2\u{1f}alpha\u{1f}1\u{1f}1"].join("\n"),
+        );
+        let rows = workspace_list_rows(&list, "work");
+        // Numbered as the number keys count, in the list's name order.
+        assert_eq!(labels(&rows), vec!["1 alpha  1 window", "2 work ●  3 windows"]);
+        assert_eq!(rows[1].kind, RowKind::Workspace { name: "work".into(), current: true });
+        assert_eq!(rows[0].kind, RowKind::Workspace { name: "alpha".into(), current: false });
+        assert_eq!(rows[0].id(), "workspace:alpha");
+        assert!(rows.iter().all(|r| r.depth == 0));
+        assert_eq!(step(&rows, Some(&rows[0].id()), 1).unwrap(), rows[1].id());
+        assert_eq!(labels(&filter_rows(rows, "wrk")), vec!["2 work ●  3 windows"]);
+    }
+
+    #[test]
     fn scrolling_keeps_the_selection_visible_and_otherwise_holds_still() {
         // Everything fits: no scrolling at all.
         assert_eq!(scroll(Some(3), 10, 0, 8), 0);
@@ -741,5 +795,7 @@ mod tests {
             older.sidebar,
             Prefs { visible: false, width: 33, view: View::Sessions, ..Prefs::default() }
         );
+        let listing: Holder = toml::from_str("[sidebar]\nview = \"workspaces\"\n").unwrap();
+        assert_eq!(listing.sidebar.view, View::Workspaces);
     }
 }

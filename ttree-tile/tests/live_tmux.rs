@@ -74,9 +74,29 @@ impl TestTmux {
     /// shell, whose prompt jobs make a pane look busy at odd moments.
     async fn boot_now(&self) {
         self.booted.store(true, Ordering::SeqCst);
-        let _ = tmux_socket::run(&self.socket, &["-f", "/dev/null", "start-server"]).await;
-        let _ =
-            tmux_socket::run(&self.socket, &["set-option", "-g", "default-shell", "/bin/sh"]).await;
+        // One invocation: a server with no sessions exits as soon as the
+        // command that started it returns (`exit-empty`), so options set by a
+        // second invocation landed on no server at all, and the server the
+        // test then started read the user's tmux.conf and login shell.
+        let _ = tmux_socket::run(
+            &self.socket,
+            &[
+                "-f",
+                "/dev/null",
+                "start-server",
+                ";",
+                "set-option",
+                "-g",
+                "exit-empty",
+                "off",
+                ";",
+                "set-option",
+                "-g",
+                "default-shell",
+                "/bin/sh",
+            ],
+        )
+        .await;
     }
 
     async fn run(&self, args: &[&str]) -> String {
@@ -1494,4 +1514,264 @@ async fn the_wheel_reads_a_panes_tmux_history_and_comes_back_to_the_live_screen(
     assert_eq!(terms.history_offset(&pane), None, "typing is about the live screen");
 
     engine.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces
+// ---------------------------------------------------------------------------
+
+/// One session option's own value, empty when it is inherited.
+async fn option_of(tmux: &TestTmux, session: &str, name: &str) -> String {
+    tmux.run(&["show-options", "-t", session, "-v", name]).await.trim().to_string()
+}
+
+fn windows_in_tree(engine: &Engine) -> Vec<String> {
+    engine.tree.leaves().iter().map(|id| engine.tree.leaf(*id).unwrap().window.clone()).collect()
+}
+
+fn panes_in_tree(engine: &Engine) -> Vec<String> {
+    engine.tree.leaves().iter().map(|id| engine.tree.leaf(*id).unwrap().pane.clone()).collect()
+}
+
+#[tokio::test]
+async fn setting_up_a_session_marks_it_as_a_workspace_and_leaving_keeps_the_mark() {
+    let tmux = TestTmux::new("marker");
+    tmux.run(&["new-session", "-d", "-s", "plain"]).await;
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "zulu", area, false).await;
+    assert_eq!(option_of(&tmux, "zulu", ttree_tile::workspaces::MARKER).await, "1");
+
+    engine.switch_to("alpha").await.expect("switching to a new workspace");
+    let names = |list: Vec<ttree_tile::workspaces::Workspace>| {
+        list.into_iter().map(|w| w.name).collect::<Vec<_>>()
+    };
+    // The session nobody tiled is not one, and the list is in name order.
+    let listed = names(ttree_tile::workspaces::list(&tmux.socket).await);
+    assert_eq!(listed, vec!["alpha", "zulu"]);
+
+    // Leaving is not forgetting: it is still a workspace to come back to.
+    engine.shutdown();
+    let listed = names(ttree_tile::workspaces::list(&tmux.socket).await);
+    assert_eq!(listed, vec!["alpha", "zulu"]);
+}
+
+#[tokio::test]
+async fn switching_workspaces_brings_each_layout_back_and_streams_only_the_one_shown() {
+    let tmux = TestTmux::new("switch");
+    // Two sessions with window sizing of their own, which ttree-tile has to
+    // hand back whenever it moves off one.
+    tmux.run(&["new-session", "-d", "-s", "alpha", "-x", "100", "-y", "30"]).await;
+    tmux.run(&["set-option", "-t", "alpha", "window-size", "largest"]).await;
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "beta",
+        "-x",
+        "100",
+        "-y",
+        "30",
+        "sh -c 'echo BETA-SEED; exec cat'",
+    ])
+    .await;
+    tmux.run(&["set-option", "-t", "beta", "window-size", "smallest"]).await;
+    wait_capture(&tmux, "beta:", "BETA-SEED").await;
+
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, terms) = start(&tmux, "alpha", area, false).await;
+    engine
+        .apply(Action::Split { layout: Layout::SplitH, command: Some("cat".into()) })
+        .await
+        .unwrap();
+    let root = engine.tree.root;
+    engine.apply(Action::SetSplit { container: root, index: 0, share: 0.3 }).await.unwrap();
+    engine.relayout(area);
+    let alpha_shape = describe(&engine);
+    let alpha_windows = windows_in_tree(&engine);
+    let alpha_panes = panes_in_tree(&engine);
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "manual");
+
+    engine.switch_to("beta").await.expect("switching to beta");
+    engine.relayout(area);
+    assert_eq!(engine.session.name, "beta");
+    assert_eq!(engine.current_session.lock().unwrap().name, "beta", "a crash now restores beta");
+    // alpha is its own again, and beta is the one being tiled.
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "largest");
+    assert_eq!(option_of(&tmux, "alpha", "detach-on-destroy").await, "");
+    assert_eq!(option_of(&tmux, "beta", "window-size").await, "manual");
+    assert_eq!(engine.tree.leaves().len(), 1, "beta's one window: {}", describe(&engine));
+    for pane in &alpha_panes {
+        assert!(terms.get(pane).is_none(), "alpha's {pane} kept a screen");
+    }
+    let beta_leaf = first_leaf(&engine);
+    let beta_pane = engine.tree.leaf(beta_leaf).unwrap().pane.clone();
+    assert!(
+        eventually(&mut engine, Duration::from_secs(5), |_| {
+            screen_of(&terms, &beta_pane).contains("BETA-SEED")
+        })
+        .await,
+        "beta's pane was not seeded: {:?}",
+        screen_of(&terms, &beta_pane)
+    );
+
+    // alpha's panes keep running where nobody is looking, and none of what
+    // they print arrives here; beta's output does.
+    tmux.run(&["send-keys", "-t", &alpha_panes[1], "ALPHA-HIDDEN", "Enter"]).await;
+    wait_capture(&tmux, &alpha_panes[1], "ALPHA-HIDDEN").await;
+    engine.send_input(beta_leaf, b"BETA-LIVE\n");
+    assert!(
+        eventually(&mut engine, Duration::from_secs(5), |_| {
+            screen_of(&terms, &beta_pane).contains("BETA-LIVE")
+        })
+        .await,
+        "beta is not live: {:?}",
+        screen_of(&terms, &beta_pane)
+    );
+    assert!(terms.get(&alpha_panes[1]).is_none(), "a hidden workspace's pane got a screen");
+
+    // beta gets an arrangement of its own.
+    engine
+        .apply(Action::Split { layout: Layout::SplitV, command: Some("cat".into()) })
+        .await
+        .unwrap();
+    engine.relayout(area);
+    let beta_shape = describe(&engine);
+
+    engine.switch_to("alpha").await.expect("switching back to alpha");
+    engine.relayout(area);
+    assert_eq!(describe(&engine), alpha_shape, "alpha's layout should come back");
+    assert_eq!(windows_in_tree(&engine), alpha_windows, "the same windows, not new ones");
+    assert_eq!(option_of(&tmux, "beta", "window-size").await, "smallest");
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "manual");
+    let alpha_leaf = engine.tree.leaves()[1];
+    assert!(
+        eventually(&mut engine, Duration::from_secs(5), |_| {
+            screen_of(&terms, &alpha_panes[1]).contains("ALPHA-HIDDEN")
+        })
+        .await,
+        "what alpha printed while hidden should show: {:?}",
+        screen_of(&terms, &alpha_panes[1])
+    );
+    engine.send_input(alpha_leaf, b"ALPHA-AGAIN\n");
+    assert!(
+        eventually(&mut engine, Duration::from_secs(5), |_| {
+            screen_of(&terms, &alpha_panes[1]).contains("ALPHA-AGAIN")
+        })
+        .await,
+        "alpha is not live again: {:?}",
+        screen_of(&terms, &alpha_panes[1])
+    );
+
+    engine.switch_to("beta").await.expect("and to beta once more");
+    assert_eq!(describe(&engine), beta_shape, "beta's layout should come back too");
+    engine.shutdown();
+    assert_eq!(option_of(&tmux, "beta", "window-size").await, "smallest");
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "largest");
+}
+
+#[tokio::test]
+async fn a_switch_that_cannot_attach_leaves_the_old_workspace_working() {
+    let tmux = TestTmux::new("failswitch");
+    tmux.run(&["new-session", "-d", "-s", "alpha", "-x", "100", "-y", "30", "cat"]).await;
+    tmux.run(&["set-option", "-t", "alpha", "window-size", "largest"]).await;
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "alpha", area, false).await;
+    engine.relayout(area);
+    let windows = windows_in_tree(&engine);
+
+    // A session that is killed the moment a client attaches to it: the
+    // attach itself succeeds, and the connection is gone straight after.
+    tmux.run(&["new-session", "-d", "-s", "doomed", "cat"]).await;
+    tmux.run(&["set-hook", "-t", "doomed", "client-attached", "kill-session -t doomed"]).await;
+    let err = engine.switch_to("doomed").await.expect_err("the switch cannot work");
+    assert!(err.to_string().contains("doomed"), "{err}");
+
+    assert_eq!(engine.session.name, "alpha");
+    assert_eq!(engine.current_session.lock().unwrap().name, "alpha");
+    assert_eq!(engine.status, Status::Live);
+    assert_eq!(windows_in_tree(&engine), windows);
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "manual");
+    // Sizes were handed back while switching, so they are pushed again.
+    assert!(engine.relayout(area) > 0, "the panes' sizes should be pushed again");
+
+    let leaf = first_leaf(&engine);
+    let pane = engine.tree.leaf(leaf).unwrap().pane.clone();
+    engine.send_input(leaf, b"STILL-HERE\n");
+    let live = eventually(&mut engine, Duration::from_secs(5), |e| {
+        e.ended.is_none() && screen_of(&terms, &pane).contains("STILL-HERE")
+    })
+    .await;
+    assert!(live, "alpha stopped working: {:?}", screen_of(&terms, &pane));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eventually(&mut engine, Duration::from_millis(300), |_| false).await;
+    assert_eq!(engine.status, Status::Live, "the dead connection was taken for alpha's");
+
+    // And a switch that can work still does.
+    engine.switch_to("beta").await.expect("switching after a failure");
+    assert_eq!(engine.session.name, "beta");
+    engine.shutdown();
+    assert_eq!(option_of(&tmux, "alpha", "window-size").await, "largest");
+}
+
+#[tokio::test]
+async fn sending_a_pane_to_another_workspace_moves_its_window_with_its_process() {
+    let tmux = TestTmux::new("send");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, terms) = start(&tmux, "alpha", area, false).await;
+    engine
+        .apply(Action::Split { layout: Layout::SplitH, command: Some("cat".into()) })
+        .await
+        .unwrap();
+    engine.relayout(area);
+    // A second workspace, made the way `W` then `n` makes one.
+    engine.switch_to("beta").await.expect("making beta");
+    engine.switch_to("alpha").await.expect("back to alpha");
+    engine.relayout(area);
+    let leaves = engine.tree.leaves();
+    assert_eq!(leaves.len(), 2, "{}", describe(&engine));
+    let moving = leaves[1];
+    let (window, pane) = {
+        let l = engine.tree.leaf(moving).unwrap();
+        (l.window.clone(), l.pane.clone())
+    };
+    let pid = tmux.run(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]).await;
+
+    // To the workspace it is already in: nothing changes.
+    engine.apply(Action::SendToWorkspace { node: moving, target: "alpha".into() }).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 2);
+    let note = engine.current_message().unwrap_or_default().to_string();
+    assert!(note.contains("already"), "{note}");
+
+    // By number: alpha is 1 and beta is 2, in name order.
+    engine.apply(Action::SendToWorkspace { node: moving, target: "2".into() }).await.unwrap();
+    assert!(engine.tree.leaf(moving).is_none(), "the pane should have left this layout");
+    assert_eq!(engine.tree.leaves().len(), 1);
+    assert!(terms.get(&pane).is_none(), "its screen goes with it");
+    let in_beta = tmux.run(&["list-windows", "-t", "beta", "-F", "#{window_id}"]).await;
+    assert!(in_beta.lines().any(|l| l == window), "{window} is not in beta: {in_beta}");
+    let moved = tmux.run(&["display-message", "-p", "-t", &window, "#{pane_id} #{pane_pid}"]).await;
+    assert_eq!(moved.trim(), format!("{pane} {}", pid.trim()), "the same pane and process");
+
+    // What tmux says about the move afterwards closes nothing else.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eventually(&mut engine, Duration::from_millis(300), |_| false).await;
+    assert_eq!(engine.tree.leaves().len(), 1);
+    assert_eq!(tmux.windows_of("alpha").await.len(), 1);
+
+    // Every pane at once would leave this workspace with nothing in it.
+    let root = engine.tree.root;
+    engine.apply(Action::SendToWorkspace { node: root, target: "beta".into() }).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 1);
+    assert_eq!(tmux.windows_of("alpha").await.len(), 1, "the last window was moved anyway");
+
+    // In beta it is adopted as a new window the next time beta is shown.
+    engine.switch_to("beta").await.expect("showing beta");
+    engine.relayout(area);
+    let leaf = engine.tree.leaf_by_window(&window).expect("beta adopted the moved window");
+    engine.send_input(leaf, b"MOVED-LIVE\n");
+    let live = eventually(&mut engine, Duration::from_secs(5), |_| {
+        screen_of(&terms, &pane).contains("MOVED-LIVE")
+    })
+    .await;
+    assert!(live, "the moved pane is not live: {:?}", screen_of(&terms, &pane));
 }

@@ -116,6 +116,19 @@ pub fn move_window_cmd(src_window: &str, session: &str) -> String {
 /// tmux numbers windows from `@0` again after its server restarts, so a saved
 /// window id alone can name a different window. The key says whether it
 /// really is the same one.
+/// Send a window to another session, by that session's id, without making it
+/// the current window there: sending panes away must not rearrange what someone
+/// attached to that session is looking at.
+pub fn send_window_cmd(window: &str, session_id: &str) -> String {
+    format!("move-window -d -s {} -t {}", quote(window), quote(&format!("{session_id}:")))
+}
+
+/// Let tmux size a window again. `resize-window` pinned it at a tile's size,
+/// and restoring a session re-fits every window the same way.
+pub fn refit_window_cmd(window: &str) -> String {
+    format!("resize-window -A -t {}", quote(window))
+}
+
 pub fn tag_window_cmd(window: &str, key: &str) -> String {
     format!("set-option -w -t {} @ttree_tile_key {}", quote(window), quote(key))
 }
@@ -277,6 +290,7 @@ pub fn parse_new_window(reply: &str) -> Option<(String, String)> {
 /// Returns the session id and whatever `window-size` was before, so exiting can
 /// put it back. A session id rather than the name is deliberate: it is stable
 /// under renames and needs no quoting in any later command.
+#[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
     pub name: String,
@@ -334,10 +348,30 @@ impl Session {
             }
         };
 
+        // Read before anything is set, so exiting can put these back.
+        let previous = session_option(socket, &id, "window-size").await;
+        let previous_detach = session_option(socket, &id, "detach-on-destroy").await;
+        let session = Session {
+            id,
+            name: name.to_string(),
+            previous_window_size: previous,
+            previous_detach_on_destroy: previous_detach,
+            created,
+        };
+        session.reclaim(socket).await?;
+        Ok(session)
+    }
+
+    /// Set ttree-tile's options on the session.
+    ///
+    /// Apart from [`Session::ensure`] for a session handed back part way
+    /// through a switch that then failed: its values from before ttree-tile
+    /// are already known, and reading them again would only read these.
+    pub async fn reclaim(&self, socket: &TmuxSocket) -> Result<()> {
+        let id = self.id.as_str();
         // Only this session is touched: the user's other sessions keep whatever
         // window-size they had, which is the isolation the spec asks for.
-        let previous = session_option(socket, &id, "window-size").await;
-        tmux_socket::run(socket, &["set-option", "-t", &id, "window-size", "manual"])
+        tmux_socket::run(socket, &["set-option", "-t", id, "window-size", "manual"])
             .await
             .context("setting window-size manual on the tiling session")?;
 
@@ -347,18 +381,17 @@ impl Session {
         // user's own sessions. `detach-on-destroy on` makes tmux end the
         // connection instead, which is what lets ttree-tile notice the
         // workspace is gone.
-        let previous_detach = session_option(socket, &id, "detach-on-destroy").await;
-        tmux_socket::run(socket, &["set-option", "-t", &id, "detach-on-destroy", "on"])
+        tmux_socket::run(socket, &["set-option", "-t", id, "detach-on-destroy", "on"])
             .await
             .context("setting detach-on-destroy on the tiling session")?;
 
-        Ok(Session {
-            id,
-            name: name.to_string(),
-            previous_window_size: previous,
-            previous_detach_on_destroy: previous_detach,
-            created,
-        })
+        // Marked as a workspace, and left marked on the way out: it is still
+        // a workspace to come back to, and the marker changes nothing tmux
+        // does.
+        tmux_socket::run(socket, &["set-option", "-t", id, crate::workspaces::MARKER, "1"])
+            .await
+            .context("marking the tiling session as a workspace")?;
+        Ok(())
     }
 
     /// Put the session back the way it was. Best effort: this runs on the way
@@ -454,6 +487,13 @@ pub async fn own_pane(socket: &TmuxSocket) -> Option<String> {
     let path =
         tmux_socket::run(socket, &["display-message", "-p", "-t", &pane, "#{socket_path}"]).await;
     same_server(Some(&tmux), &path.ok()?).then_some(pane)
+}
+
+/// The name of the session `pane` is in, through a tmux process.
+pub async fn session_of_pane(socket: &TmuxSocket, pane: &str) -> Option<String> {
+    let name =
+        tmux_socket::run(socket, &["display-message", "-p", "-t", pane, "#{session_name}"]).await;
+    name.ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// Whether a window target holds `pane`. `false` when the target resolves to
@@ -592,6 +632,12 @@ mod tests {
     fn import_uses_move_window_within_the_one_server() {
         assert_eq!(move_window_cmd("@9", "ttree-tile"), "move-window -s @9 -t ttree-tile:");
         assert_eq!(move_window_cmd("@9", "my tiles"), "move-window -s @9 -t 'my tiles:'");
+    }
+
+    #[test]
+    fn sending_a_window_away_names_the_session_by_id_and_leaves_its_current_window() {
+        assert_eq!(send_window_cmd("@9", "$3"), "move-window -d -s @9 -t $3:");
+        assert_eq!(refit_window_cmd("@9"), "resize-window -A -t @9");
     }
 
     #[test]

@@ -85,8 +85,25 @@ impl TileProcess {
         // none of the user's tmux.conf and a plain shell: /bin/sh is at its
         // prompt as soon as it starts, where a login shell can still be
         // running rc files when a test looks at the pane.
-        tmux.tmux(&["-f", "/dev/null", "start-server"]);
-        tmux.tmux(&["set-option", "-g", "default-shell", "/bin/sh"]);
+        //
+        // One invocation, with `exit-empty` off: a server with no sessions
+        // exits as soon as the command that started it returns, so options
+        // set by a second invocation would land on no server at all.
+        tmux.tmux(&[
+            "-f",
+            "/dev/null",
+            "start-server",
+            ";",
+            "set-option",
+            "-g",
+            "exit-empty",
+            "off",
+            ";",
+            "set-option",
+            "-g",
+            "default-shell",
+            "/bin/sh",
+        ]);
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
@@ -452,6 +469,217 @@ fn tab_shows_the_server_and_enter_imports_a_window_from_it() {
     // Tab goes back to the workspace view.
     tile.send(TAB);
     assert!(tile.wait_for(" Workspace", Duration::from_secs(10)), "{}", tile.contents());
+    tile.quit();
+}
+
+#[test]
+fn capital_a_attaches_another_session_here_and_detaching_comes_back() {
+    let tmux = TestTmux::new("attach");
+    // A session whose screen says which one it is, kept alive by `cat` so
+    // there is something to attach to and detach from.
+    tmux.tmux(&[
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-s",
+        "other",
+        "-n",
+        "marked",
+        "sh -c 'echo ATTACHED-MARKER; exec cat'",
+    ]);
+    // Waited on in tmux itself, so a marker missing later is the attach's
+    // fault and not a shell that had not printed yet.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tmux.tmux(&["capture-pane", "-p", "-t", "other:marked"]).contains("ATTACHED-MARKER") {
+        assert!(Instant::now() < deadline, "the other session never printed its marker");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let clients = |session: &str| {
+        tmux.tmux(&["list-clients", "-t", session, "-F", "#{client_name}"]).trim().to_string()
+    };
+
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 110, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    tile.send(TAB);
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" Sessions") && side.contains("other")
+        }),
+        "{}",
+        tile.contents()
+    );
+    // Rows: e2e, its window, other, marked. The first `j` selects row 0.
+    for _ in 0..3 {
+        tile.send(b"j");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    tile.send(b"A");
+
+    // The terminal is tmux's now: its own status line and the other session's
+    // screen, with none of ttree-tile's chrome left underneath.
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| {
+            s.contains("ATTACHED-MARKER") && s.contains("[other]") && !s.contains("NORMAL")
+        }),
+        "A did not attach the other session here:\n{}",
+        tile.contents()
+    );
+    assert!(!clients("other").is_empty(), "tmux has no client on other");
+
+    // Keys go to tmux, not to a reader ttree-tile left running: the prefix
+    // detaches, and ttree-tile draws itself again on the same view.
+    tile.send(PREFIX_D);
+    // Nothing answers terminal queries here, as some terminals never do, so a
+    // return that asked where the cursor was would stall and then draw only
+    // the cells that changed since its last frame.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let screen = tile.contents();
+        if screen.contains("NORMAL")
+            && screen.starts_with(" Sessions")
+            && !screen.contains("ATTACHED-MARKER")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ttree-tile did not come back after detaching:\n{screen}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        !tile.wrote_after(b"[detached", b"\x1b[6n"),
+        "taking the terminal back asked for the cursor position"
+    );
+    // A clean detach is not a failure worth a note in the bar.
+    assert!(!tile.contents().contains("attach-session"), "{}", tile.contents());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !clients("other").is_empty() {
+        assert!(Instant::now() < deadline, "a client stayed on other: {}", clients("other"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // And it reads the keyboard again: Tab swaps the view and `%` splits.
+    tile.send(TAB);
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.starts_with(" Workspace")),
+        "{}",
+        tile.contents()
+    );
+    tile.send(b"%");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
+        "input did not come back after the attach:\n{}",
+        tile.contents()
+    );
+    tile.quit();
+}
+
+#[test]
+fn capital_w_lists_workspaces_and_switching_takes_the_tiling_and_the_socket_along() {
+    let tmux = TestTmux::new("workspaces");
+    let option = |session: &str, name: &str| {
+        tmux.tmux(&["show-options", "-t", session, "-v", name]).trim().to_string()
+    };
+    let wait_option = |session: &str, name: &str, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while option(session, name) != want {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    };
+    let socket_file = |session: &str| {
+        isolate_config().join("ttree").join(format!("tile-L-{}-{session}.sock", tmux.name))
+    };
+
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 110, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'echo FIRST-WORKSPACE; exec cat'");
+    assert!(tile.wait_for("FIRST-WORKSPACE", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(socket_file("e2e").exists(), "no socket at {}", socket_file("e2e").display());
+
+    tile.send(b"W");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" Workspaces") && side.contains("1 e2e ●")
+        }),
+        "{}",
+        tile.contents()
+    );
+
+    // `n` makes a workspace and switches to it.
+    tile.send(b"n");
+    assert!(tile.wait_for("New workspace", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(b"second\r");
+    assert!(wait_option("second", "window-size", "manual"), "second is not being tiled");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| {
+            let side = sidebar_of(s);
+            side.contains("2 second ●") && side.contains("1 e2e ") && !s.contains("FIRST-WORKSPACE")
+        }),
+        "the view did not move to the new workspace:\n{}",
+        tile.contents()
+    );
+    assert!(wait_option("e2e", "window-size", ""), "e2e was not handed back");
+    assert!(socket_file("second").exists(), "the socket did not follow the workspace");
+    assert!(!socket_file("e2e").exists(), "the old workspace's socket was left behind");
+
+    // `1` goes back, and the first workspace's pane shows what it had.
+    tile.send(b"1");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| {
+            sidebar_of(s).contains("1 e2e ●") && s.contains("FIRST-WORKSPACE")
+        }),
+        "{}",
+        tile.contents()
+    );
+    assert!(wait_option("e2e", "window-size", "manual"));
+    assert!(wait_option("second", "window-size", ""));
+    assert!(socket_file("e2e").exists() && !socket_file("second").exists());
+
+    // A workspace another instance holds is not taken from it.
+    let mut other = TileProcess::spawn(&tmux, "second", 100, 26, &[]);
+    assert!(other.wait_for("NORMAL", Duration::from_secs(20)), "{}", other.contents());
+    assert!(wait_option("second", "window-size", "manual"));
+    tile.send(b"2");
+    assert!(
+        tile.wait_for("second is open in another terminal", Duration::from_secs(10)),
+        "{}",
+        tile.contents()
+    );
+    other.quit();
+
+    // Nor is a workspace left while another instance follows it.
+    let mut follower = TileProcess::spawn(&tmux, "e2e", 100, 26, &[]);
+    assert!(follower.wait_for("NORMAL", Duration::from_secs(20)), "{}", follower.contents());
+    assert!(tile.wait_for("+1 watching", Duration::from_secs(15)), "{}", tile.contents());
+    tile.send(b"2");
+    assert!(
+        tile.wait_for("another instance is watching this workspace", Duration::from_secs(10)),
+        "{}",
+        tile.contents()
+    );
+    follower.quit();
+    // The counter, not the refusal: a note stays drawn until something else
+    // redraws, since nothing wakes an idle loop just to clear it.
+    assert!(tile.wait_until(Duration::from_secs(15), |s| !s.contains("+1 watching")));
+
+    tile.send(b"2");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| sidebar_of(s).contains("2 second ●")),
+        "{}",
+        tile.contents()
+    );
     tile.quit();
 }
 

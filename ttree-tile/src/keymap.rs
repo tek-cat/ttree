@@ -70,6 +70,12 @@ pub enum Command {
     PromptSnapshot,
     /// Show the saved snapshots in the sidebar to pick one to restore.
     BrowseSnapshots,
+    /// Show the workspaces in the sidebar, to switch to one or make one.
+    BrowseWorkspaces,
+    /// Switch to the workspace at this place in the workspaces list, from 1.
+    SwitchWorkspace(usize),
+    /// Ask which workspace to send the selection to.
+    PromptSend,
     ToggleSidebar,
     NarrowSidebar,
     WidenSidebar,
@@ -182,6 +188,10 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('i') => Command::PromptImport,
         KeyCode::Char('S') => Command::PromptSnapshot,
         KeyCode::Char('R') => Command::BrowseSnapshots,
+        KeyCode::Char('W') => Command::BrowseWorkspaces,
+        // Numbered the way i3 numbers its workspaces, in the order W lists them.
+        KeyCode::Char(c @ '1'..='9') => Command::SwitchWorkspace(c as usize - '0' as usize),
+        KeyCode::Char('m') => Command::PromptSend,
         // tmux's own rename-window binding.
         KeyCode::Char(',') => Command::PromptRename,
         KeyCode::Char('t') => Command::ToggleSidebar,
@@ -230,7 +240,8 @@ pub enum Browse {
     /// Kill what is under the cursor, after asking: a session or window in
     /// the sessions view, a saved snapshot in the snapshots view.
     Kill,
-    /// Create a session (sessions view).
+    /// Create a session (sessions view), or a workspace to switch to
+    /// (workspaces view).
     New,
     /// Rename the session or window under the cursor (sessions view).
     Rename,
@@ -249,7 +260,7 @@ pub fn resolve_browse(view: View, key: &KeyEvent) -> Browse {
         KeyCode::Char('x') => Browse::Kill,
         // ttree's own letters. Attach is capital because `a` (and `d`) select
         // containers in normal mode, and keep doing so here.
-        KeyCode::Char('n') if sessions => Browse::New,
+        KeyCode::Char('n') if sessions || view == View::Workspaces => Browse::New,
         KeyCode::Char('r') if sessions => Browse::Rename,
         KeyCode::Char('A') if sessions => Browse::Attach,
         KeyCode::Char('j') | KeyCode::Down => Browse::Down,
@@ -290,6 +301,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
     ("S / R", "save a named snapshot / list snapshots to restore one"),
+    ("W", "workspaces: the tmux sessions ttree-tile tiles, to switch or make one"),
+    ("1-9", "switch to that workspace, in the order W lists them"),
+    ("m", "send the pane, or every pane in the selection, to another workspace"),
     (",", "rename the pane (its tmux window; empty restores automatic naming)"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
     ("/", "filter the sidebar as you type; Enter acts on the match, Esc clears"),
@@ -308,6 +322,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("", ""),
     ("Sidebar, snapshots view (R)", ""),
     ("j/k  Enter  x  Esc", "move / restore it (asks) / delete it (asks) / back"),
+    ("", ""),
+    ("Sidebar, workspaces view (W)", ""),
+    ("j/k  Enter  n  Esc", "move / switch to it / make a new one and switch / back"),
     ("", ""),
     ("Mouse", ""),
     ("click", "focus a pane, pick a tab or a sidebar row"),
@@ -418,7 +435,7 @@ mod tests {
     fn normal_mode_types_nothing_into_a_pane() {
         // Unbound keys do nothing, rather than leaking into the focused pane
         // the way they would in interactive mode.
-        for c in ['z', 'g', '1', 'y'] {
+        for c in ['z', 'g', '0', 'y'] {
             assert_eq!(resolve(Mode::Normal, &plain(c)), Command::Ignore, "{c}");
         }
         assert_eq!(resolve(Mode::Normal, &key('z', KeyModifiers::CONTROL)), Command::Ignore);
@@ -561,6 +578,43 @@ mod tests {
         assert_eq!(snapshots(plain('n')), Browse::Other);
         assert_eq!(snapshots(plain('r')), Browse::Other);
         assert_eq!(snapshots(key('A', KeyModifiers::SHIFT)), Browse::Other);
+    }
+
+    #[test]
+    fn workspaces_are_listed_with_capital_w_switched_by_number_and_sent_to_with_m() {
+        assert_eq!(
+            resolve(Mode::Normal, &key('W', KeyModifiers::SHIFT)),
+            Command::BrowseWorkspaces
+        );
+        assert_eq!(resolve(Mode::Normal, &plain('W')), Command::BrowseWorkspaces);
+        for (c, n) in ('1'..='9').zip(1..) {
+            assert_eq!(resolve(Mode::Normal, &plain(c)), Command::SwitchWorkspace(n), "{c}");
+        }
+        assert_eq!(resolve(Mode::Normal, &plain('0')), Command::Ignore, "there is no workspace 0");
+        assert_eq!(resolve(Mode::Normal, &plain('m')), Command::PromptSend);
+        // The letters beside them keep their meanings.
+        assert_eq!(resolve(Mode::Normal, &plain('w')), Command::Do(Action::Retype(Layout::Tabbed)));
+        assert_eq!(resolve(Mode::Normal, &plain('M')), Command::Ignore);
+        // Inside a pane they are typing; after the prefix they are commands.
+        assert_eq!(resolve(Mode::Interactive, &plain('3')), Command::Forward);
+        assert_eq!(resolve(Mode::Interactive, &plain('m')), Command::Forward);
+        assert_eq!(resolve(Mode::Prefix, &plain('3')), Command::SwitchWorkspace(3));
+        assert_eq!(resolve(Mode::Prefix, &plain('W')), Command::BrowseWorkspaces);
+    }
+
+    #[test]
+    fn the_workspaces_view_moves_switches_and_makes_one() {
+        let workspaces = |k: KeyEvent| resolve_browse(View::Workspaces, &k);
+        assert_eq!(workspaces(plain('j')), Browse::Down);
+        assert_eq!(workspaces(plain('k')), Browse::Up);
+        assert_eq!(workspaces(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Browse::Import);
+        assert_eq!(workspaces(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Browse::Back);
+        assert_eq!(workspaces(plain('n')), Browse::New);
+        // Sessions are managed in the sessions view, and number keys still
+        // switch from here.
+        assert_eq!(workspaces(plain('r')), Browse::Other);
+        assert_eq!(workspaces(key('A', KeyModifiers::SHIFT)), Browse::Other);
+        assert_eq!(workspaces(plain('2')), Browse::Other);
     }
 
     #[test]

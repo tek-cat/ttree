@@ -88,6 +88,18 @@ ttree-tile --import @4            # pull an existing window in, still running
   `t` shows or hides it;
   `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
   stacks indent their title rows by nesting level.
+- **Workspaces.** Every session ttree-tile tiles is a workspace, and one
+  ttree-tile moves between them. `W` lists them in the sidebar, sorted by name
+  and numbered, with the one on screen marked and each one's window count;
+  `j`/`k` choose, `Enter` switches, `n` names a new one and switches to it, and
+  `1` to `9` switch straight to that number from normal mode. Switching saves
+  the layout and hands the session back the way quitting does (its options and
+  window sizes restored), then tiles the other one with its own saved layout.
+  `m` sends the focused pane, or every pane in a selected container, to another
+  workspace by name or number: its windows move there still running, and show
+  up as panes the next time that workspace is shown. A workspace open in
+  another terminal is not taken from it, and a workspace another instance is
+  following is not switched away from.
 - Mouse: click to focus, click a tab or a sidebar row, scroll over the sidebar
   to move its selection (in the workspace view that moves pane focus), scroll
   over any header to scroll the focused pane, drag a border to resize,

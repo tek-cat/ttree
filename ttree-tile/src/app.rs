@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -100,13 +100,15 @@ pub async fn run() -> Result<ExitCode> {
         anyhow::bail!("tmux is not on PATH; ttree-tile needs it as the terminal engine");
     }
 
-    let sock_path = crate::ipc::socket_path(&cli.session, &socket.slug())
+    let mut sock_path = crate::ipc::socket_path(&cli.session, &socket.slug())
         .context("resolving ttree's config directory for the coordination socket")?;
 
     let signal = match crate::ipc::claim_or_connect(&sock_path).await? {
         crate::ipc::Role::Server(listener) => {
-            let result = run_server(&cli, socket, listener, &mut signals).await;
-            // The socket file is ours: leave nothing for the next run to reclaim.
+            let result = run_server(&cli, socket, listener, &mut sock_path, &mut signals).await;
+            // The socket file is ours: leave nothing for the next run to
+            // reclaim. After a switch it is the last workspace's, since the
+            // first one's may belong to another instance by now.
             let _ = std::fs::remove_file(&sock_path);
             result?
         }
@@ -423,9 +425,16 @@ async fn show_session(
                     async move { cmd.status().await }
                 },
                 || {
+                    // This erases the screen too.
                     let _ = enter_terminal();
-                    // Every cell is tmux's now, not what ratatui last drew.
-                    let _ = terminal.clear();
+                    // Every cell is tmux's now, not what ratatui last drew, so
+                    // both of its buffers start blank and the next frame is
+                    // drawn whole. Not `Terminal::clear`: it asks the terminal
+                    // where its cursor is first, and on a terminal that never
+                    // answers it gave up two seconds later without resetting
+                    // anything, leaving tmux's screen under a partial frame.
+                    terminal.current_buffer_mut().reset();
+                    terminal.swap_buffers();
                 },
             )
             .await;
@@ -570,6 +579,19 @@ enum PromptFor {
     NewSession,
     /// A new name for the tmux session or window with this id.
     RenameTarget(String),
+    /// A name for a workspace to make and switch to, from the workspaces view.
+    NewWorkspace,
+    /// Which workspace to send this node's panes to.
+    Send(NodeId),
+}
+
+/// Where a switch goes, as the key that asked for it said it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwitchTo {
+    /// The nth workspace in name order, from a number key.
+    Nth(usize),
+    /// A workspace by name, created if it does not exist.
+    Named(String),
 }
 
 struct UiState {
@@ -617,6 +639,12 @@ struct UiState {
     /// A session to attach in this terminal, by id, for the loop to do: it
     /// owns the terminal, which has to be handed over and taken back.
     attach: Option<String>,
+    /// A workspace to switch to, for the loop to do: switching moves the
+    /// coordination socket, which the loop owns.
+    switch: Option<SwitchTo>,
+    /// The workspaces view's list, read from tmux when that view opens and
+    /// again when tmux says something changed.
+    workspaces: Vec<crate::workspaces::Workspace>,
     sidebar_offset: usize,
     dragging_divider: bool,
     /// Where on the edge the drag started, relative to the divider, so the
@@ -678,6 +706,8 @@ impl UiState {
             filter: None,
             filter_typing: false,
             attach: None,
+            switch: None,
+            workspaces: Vec::new(),
             sidebar_offset: 0,
             dragging_divider: false,
             divider_grab: 0,
@@ -703,6 +733,27 @@ impl UiState {
 
     fn snapshots_view(&self) -> bool {
         self.sidebar.visible && self.sidebar.view == View::Snapshots && self.areas.sidebar.is_some()
+    }
+
+    fn workspaces_view(&self) -> bool {
+        self.sidebar.visible
+            && self.sidebar.view == View::Workspaces
+            && self.areas.sidebar.is_some()
+    }
+
+    /// Take a freshly read workspaces list, keeping the cursor on its row if
+    /// that workspace is still listed and otherwise putting it on the one in
+    /// use, which is where the view opens.
+    fn set_workspaces(&mut self, list: Vec<crate::workspaces::Workspace>, current: &str) {
+        self.workspaces = list;
+        let rows = sidebar::workspace_list_rows(&self.workspaces, current);
+        let kept = self.browse.as_deref().filter(|id| rows.iter().any(|r| r.id() == *id));
+        self.browse = kept.map(str::to_string).or_else(|| {
+            rows.iter()
+                .find(|r| matches!(r.kind, RowKind::Workspace { current: true, .. }))
+                .or(rows.first())
+                .map(|r| r.id())
+        });
     }
 
     /// Open the way another instance's sidebar looks.
@@ -740,8 +791,13 @@ impl UiState {
         self.browse = kept.map(str::to_string).or_else(|| rows.first().map(|r| r.id()));
     }
 
-    /// Whether the server tree should be fetched now.
+    /// Whether the server tree, or the workspaces list, should be fetched now.
     fn wants_server(&self) -> bool {
+        // The workspaces list is read when its view opens and when tmux says
+        // something changed, never on a timer.
+        if self.workspaces_view() {
+            return self.server_stale;
+        }
         self.sessions_view()
             && (self.server_stale
                 || self.server_fetched.map(|at| at.elapsed() >= SERVER_REFRESH).unwrap_or(true))
@@ -764,6 +820,7 @@ fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
             sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.sidebar.collapsed)
         }
         View::Snapshots => sidebar::snapshot_rows(&ui.snapshots, std::time::SystemTime::now()),
+        View::Workspaces => sidebar::workspace_list_rows(&ui.workspaces, ws.session()),
     };
     // Filtered here, so drawing, clicks, the cursor and scrolling all agree
     // on which rows exist.
@@ -797,7 +854,7 @@ fn follow_filter(ws: &mut dyn Workspace, ui: &mut UiState) {
                 }
             }
         }
-        View::Sessions | View::Snapshots => {
+        View::Sessions | View::Snapshots | View::Workspaces => {
             if let Some(row) = found.next() {
                 ui.browse = Some(row.id());
                 ui.remember_browse();
@@ -810,23 +867,29 @@ fn follow_filter(ws: &mut dyn Workspace, ui: &mut UiState) {
 fn sidebar_selected(ws: &dyn Workspace, ui: &UiState, rows: &[sidebar::Row]) -> Option<usize> {
     match ui.sidebar.view {
         View::Workspace => sidebar::workspace_selected(ws.tree(), rows),
-        View::Sessions | View::Snapshots => {
+        View::Sessions | View::Snapshots | View::Workspaces => {
             let id = ui.browse.as_deref()?;
             rows.iter().position(|r| r.id() == id)
         }
     }
 }
 
-/// Fetch the server's sessions and windows for the sessions view. One tmux
-/// process, and only while that view is on screen.
-async fn refresh_server(ui: &mut UiState, socket: &TmuxSocket) {
+/// Fetch the server's sessions and windows for the sessions view, or the
+/// workspaces for the workspaces view, `current` being the one on screen. One
+/// tmux process, and only while that view is on screen.
+async fn refresh_server(ui: &mut UiState, socket: &TmuxSocket, current: &str) {
     if !ui.wants_server() {
         return;
     }
-    let args = sidebar::server_query_args();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if let Ok(text) = tmux_socket::run(socket, &args).await {
-        ui.server = sidebar::parse_server(&text);
+    if ui.workspaces_view() {
+        let list = crate::workspaces::list(socket).await;
+        ui.set_workspaces(list, current);
+    } else {
+        let args = sidebar::server_query_args();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Ok(text) = tmux_socket::run(socket, &args).await {
+            ui.server = sidebar::parse_server(&text);
+        }
     }
     ui.server_stale = false;
     ui.server_fetched = Some(Instant::now());
@@ -893,7 +956,18 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                         ui.server_stale = true;
                         ws.request(Action::RenameTarget { id, name: value });
                     }
-                    PromptFor::NewSession | PromptFor::RenameTarget(_) => {}
+                    // The loop switches, as it attaches: the socket moves.
+                    PromptFor::NewWorkspace if !value.is_empty() => {
+                        ui.switch = Some(SwitchTo::Named(value));
+                    }
+                    PromptFor::Send(node) if !value.is_empty() => {
+                        ui.server_stale = true;
+                        ws.request(Action::SendToWorkspace { node, target: value });
+                    }
+                    PromptFor::NewSession
+                    | PromptFor::RenameTarget(_)
+                    | PromptFor::NewWorkspace
+                    | PromptFor::Send(_) => {}
                 }
             }
             KeyCode::Backspace => {
@@ -966,7 +1040,9 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
 
     // The sessions view is for browsing, so in normal mode its movement keys
     // move its cursor rather than pane focus.
-    if ui.mode == Mode::Normal && (ui.sessions_view() || ui.snapshots_view()) {
+    if ui.mode == Mode::Normal
+        && (ui.sessions_view() || ui.snapshots_view() || ui.workspaces_view())
+    {
         let rows = sidebar_rows(ws, ui);
         match crate::keymap::resolve_browse(ui.sidebar.view, &key) {
             crate::keymap::Browse::Other => {}
@@ -1070,6 +1146,28 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             ui.browse = None;
             ui.reload_snapshots();
         }
+        Command::BrowseWorkspaces => {
+            ui.sidebar.visible = true;
+            ui.sidebar.view = View::Workspaces;
+            ui.filter = None;
+            // Read from tmux on the way in, and opened on the one in use.
+            ui.browse = None;
+            ui.server_stale = true;
+        }
+        Command::SwitchWorkspace(n) => ui.switch = Some(SwitchTo::Nth(n)),
+        Command::PromptSend => {
+            // An empty workspace's selection is its root, with nothing to send.
+            if ws.tree().focused_leaf().is_none() {
+                return;
+            }
+            ui.prompt_for = PromptFor::Send(ws.tree().focused);
+            ui.prompt = Some(Prompt {
+                title: "Send to workspace".into(),
+                input: String::new(),
+                hint: "a workspace's name, or its number in W's list; the panes keep running there"
+                    .into(),
+            })
+        }
         Command::EnterInteractive => enter_pane(ws, ui),
         Command::LeaveInteractive => ui.mode = Mode::Normal,
         Command::EnterResize => {
@@ -1110,7 +1208,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             ui.filter = None;
             ui.sidebar.view = match ui.sidebar.view {
                 View::Workspace => View::Sessions,
-                View::Sessions | View::Snapshots => View::Workspace,
+                View::Sessions | View::Snapshots | View::Workspaces => View::Workspace,
             };
             if ui.sidebar.view == View::Sessions {
                 ui.server_stale = true;
@@ -1140,6 +1238,30 @@ fn on_browse(
 ) {
     use crate::keymap::Browse;
     let selected = ui.browse.as_deref().and_then(|id| rows.iter().find(|r| r.id() == id)).cloned();
+    if ui.sidebar.view == View::Workspaces {
+        match browse {
+            Browse::Down => ui.browse = sidebar::step(rows, ui.browse.as_deref(), 1),
+            Browse::Up => ui.browse = sidebar::step(rows, ui.browse.as_deref(), -1),
+            Browse::Import => match selected.map(|r| r.kind) {
+                Some(RowKind::Workspace { name, current: true }) => {
+                    ws.note(format!("already on {name}"))
+                }
+                Some(RowKind::Workspace { name, .. }) => ui.switch = Some(SwitchTo::Named(name)),
+                _ => {}
+            },
+            Browse::Back => ui.sidebar.view = View::Workspace,
+            Browse::New => {
+                ui.prompt_for = PromptFor::NewWorkspace;
+                ui.prompt = Some(Prompt {
+                    title: "New workspace".into(),
+                    input: String::new(),
+                    hint: "a tmux session to tile, made now and switched to".into(),
+                });
+            }
+            _ => {}
+        }
+        return;
+    }
     if ui.sidebar.view == View::Snapshots {
         match browse {
             Browse::Down => ui.browse = sidebar::step(rows, ui.browse.as_deref(), 1),
@@ -1548,7 +1670,9 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
                         ui.sidebar.collapsed.insert(id.clone());
                     }
                 }
-                RowKind::Window { .. } | RowKind::Snapshot(_) => ui.browse = Some(row.id()),
+                RowKind::Window { .. } | RowKind::Snapshot(_) | RowKind::Workspace { .. } => {
+                    ui.browse = Some(row.id())
+                }
             }
         }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -1787,9 +1911,17 @@ struct Conn {
 #[derive(Default)]
 struct Registry {
     conns: Mutex<Vec<Conn>>,
+    /// The last follower id handed out. Kept here rather than in an acceptor,
+    /// so one started again after a switch never reuses an id whose
+    /// disconnection is still on its way to the loop.
+    issued: AtomicU64,
 }
 
 impl Registry {
+    fn next_id(&self) -> u64 {
+        self.issued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn broadcast_output(&self, pane: &str, data: &[u8]) {
         let Ok(conns) = self.conns.lock() else { return };
         if conns.is_empty() {
@@ -1892,6 +2024,7 @@ async fn run_server(
     cli: &Cli,
     socket: TmuxSocket,
     listener: tokio::net::UnixListener,
+    sock_path: &mut PathBuf,
     signals: &mut Signals,
 ) -> Result<Option<u8>> {
     let theme = Theme::from_socket(&socket).await;
@@ -1927,19 +2060,20 @@ async fn run_server(
     engine.notifications.set_wake(wake.clone());
     engine.own_pane = own_pane.clone();
 
-    // Put the session's options and window sizes back even if we panic.
+    // Put the session's options and window sizes back even if we panic: the
+    // session being tiled when it happens, which a switch changes, so it is
+    // read from the engine's shared copy then rather than captured now.
     {
-        let session_id = engine.session.id.clone();
-        let window_size = engine.session.previous_window_size.clone();
-        let detach = engine.session.previous_detach_on_destroy.clone();
+        let current = engine.current_session.clone();
         let sock = socket.clone();
         install_panic_hook(Arc::new(move || {
-            crate::tmux_tile::restore_blocking(
-                &sock,
-                &session_id,
-                window_size.as_deref(),
-                detach.as_deref(),
-            );
+            // Not `lock`: the panic may have come while this thread held it.
+            let session = match current.try_lock() {
+                Ok(session) => session.clone(),
+                Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner().clone(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            session.restore_blocking(&sock);
         }));
     }
 
@@ -1956,7 +2090,14 @@ async fn run_server(
     }
 
     let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<crate::ipc::ClientRequest>();
-    spawn_acceptor(listener, registry.clone(), requests_tx, wake.clone());
+    let mut coord = Coordination {
+        path: sock_path.clone(),
+        acceptor: None,
+        registry: registry.clone(),
+        requests: requests_tx,
+        wake: wake.clone(),
+    };
+    coord.accept(listener);
 
     let gate = Arc::new(InputGate::default());
     let mut input = spawn_input_thread(wake.clone(), gate.clone());
@@ -2062,7 +2203,7 @@ async fn run_server(
         if structural {
             ui.server_stale = true;
         }
-        refresh_server(&mut ui, &socket).await;
+        refresh_server(&mut ui, &socket, &ws.engine.session.name).await;
 
         if ws.engine.tree.is_dirty() {
             let _ = ws.engine.tree.take_dirty();
@@ -2106,6 +2247,15 @@ async fn run_server(
                     }
                     after_handover(&terminal, &mut ui, &mut term_area);
                 }
+                if let Some(to) = ui.switch.take() {
+                    let own = ui.own_pane.clone();
+                    match switch_workspace(&mut ws, to, own.as_deref(), &socket, &mut coord).await {
+                        Ok(true) => after_switch(&mut ws, &mut ui),
+                        Ok(false) => {}
+                        Err(why) => ws.note(why),
+                    }
+                    ui.dirty = true;
+                }
             }
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
@@ -2118,6 +2268,7 @@ async fn run_server(
         }
     }
 
+    *sock_path = coord.path.clone();
     // Quitting, a signal and a lost terminal all leave the same way.
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
     ws.engine.shutdown();
@@ -2189,17 +2340,158 @@ fn snapshot_of(engine: &Engine) -> crate::ipc::ToClient {
     }
 }
 
+/// The coordination socket this authority takes followers on. It is the
+/// workspace's socket, so a switch moves it.
+struct Coordination {
+    path: PathBuf,
+    acceptor: Option<Acceptor>,
+    registry: Arc<Registry>,
+    requests: mpsc::UnboundedSender<crate::ipc::ClientRequest>,
+    wake: Arc<Wake>,
+}
+
+impl Coordination {
+    fn accept(&mut self, listener: tokio::net::UnixListener) {
+        let (registry, requests, wake) =
+            (self.registry.clone(), self.requests.clone(), self.wake.clone());
+        self.acceptor = Some(spawn_acceptor(listener, registry, requests, wake));
+    }
+
+    /// Stop taking followers, keeping the socket bound. One connecting in the
+    /// meantime waits in the listener's backlog rather than finding nothing
+    /// there and taking the workspace over as a second authority.
+    async fn pause(&mut self) -> Option<tokio::net::UnixListener> {
+        self.acceptor.take()?.stop().await
+    }
+
+    fn resume(&mut self, listener: Option<tokio::net::UnixListener>) {
+        if let Some(listener) = listener {
+            self.accept(listener);
+        }
+    }
+}
+
+/// A running accept loop, which hands its listener back when stopped.
+struct Acceptor {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<tokio::net::UnixListener>,
+}
+
+impl Acceptor {
+    async fn stop(self) -> Option<tokio::net::UnixListener> {
+        let _ = self.stop.send(());
+        self.task.await.ok()
+    }
+}
+
+/// Move the authority to another workspace, with its coordination socket.
+///
+/// `Ok(false)` when there was nothing to do, `Err` a note for the bar, and in
+/// either case the engine and the socket are where they were. Refused while
+/// followers watch this workspace, since they would be left following a
+/// workspace nobody holds, and when another instance holds the target: its
+/// socket is claimed the way starting claims one, and a live one is never
+/// taken.
+async fn switch_workspace(
+    ws: &mut ServerWs,
+    to: SwitchTo,
+    own_pane: Option<&str>,
+    socket: &TmuxSocket,
+    coord: &mut Coordination,
+) -> std::result::Result<bool, String> {
+    let name = match to {
+        SwitchTo::Nth(n) => {
+            let list = crate::workspaces::list(socket).await;
+            match crate::workspaces::nth(&list, n) {
+                Some(found) => found.name.clone(),
+                None => return Err(format!("no workspace {n}; W lists them")),
+            }
+        }
+        SwitchTo::Named(name) => name.trim().to_string(),
+    };
+    if name.is_empty() {
+        return Ok(false);
+    }
+    let own_session = match own_pane {
+        Some(pane) => crate::tmux_tile::session_of_pane(socket, pane).await,
+        None => None,
+    };
+    // Followers are counted with accepting stopped, so none can join between
+    // the count and the switch.
+    let listener = coord.pause().await;
+    let followers = coord.registry.count();
+    let current = ws.engine.session.name.clone();
+    let refusal =
+        crate::workspaces::switch_refusal(&current, &name, followers, own_session.as_deref());
+    if let Some(refusal) = refusal {
+        coord.resume(listener);
+        return Err(refusal);
+    }
+    let claimed = match crate::ipc::socket_path(&name, &socket.slug()) {
+        None => Err("no config directory for the coordination socket".to_string()),
+        Some(path) => match crate::ipc::claim_or_connect(&path).await {
+            Ok(crate::ipc::Role::Server(bound)) => Ok((path, bound)),
+            Ok(crate::ipc::Role::Client(_)) => Err(crate::workspaces::held_elsewhere(&name)),
+            Err(e) => Err(format!("{e:#}")),
+        },
+    };
+    let (path, bound) = match claimed {
+        Ok(claimed) => claimed,
+        Err(why) => {
+            coord.resume(listener);
+            return Err(why);
+        }
+    };
+    match ws.engine.switch_to(&name).await {
+        Ok(()) => {
+            // The old workspace's socket goes with it. A follower that was
+            // waiting in its backlog is turned away, as when an authority
+            // quits, and says so.
+            drop(listener);
+            let _ = std::fs::remove_file(&coord.path);
+            coord.path = path;
+            coord.accept(bound);
+            Ok(true)
+        }
+        Err(e) => {
+            drop(bound);
+            let _ = std::fs::remove_file(&path);
+            coord.resume(listener);
+            Err(format!("{e:#}"))
+        }
+    }
+}
+
+/// After a switch the tree is another one: nothing kept about the last one
+/// may point into it, since node ids from one tree can name nodes of another.
+fn after_switch(ws: &mut ServerWs, ui: &mut UiState) {
+    ws.pending.clear();
+    ui.rects.clear();
+    ui.drag = None;
+    ui.mouse_owner = None;
+    ui.selection = None;
+    ui.freeze.clear();
+    ui.switching = None;
+    ui.fx.expire_frozen(Duration::ZERO);
+    ui.server_stale = true;
+    ui.dirty = true;
+}
+
 fn spawn_acceptor(
     listener: tokio::net::UnixListener,
     registry: Arc<Registry>,
     requests: mpsc::UnboundedSender<crate::ipc::ClientRequest>,
     wake: Arc<Wake>,
-) {
-    tokio::spawn(async move {
-        let mut next_id = 1u64;
-        while let Ok((stream, _)) = listener.accept().await {
-            let id = next_id;
-            next_id += 1;
+) -> Acceptor {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut stopped => None,
+                accepted = listener.accept() => Some(accepted),
+            };
+            let Some(Ok((stream, _))) = accepted else { break };
+            let id = registry.next_id();
             let (mut read_half, mut write_half) = tokio::io::split(stream);
             // A bounded queue is the backpressure: a follower that stops
             // reading is marked desynced rather than growing our memory.
@@ -2267,7 +2559,9 @@ fn spawn_acceptor(
                 wake.notify();
             });
         }
+        listener
     });
+    Acceptor { stop, task }
 }
 
 // ---------------------------------------------------------------------------
@@ -2382,7 +2676,7 @@ async fn run_client(
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         let _ = ws.tree.take_dirty();
-        refresh_server(&mut ui, &socket).await;
+        refresh_server(&mut ui, &socket, &ws.session).await;
 
         maybe_draw(&mut terminal, &mut ws, &mut ui)?;
         if ui.quit {
@@ -2393,6 +2687,16 @@ async fn run_client(
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_event(&mut ws, &mut ui, ev, &mut term_area);
+                // Switching moves the tmux connection and the socket, which
+                // are the authority's, and the authority will not switch while
+                // this follower watches it.
+                if ui.switch.take().is_some() {
+                    ws.note(
+                        "a follower cannot switch workspaces: quit it, then switch in the \
+                         ttree-tile it follows"
+                            .into(),
+                    );
+                }
                 // A follower can show another session too: it needs no tmux
                 // state of its own, only its terminal.
                 if let Some(target) = ui.attach.take() {
@@ -4340,6 +4644,133 @@ mod tests {
         assert_eq!(ws.asked, vec![Action::FocusNode(c)]);
     }
 
+    // ---- workspaces ----
+
+    /// What the loop reads from tmux for the workspaces view: `test` is the
+    /// fake workspace's own session.
+    fn workspaces() -> Vec<crate::workspaces::Workspace> {
+        crate::workspaces::parse(
+            &[
+                "$0\u{1f}test\u{1f}2\u{1f}1",
+                "$3\u{1f}alpha\u{1f}1\u{1f}1",
+                "$5\u{1f}zeta\u{1f}4\u{1f}1",
+            ]
+            .join("\n"),
+        )
+    }
+
+    #[test]
+    fn capital_w_lists_the_workspaces_on_the_current_one_and_enter_switches() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        ui.server_stale = false;
+        shift(&mut ws, &mut ui, 'W');
+        assert_eq!(ui.sidebar.view, View::Workspaces);
+        assert!(ui.server_stale, "the list is read from tmux when the view opens");
+        ui.set_workspaces(workspaces(), "test");
+        let rows = sidebar_rows(&ws, &ui);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["1 alpha  1 window", "2 test ●  2 windows", "3 zeta  4 windows"]);
+        assert_eq!(sidebar_selected(&ws, &ui, &rows), Some(1), "it opens on the one in use");
+
+        // The one in use is where it already is.
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.switch, None);
+        assert!(ws.notes.last().is_some_and(|n| n.contains("already")), "{:?}", ws.notes);
+
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.switch, Some(SwitchTo::Named("zeta".into())));
+        assert!(ws.asked.is_empty(), "switching is the loop's job, as attaching is");
+
+        // The filter narrows it like any other view, and Enter acts on the match.
+        ui.switch = None;
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        type_text(&mut ws, &mut ui, "alp");
+        assert_eq!(row_ids(&ws, &ui), vec!["workspace:alpha"]);
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.switch, Some(SwitchTo::Named("alpha".into())));
+
+        // A fresh list keeps the cursor where it was.
+        ui.set_workspaces(workspaces(), "test");
+        assert_eq!(ui.browse.as_deref(), Some("workspace:alpha"));
+
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn n_in_the_workspaces_view_names_a_new_workspace_and_switches_to_it() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        shift(&mut ws, &mut ui, 'W');
+        ui.set_workspaces(workspaces(), "test");
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert_eq!(ui.prompt.as_ref().map(|p| p.input.as_str()), Some(""), "a name prompt");
+        type_text(&mut ws, &mut ui, "deep work");
+        assert_eq!(ui.switch, None, "nothing happens before Enter");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.switch, Some(SwitchTo::Named("deep work".into())));
+        assert!(ui.prompt.is_none());
+
+        // No name is a change of mind.
+        ui.switch = None;
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.switch, None);
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+    }
+
+    #[test]
+    fn number_keys_switch_to_that_workspace_from_normal_mode_and_after_the_prefix() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char('2'));
+        assert_eq!(ui.switch, Some(SwitchTo::Nth(2)));
+        assert!(ws.asked.is_empty());
+
+        // Browsing sessions does not take them.
+        let (mut ws2, mut ui2) = sessions_view_on("$1");
+        press(&mut ws2, &mut ui2, KeyCode::Char('9'));
+        assert_eq!(ui2.switch, Some(SwitchTo::Nth(9)));
+
+        // Inside a pane a digit is typing, and after the prefix it switches.
+        ui.switch = None;
+        ui.mode = Mode::Interactive;
+        press(&mut ws, &mut ui, KeyCode::Char('2'));
+        assert_eq!(ui.switch, None);
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"2".to_vec() }]);
+        ctrl(&mut ws, &mut ui, 'b');
+        press(&mut ws, &mut ui, KeyCode::Char('1'));
+        assert_eq!(ui.switch, Some(SwitchTo::Nth(1)));
+        assert_eq!(ui.mode, Mode::Interactive, "one command, then back to the pane");
+    }
+
+    #[test]
+    fn m_asks_where_to_send_the_selection_and_sends_it() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char('m'));
+        let prompt = ui.prompt.as_ref().expect("a destination prompt");
+        assert_eq!(prompt.input, "");
+        assert!(ws.asked.is_empty());
+        type_text(&mut ws, &mut ui, "zeta");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::SendToWorkspace { node: b, target: "zeta".into() }]);
+
+        // Escape, or no answer, sends nothing.
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char('m'));
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        press(&mut ws, &mut ui, KeyCode::Char('m'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+
+        // A selected container sends every pane in it, by number as well.
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char('m'));
+        type_text(&mut ws, &mut ui, "3");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::SendToWorkspace { node: group, target: "3".into() }]);
+    }
+
     #[test]
     fn only_the_sessions_view_ever_polls() {
         // The idle workspace view must not schedule any wake-up of its own,
@@ -4354,5 +4785,13 @@ mod tests {
         ui.server_fetched = Some(Instant::now());
         assert!(!ui.wants_server(), "a fresh copy is trusted for a while");
         assert!(next_deadline(&ui, &ws.terms).is_some());
+
+        // The workspaces list is read when asked for, never on a timer.
+        ui.sidebar.view = View::Workspaces;
+        ui.server_fetched = Some(Instant::now() - SERVER_REFRESH * 2);
+        assert!(!ui.wants_server());
+        assert!(next_deadline(&ui, &ws.terms).is_none());
+        ui.server_stale = true;
+        assert!(ui.wants_server());
     }
 }

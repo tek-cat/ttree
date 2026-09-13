@@ -89,9 +89,13 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`tmux_layout.rs`** - parses tmux's `#{window_layout}` string (`{}` side by
   side, `[]` stacked, trailing number = numeric pane id, not index), which
   `Tree::graft` turns into containers when a split window is unpacked.
-- **`sidebar.rs`** - the left pane's three views (workspace container tree,
-  the server's sessions for importing, and the saved snapshots), and the `/`
-  filter over them, as pure row builders.
+- **`sidebar.rs`** - the left pane's four views (workspace container tree,
+  the server's sessions for importing, the saved snapshots, and the
+  workspaces), and the `/` filter over them, as pure row builders.
+- **`workspaces.rs`** - listing the sessions ttree-tile tiles (by their
+  `@ttree_tile_workspace` marker, in name order), and the pure decisions
+  around them: which one a number key or `m`'s answer names, and when a switch
+  is refused.
 - **`app.rs`** - terminal setup and the event loop, with input handling written
   once for both roles.
 - **`ipc.rs`** - ttree-tile's own Unix socket: the first instance for a session
@@ -304,14 +308,56 @@ directly by tests.
   rest. Inside tmux on the same server (`own_pane` is set) it runs
   `switch-client`, as ttree does, and touches nothing. Otherwise `hand_over`
   pauses input, restores the terminal, runs `tmux attach-session` with `TMUX`
-  unset, then re-enters the terminal, clears ratatui's buffer and resumes input,
-  whether tmux attached or failed. The input thread blocks in `event::read`,
+  unset, then re-enters the terminal (which erases it), resets both of ratatui's
+  buffers so the next frame is drawn whole, and resumes input, whether tmux
+  attached or failed. Never `Terminal::clear` there: it asks the terminal where
+  its cursor is, and on a terminal that does not answer it gave up after two
+  seconds and left a partial frame over tmux's screen. The attach PTY test
+  answers no queries, so it would catch that coming back. The input thread blocks in `event::read`,
   so idle it wakes for nothing; a blocked read cannot be called off, so
   `InputGate::pause` raises SIGWINCH on the process (crossterm's Unix source
   polls for it beside the terminal, so the read returns with a resize) and
   returns only once the reader has parked on a condition variable. The workspace's own session is
   refused. tmux options are untouched by attaching, so nothing needs restoring
   on the way back.
+- **Workspaces are sessions, and one authority moves between them.**
+  `Session::ensure` tags each session it sets up with the
+  `@ttree_tile_workspace` user option (left on at exit, so it stays listed),
+  and `workspaces::list` reads the tag in one `list-sessions`, sorted by name,
+  which is also the order `1`-`9` count in. `W` is the sidebar's workspaces
+  view (`Enter` switches, `n` names a new one); `1`-`9` also work after the
+  prefix. Like attaching, the view only records a `SwitchTo` in `UiState`, and
+  the loop does it, since the switch moves the coordination socket.
+  `Engine::switch_to` saves the layout, waits for a reply over the old
+  control connection (a `resize-window` still queued would pin the session
+  again as it lands), hands the session back exactly as `shutdown` does, then
+  ensures the target and attaches while the old connection still streams. The
+  new connection must answer `list-windows` before it counts, because tmux
+  acknowledges an attach even when something ends the session straight after
+  (the live test uses a `client-attached` hook that kills it). On failure the
+  target is handed back and the old session `reclaim`ed with its original
+  values, its rects reset so sizes are pushed again. On success the old
+  connection is dropped, its panes' screens removed, and the target loaded by
+  the same `load_workspace` that `start` uses. Notifications carry a connection
+  number (`Notifications::issue` / `make_current`), so the old connection's
+  `%exit` is never taken for the new one's. The panic hook reads
+  `Engine::current_session`, which the engine keeps in step with `session`.
+  In the app, `switch_workspace` stops the acceptor (the listener stays bound,
+  so a follower connecting then waits in the backlog instead of becoming a
+  second authority), refuses if followers are connected or the target is the
+  session ttree-tile runs in, claims the target's socket with
+  `ipc::claim_or_connect` (a live socket means "<name> is open in another
+  terminal"), and only after `switch_to` succeeds removes the old socket file
+  and accepts on the new one; any failure resumes accepting on the old one.
+  `run` removes whichever socket is current at exit, never the one it started
+  with, which by then may be another instance's. A follower cannot switch
+  (the authority it follows would refuse) and says so. `m` is
+  `Action::SendToWorkspace`: `resize-window -A` then `move-window -d` to the
+  target's `$id` for each window, so pane ids, processes and keys survive; the
+  leaves leave this tree without `close_node` (which kills windows), and the
+  target adopts the windows as new ones when next shown. Sending to the current
+  workspace does nothing, and sending every pane is refused because the session
+  would end with its last window.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
