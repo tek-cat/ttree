@@ -68,6 +68,14 @@ pub struct LeafTerm {
     held: Vec<u8>,
     /// When the open update began, or None when there is none.
     held_since: Option<Instant>,
+    /// Clipboard escapes seen in this pane's output are re-emitted to the
+    /// terminal ttree-tile is running in, so copying inside a tiled pane
+    /// reaches the user's real clipboard. vt100 drops OSC 52, so it has to be
+    /// scanned for before the bytes go into the parser, exactly as ttree's
+    /// preview does. One per pane: a single shared scanner let another pane's
+    /// output land inside a copy split across chunks, and a bell there ended
+    /// the copy early with the wrong text.
+    clipboard: Osc52Relay,
 }
 
 /// How long an open synchronized update may hold a pane's output back before
@@ -118,6 +126,7 @@ impl LeafTerm {
             sync: SyncScan::default(),
             held: Vec::new(),
             held_since: None,
+            clipboard: Osc52Relay::default(),
         }
     }
 
@@ -203,11 +212,9 @@ pub struct Terms {
     writes: AtomicU64,
     /// Panes tmux paused for flow control, for the engine to resume.
     paused: Mutex<Vec<String>>,
-    /// Clipboard escapes seen in pane output are re-emitted to the terminal
-    /// ttree-tile is running in, so copying inside a tiled pane reaches the
-    /// user's real clipboard. vt100 drops OSC 52, so it has to be scanned for
-    /// before the bytes go into the parser, exactly as ttree's preview does.
-    clipboard: Mutex<Osc52Relay>,
+    /// Where a complete clipboard write from any pane goes: the real terminal,
+    /// or a test.
+    clipboard_out: Box<dyn Fn(&[u8]) + Send + Sync>,
     wake: Mutex<Option<Arc<Wake>>>,
 }
 
@@ -217,7 +224,7 @@ impl Default for Terms {
             terms: RwLock::new(HashMap::new()),
             writes: AtomicU64::new(0),
             paused: Mutex::new(Vec::new()),
-            clipboard: Mutex::new(Osc52Relay::default()),
+            clipboard_out: Box::new(Osc52Relay::emit),
             wake: Mutex::new(None),
         }
     }
@@ -226,6 +233,11 @@ impl Default for Terms {
 impl Terms {
     pub fn new() -> Arc<Self> {
         Arc::new(Terms::default())
+    }
+
+    /// A table whose clipboard writes go to `out` instead of the terminal.
+    pub fn with_clipboard(out: Box<dyn Fn(&[u8]) + Send + Sync>) -> Arc<Self> {
+        Arc::new(Terms { clipboard_out: out, ..Terms::default() })
     }
 
     /// Wake this loop when output arrives.
@@ -314,10 +326,8 @@ impl OutputSink for Terms {
         // A pane with no leaf (a window someone else added to the session) is
         // dropped rather than buffered: it has nowhere to be drawn.
         if let Some(term) = self.get(pane) {
-            if let Ok(mut clipboard) = self.clipboard.lock() {
-                clipboard.feed(data);
-            }
             if let Ok(mut term) = term.lock() {
+                term.clipboard.feed_with(data, &mut |payload| (self.clipboard_out)(payload));
                 term.feed(data);
                 term.paused = false;
             }
@@ -480,6 +490,26 @@ mod tests {
         terms.ensure("%3", 0, 0);
         terms.resize("%3", 0, 0);
         terms.output("%3", "wide \u{754c}\u{754c} chars".as_bytes());
+    }
+
+    #[test]
+    fn a_clipboard_write_split_across_chunks_survives_another_panes_output() {
+        // One relay for every pane let a bell in another pane's output end a
+        // copy half way, so the clipboard got the wrong text and the rest of
+        // the copy was lost.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let terms = {
+            let seen = seen.clone();
+            Terms::with_clipboard(Box::new(move |payload: &[u8]| {
+                seen.lock().unwrap().push(payload.to_vec());
+            }))
+        };
+        terms.ensure("%1", 5, 20);
+        terms.ensure("%2", 5, 20);
+        terms.output("%1", b"\x1b]52;c;aGVs");
+        terms.output("%2", b"prompt\x07");
+        terms.output("%1", b"bG8=\x07");
+        assert_eq!(*seen.lock().unwrap(), vec![b"c;aGVsbG8=".to_vec()]);
     }
 
     #[test]

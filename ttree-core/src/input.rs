@@ -113,6 +113,12 @@ impl Osc52Relay {
         self.scan(data, &mut |payload| Self::emit(payload));
     }
 
+    /// Scan like [`Osc52Relay::feed`], handing each complete payload to `out`
+    /// instead of the terminal, for a caller that decides where it goes.
+    pub fn feed_with(&mut self, data: &[u8], out: &mut impl FnMut(&[u8])) {
+        self.scan(data, out);
+    }
+
     /// The scanner proper. Split from [`Osc52Relay::feed`] so tests can collect
     /// the sequences instead of writing them at a terminal.
     fn scan(&mut self, data: &[u8], out: &mut impl FnMut(&[u8])) {
@@ -165,7 +171,7 @@ impl Osc52Relay {
     /// ratatui's draws only at write-call boundaries, and one OSC 52 write
     /// neither moves the cursor nor touches SGR state, so a frame can't be
     /// corrupted by landing between two of ratatui's own writes.
-    fn emit(payload: &[u8]) {
+    pub fn emit(payload: &[u8]) {
         use std::io::Write;
         let mut stdout = io::stdout();
         let _ = stdout.write_all(b"\x1b]52;");
