@@ -88,7 +88,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program
   running there.
-- The arrangement and the sidebar's state are saved automatically to
+- The arrangement and the sidebar's state (shown or hidden, width, view, which
+  sessions are folded and where the sessions view's cursor was) are saved
+  automatically to
   `~/.config/ttree/tile-layout-<session>.toml`, so quitting and starting again
   reattaches to every window still running, and anything someone else added
   to the session is picked up. Nothing is started by it: a pane whose window is

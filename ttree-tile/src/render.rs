@@ -37,7 +37,7 @@ pub struct Prompt {
 
 /// What the renderer needs to draw the left pane.
 pub struct SidebarCtx<'a> {
-    pub prefs: sidebar::Prefs,
+    pub prefs: &'a sidebar::Prefs,
     pub rows: &'a [sidebar::Row],
     /// Index into `rows` of the highlighted row.
     pub selected: Option<usize>,
@@ -135,7 +135,7 @@ pub fn sidebar_rows_area(sidebar: Rect) -> Rect {
 
 pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
     let full = frame.area();
-    let layout = areas(full, &ctx.sidebar.prefs);
+    let layout = areas(full, ctx.sidebar.prefs);
     let body = layout.body;
 
     if let Some(rect) = layout.sidebar {
@@ -813,7 +813,7 @@ mod tests {
                     followers: 0,
                     session: "ttree-tile",
                     sidebar: SidebarCtx {
-                        prefs,
+                        prefs: &prefs,
                         rows,
                         selected,
                         offset: 0,
@@ -840,7 +840,7 @@ mod tests {
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"abc\x1b[2D");
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%2", b"typed\x1b[3D");
         let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
-        let frame = |mode| render_to(&h, area, mode, None, false, hidden, &[], None, None);
+        let frame = |mode| render_to(&h, area, mode, None, false, hidden.clone(), &[], None, None);
         let reversed = |t: &Terminal<TestBackend>, x, y| {
             t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED)
         };
@@ -880,7 +880,7 @@ mod tests {
         // The body starts under the tab strip: its corners are the shown pane's.
         let (top_left, bottom_right, title, hidden_tab) = ((0, 1), (79, 22), (2, 1), (1, 0));
 
-        let pane = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let pane = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&pane, top_left.0, top_left.1);
         assert_eq!(corner.symbol(), "┌");
         assert_eq!(corner.fg, theme.active);
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).fg, theme.bar_fg);
 
         h.tree.focus(h.tree.root);
-        let group = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let group = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&group, top_left.0, top_left.1);
         assert_eq!(corner.symbol(), "┌");
         assert_eq!(corner.fg, theme.active, "the outline is in the active color");
@@ -905,7 +905,7 @@ mod tests {
         // In a split, only the outside edge is outlined, not the border between.
         let (mut h, a, _b) = harness();
         h.tree.focus(h.tree.root);
-        let split = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let split = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let rects = h.tree.layout(body_area(area, &hidden));
         let inner_edge = rects[a].x + rects[a].width - 1;
         assert_eq!(cell(&split, 0, 5).fg, theme.active);
@@ -1059,7 +1059,7 @@ mod tests {
         rows: &[sidebar::Row],
         sel: Option<usize>,
     ) -> String {
-        let prefs = sidebar::Prefs { visible: true, width: 26, view };
+        let prefs = sidebar::Prefs { visible: true, width: 26, view, ..sidebar::Prefs::default() };
         draw_with(h, Rect::new(0, 0, 100, 24), Mode::Normal, None, false, prefs, rows, sel, None)
     }
 

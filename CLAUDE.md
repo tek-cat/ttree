@@ -241,6 +241,13 @@ directly by tests.
   While typing, letters are the query; `Enter` stops typing and then does what
   `Enter` does in that view, and `Esc` clears the filter before it means
   anything else. The filter is not persisted, and a view change drops it.
+- **The sidebar's state lives in `sidebar::Prefs`.** Shown, width, view,
+  folded sessions (`collapsed`, a `BTreeSet` of session ids so an unchanged
+  sidebar writes the same file) and the sessions view's cursor (`browse`) are
+  saved in the layout file, every new field with a serde default so older
+  files load. One live cursor (`UiState::browse`) serves the sessions and
+  snapshots views; `remember_browse` copies it into the prefs only in the
+  sessions view, since the snapshots list is re-read on every open.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

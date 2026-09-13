@@ -374,7 +374,6 @@ struct UiState {
     /// The snapshots view's list, read from disk when it is opened.
     snapshots: Vec<crate::persist::SnapshotInfo>,
     snapshot_dir: Option<std::path::PathBuf>,
-    collapsed: HashSet<String>,
     /// The sidebar's fuzzy filter. `Some("")` is a filter just opened, which
     /// hides nothing yet. Not persisted: a filter is where you are looking
     /// right now, as ttree's is.
@@ -412,6 +411,8 @@ const SERVER_REFRESH: Duration = Duration::from_secs(3);
 
 impl UiState {
     fn new(theme: Theme, prefix: Prefix, animate: bool, sidebar: sidebar::Prefs) -> Self {
+        // Where the sessions view's cursor was left, so a restart opens on it.
+        let browse = sidebar.browse.clone();
         UiState {
             // Normal mode first, as ttree starts in its tree: nothing typed
             // reaches a pane until Enter says so.
@@ -433,10 +434,9 @@ impl UiState {
             server: Vec::new(),
             server_stale: true,
             server_fetched: None,
-            browse: None,
+            browse,
             snapshots: Vec::new(),
             snapshot_dir: crate::persist::snapshot_dir(),
-            collapsed: HashSet::new(),
             filter: None,
             filter_typing: false,
             sidebar_offset: 0,
@@ -464,6 +464,17 @@ impl UiState {
 
     fn snapshots_view(&self) -> bool {
         self.sidebar.visible && self.sidebar.view == View::Snapshots && self.areas.sidebar.is_some()
+    }
+
+    /// Keep the sessions view's cursor in the saved prefs.
+    ///
+    /// One live cursor serves the sessions and snapshots views, but only the
+    /// sessions one is worth keeping: the snapshots list is read from disk
+    /// again every time it opens, and starts on the newest.
+    fn remember_browse(&mut self) {
+        if self.sidebar.view == View::Sessions {
+            self.sidebar.browse = self.browse.clone();
+        }
     }
 
     /// Read the saved snapshots again, keeping the cursor where it was if that
@@ -497,7 +508,7 @@ fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
                 .map(|l| l.window.clone())
                 .filter(|w| !w.is_empty())
                 .collect();
-            sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.collapsed)
+            sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.sidebar.collapsed)
         }
         View::Snapshots => sidebar::snapshot_rows(&ui.snapshots, std::time::SystemTime::now()),
     };
@@ -536,6 +547,7 @@ fn follow_filter(ws: &mut dyn Workspace, ui: &mut UiState) {
         View::Sessions | View::Snapshots => {
             if let Some(row) = found.next() {
                 ui.browse = Some(row.id());
+                ui.remember_browse();
             }
         }
     }
@@ -844,6 +856,9 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             };
             if ui.sidebar.view == View::Sessions {
                 ui.server_stale = true;
+                // Back on the row it was left on, not on whatever the
+                // snapshots view last pointed at.
+                ui.browse = ui.sidebar.browse.clone();
             }
         }
         Command::StartFilter => {
@@ -895,12 +910,12 @@ fn on_browse(
                 let collapse = match browse {
                     Browse::Collapse => true,
                     Browse::Expand => false,
-                    _ => !ui.collapsed.contains(&id),
+                    _ => !ui.sidebar.collapsed.contains(&id),
                 };
                 if collapse {
-                    ui.collapsed.insert(id);
+                    ui.sidebar.collapsed.insert(id);
                 } else {
-                    ui.collapsed.remove(&id);
+                    ui.sidebar.collapsed.remove(&id);
                 }
             }
             Some(RowKind::Window { id, .. }) if browse == Browse::Collapse => {
@@ -939,14 +954,15 @@ fn on_browse(
                 }
             }
             // Enter on a session folds or unfolds it.
-            Some(RowKind::Session(id)) if !ui.collapsed.remove(&id) => {
-                ui.collapsed.insert(id);
+            Some(RowKind::Session(id)) if !ui.sidebar.collapsed.remove(&id) => {
+                ui.sidebar.collapsed.insert(id);
             }
             _ => {}
         },
         Browse::Back => ui.sidebar.view = View::Workspace,
         Browse::Other => {}
     }
+    ui.remember_browse();
 }
 
 /// Where the selection is on screen: a pane, or a whole selected container.
@@ -1174,8 +1190,8 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
                 RowKind::Container(id) | RowKind::Leaf(id) => ws.request(Action::FocusNode(*id)),
                 RowKind::Session(id) => {
                     ui.browse = Some(id.clone());
-                    if !ui.collapsed.remove(id) {
-                        ui.collapsed.insert(id.clone());
+                    if !ui.sidebar.collapsed.remove(id) {
+                        ui.sidebar.collapsed.insert(id.clone());
                     }
                 }
                 RowKind::Window { .. } | RowKind::Snapshot(_) => ui.browse = Some(row.id()),
@@ -1189,6 +1205,7 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
         }
         _ => {}
     }
+    ui.remember_browse();
     true
 }
 
@@ -1322,7 +1339,7 @@ fn draw<W: Workspace>(
             followers: *followers,
             session: &session,
             sidebar: SidebarCtx {
-                prefs: *prefs,
+                prefs: &*prefs,
                 rows: &rows,
                 selected,
                 offset: *sidebar_offset,
@@ -1510,7 +1527,7 @@ async fn run_server(
         }));
     }
 
-    let saved_sidebar = engine.sidebar;
+    let saved_sidebar = engine.sidebar.clone();
     let mut ws = ServerWs { engine, pending: Vec::new() };
     let mut ui = UiState::new(theme, prefix, !cli.no_animations, saved_sidebar);
     ui.own_pane = own_pane;
@@ -1614,7 +1631,7 @@ async fn run_server(
         // rect, and the second layout pass is arithmetic over a small tree.
         // A follower reports its pane area already net of its own sidebar.
         ui.place(term_area);
-        ws.engine.set_sidebar(ui.sidebar);
+        ws.engine.set_sidebar(&ui.sidebar);
         let sizing_area = authority.and_then(|id| registry.area_of(id)).unwrap_or(ui.areas.body);
         ws.engine.compute_layout(sizing_area);
         // Mid-drag, of a border or of the sidebar's edge, tmux hears nothing:
@@ -2520,7 +2537,7 @@ mod tests {
             std::env::temp_dir().join(format!("ttree-app-snaps-{}", crate::restore::new_key()));
         let prefs = sidebar::Prefs::default();
         for name in ["older", "newer"] {
-            let snap = crate::persist::to_snapshot(tree, name, "s", prefs);
+            let snap = crate::persist::to_snapshot(tree, name, "s", prefs.clone());
             crate::persist::save(&crate::persist::snapshot_file(&dir, name), &snap).unwrap();
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -2924,7 +2941,7 @@ mod tests {
     // ---- the sidebar ----
 
     fn shown(view: View) -> sidebar::Prefs {
-        sidebar::Prefs { visible: true, width: 30, view }
+        sidebar::Prefs { visible: true, width: 30, view, ..sidebar::Prefs::default() }
     }
 
     #[test]
@@ -3137,11 +3154,11 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Char('h'));
         assert_eq!(ui.browse.as_deref(), Some("$1"));
         press(&mut ws, &mut ui, KeyCode::Char('h'));
-        assert!(ui.collapsed.contains("$1"));
+        assert!(ui.sidebar.collapsed.contains("$1"));
         let rows = sidebar_rows(&ws, &ui);
         assert!(!rows.iter().any(|r| r.id() == "@7"), "a folded session hides its windows");
         press(&mut ws, &mut ui, KeyCode::Char('l'));
-        assert!(!ui.collapsed.contains("$1"));
+        assert!(!ui.sidebar.collapsed.contains("$1"));
         // Escape goes back to the workspace view.
         press(&mut ws, &mut ui, KeyCode::Esc);
         assert_eq!(ui.sidebar.view, View::Workspace);
@@ -3250,6 +3267,64 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Enter);
         let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
         assert!(question.contains("older"), "{question}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- the sidebar's remembered state ----
+
+    #[test]
+    fn folds_and_the_sessions_cursor_are_kept_in_the_saved_prefs() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        press(&mut ws, &mut ui, KeyCode::Char('h'));
+        assert!(ui.sidebar.collapsed.contains("$1"), "folding is saved with the layout");
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("$1"));
+        press(&mut ws, &mut ui, KeyCode::Char('k'));
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("@2"));
+
+        // The mouse folds and moves it the same way. Row 1 is the first session.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 5, 1));
+        assert!(ui.sidebar.collapsed.contains("$0"));
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("$0"));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 5, 2));
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("$1"));
+        assert!(ws.asked.is_empty(), "the sidebar's own state is not a workspace change");
+    }
+
+    #[test]
+    fn a_restart_opens_the_sessions_view_with_its_folds_and_cursor() {
+        let prefs = sidebar::Prefs {
+            collapsed: ["$0".to_string()].into(),
+            browse: Some("@7".into()),
+            ..shown(View::Sessions)
+        };
+        let (ws, mut ui, _a, _b) = with_sidebar(prefs);
+        with_server(&mut ui);
+        assert_eq!(row_ids(&ws, &ui), vec!["$0", "$1", "@7"]);
+        let rows = sidebar_rows(&ws, &ui);
+        assert_eq!(sidebar_selected(&ws, &ui, &rows), Some(2));
+    }
+
+    #[test]
+    fn the_sessions_cursor_outlives_other_views_and_the_snapshots_one_is_not_kept() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("@1"));
+
+        let dir = with_snapshots(&mut ui, &ws.tree);
+        shift(&mut ws, &mut ui, 'R');
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.browse.as_deref(), Some("snapshot:older"));
+        assert_eq!(ui.sidebar.browse.as_deref(), Some("@1"), "a snapshot is not a sessions cursor");
+
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        assert_eq!(ui.sidebar.view, View::Sessions);
+        assert_eq!(ui.browse.as_deref(), Some("@1"), "back where it was");
         let _ = std::fs::remove_dir_all(dir);
     }
 

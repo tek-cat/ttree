@@ -250,7 +250,7 @@ impl Engine {
             area,
             status: Status::Live,
             layout_file,
-            sidebar: saved.as_ref().map(|s| s.sidebar).unwrap_or_default(),
+            sidebar: saved.as_ref().map(|s| s.sidebar.clone()).unwrap_or_default(),
             layout_unsaved: None,
             retry_at: None,
             message: None,
@@ -1036,7 +1036,8 @@ impl Engine {
                 self.capture_programs(id, info);
             }
         }
-        let snapshot = persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar);
+        let snapshot =
+            persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar.clone());
         match persist::save(&path, &snapshot) {
             Ok(()) => {
                 let n = self.tree.leaves().len();
@@ -1164,7 +1165,7 @@ impl Engine {
 
     pub fn save_layout_now(&mut self) {
         let Some(path) = self.layout_file.clone() else { return };
-        let saved = persist::to_saved(&self.tree, &self.session.name, self.sidebar);
+        let saved = persist::to_saved(&self.tree, &self.session.name, self.sidebar.clone());
         if let Err(e) = persist::save(&path, &saved) {
             self.note(format!("could not save the layout: {e}"));
         }
@@ -1172,9 +1173,9 @@ impl Engine {
     }
 
     /// Record the sidebar's state, saving it with the layout if it changed.
-    pub fn set_sidebar(&mut self, prefs: sidebar::Prefs) {
-        if prefs != self.sidebar {
-            self.sidebar = prefs;
+    pub fn set_sidebar(&mut self, prefs: &sidebar::Prefs) {
+        if *prefs != self.sidebar {
+            self.sidebar = prefs.clone();
             self.layout_unsaved = Some(Instant::now());
         }
     }

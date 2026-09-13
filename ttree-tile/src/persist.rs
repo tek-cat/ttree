@@ -34,9 +34,10 @@ pub struct SavedLayout {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub session: String,
-    /// How the left pane was left: shown or hidden, how wide, which view.
-    /// Optional in the file, so a layout saved before the sidebar existed
-    /// still loads.
+    /// How the left pane was left: shown or hidden, how wide, which view,
+    /// which sessions were folded and where the sessions view's cursor was.
+    /// Optional in the file, field by field, so a layout saved before any of
+    /// them existed still loads.
     #[serde(default)]
     pub sidebar: sidebar::Prefs,
     pub root: SavedNode,
@@ -481,7 +482,7 @@ mod tests {
         leaf.argv = Some(vec!["claude".into()]);
         leaf.key = "0123456789abcdef".into();
         let prefs = sidebar::Prefs::default();
-        let text = toml::to_string_pretty(&to_saved(&tree, "s", prefs)).unwrap();
+        let text = toml::to_string_pretty(&to_saved(&tree, "s", prefs.clone())).unwrap();
         assert!(!text.contains("claude") && !text.contains("/home/u/project"), "{text}");
         assert!(text.contains("0123456789abcdef"), "{text}");
         let snap = toml::to_string_pretty(&to_snapshot(&tree, "n", "s", prefs)).unwrap();
@@ -493,7 +494,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ttree-snaps-{}", crate::restore::new_key()));
         let prefs = sidebar::Prefs::default();
         let tree = sample_tree();
-        save(&snapshot_file(&dir, "my work"), &to_snapshot(&tree, "my work", "s", prefs)).unwrap();
+        save(&snapshot_file(&dir, "my work"), &to_snapshot(&tree, "my work", "s", prefs.clone()))
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let (single, _) = Tree::with_leaf(Leaf::new("@9", "%9"));
         save(&snapshot_file(&dir, "later"), &to_snapshot(&single, "later", "s", prefs)).unwrap();
@@ -550,11 +552,38 @@ mod tests {
 
     #[test]
     fn sidebar_prefs_travel_with_the_layout() {
-        let prefs = sidebar::Prefs { visible: false, width: 41, view: sidebar::View::Sessions };
-        let saved = to_saved(&sample_tree(), "s", prefs);
-        let text = toml::to_string_pretty(&saved).unwrap();
-        let back: SavedLayout = toml::from_str(&text).unwrap();
+        // Folded sessions and the sessions view's cursor included, so a
+        // restart opens the sidebar the way it was left.
+        let prefs = sidebar::Prefs {
+            visible: false,
+            width: 41,
+            view: sidebar::View::Sessions,
+            collapsed: ["$2".to_string(), "$0".to_string()].into(),
+            browse: Some("@9".into()),
+        };
+        let dir = std::env::temp_dir().join(format!("ttree-prefs-{}", crate::restore::new_key()));
+        let path = dir.join("tile-layout-s.toml");
+        save(&path, &to_saved(&sample_tree(), "s", prefs.clone())).unwrap();
+        let back = load(&path).unwrap().expect("the layout just saved");
         assert_eq!(back.sidebar, prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sidebar_saved_before_folds_were_kept_still_loads() {
+        let old = "version = 1\nsession = \"s\"\n\n[sidebar]\nvisible = false\nwidth = 33\n\
+                   view = \"sessions\"\n\n[root]\nkind = \"leaf\"\nwindow = \"@1\"\n";
+        let back: SavedLayout = toml::from_str(old).unwrap();
+        assert_eq!(
+            back.sidebar,
+            sidebar::Prefs {
+                visible: false,
+                width: 33,
+                view: sidebar::View::Sessions,
+                ..sidebar::Prefs::default()
+            }
+        );
+        assert!(back.sidebar.collapsed.is_empty() && back.sidebar.browse.is_none());
     }
 
     #[test]

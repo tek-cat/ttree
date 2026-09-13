@@ -21,7 +21,7 @@
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::tree::{NodeId, Tree};
 
@@ -46,7 +46,7 @@ pub enum View {
 }
 
 /// What persists about the sidebar, in the layout file beside the tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     #[serde(default = "yes")]
     pub visible: bool,
@@ -54,6 +54,15 @@ pub struct Prefs {
     pub width: u16,
     #[serde(default)]
     pub view: View,
+    /// Sessions folded in the sessions view, by session id, the way ttree
+    /// remembers its expanded rows. A sorted set, so saving a sidebar that
+    /// has not changed writes the same file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed: BTreeSet<String>,
+    /// The sessions view's cursor, by row id. Only that view's: the snapshots
+    /// list is read from disk again every time it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browse: Option<String>,
 }
 
 fn yes() -> bool {
@@ -66,7 +75,13 @@ fn default_width() -> u16 {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { visible: true, width: DEFAULT_WIDTH, view: View::Workspace }
+        Prefs {
+            visible: true,
+            width: DEFAULT_WIDTH,
+            view: View::Workspace,
+            collapsed: BTreeSet::new(),
+            browse: None,
+        }
     }
 }
 
@@ -262,7 +277,7 @@ pub fn session_rows(
     sessions: &[Session],
     own_session: &str,
     tiled: &HashSet<String>,
-    collapsed: &HashSet<String>,
+    collapsed: &BTreeSet<String>,
 ) -> Vec<Row> {
     let mut ordered: Vec<&Session> = sessions.iter().collect();
     ordered.sort_by_key(|s| s.id != own_session && s.name != own_session);
@@ -494,7 +509,7 @@ mod tests {
     fn the_sessions_view_puts_the_workspace_first_and_marks_tiled_windows() {
         let sessions = parse_server(&server_text());
         let tiled: HashSet<String> = ["@1".to_string(), "@2".to_string()].into();
-        let rows = session_rows(&sessions, "ttree-tile", &tiled, &HashSet::new());
+        let rows = session_rows(&sessions, "ttree-tile", &tiled, &BTreeSet::new());
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -520,7 +535,7 @@ mod tests {
     #[test]
     fn a_collapsed_session_hides_its_windows() {
         let sessions = parse_server(&server_text());
-        let collapsed: HashSet<String> = ["$1".to_string()].into();
+        let collapsed: BTreeSet<String> = ["$1".to_string()].into();
         let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &collapsed);
         let kairos = rows.iter().position(|r| r.label == "kairos").unwrap();
         assert!(!rows[kairos].expanded);
@@ -530,7 +545,7 @@ mod tests {
     #[test]
     fn the_cursor_moves_by_id_and_stops_at_the_ends() {
         let sessions = parse_server(&server_text());
-        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &HashSet::new());
+        let rows = session_rows(&sessions, "ttree-tile", &HashSet::new(), &BTreeSet::new());
         let first = step(&rows, None, 1).unwrap();
         assert_eq!(first, "$0", "no selection starts at the top");
         let next = step(&rows, Some("$0"), 1).unwrap();
@@ -560,7 +575,7 @@ mod tests {
     #[test]
     fn a_filter_keeps_a_window_under_its_session() {
         let sessions = parse_server(&server_text());
-        let all = session_rows(&sessions, "ttree-tile", &HashSet::new(), &HashSet::new());
+        let all = session_rows(&sessions, "ttree-tile", &HashSet::new(), &BTreeSet::new());
         let rows = filter_rows(all.clone(), "agent");
         assert_eq!(labels(&rows), vec!["kairos", "@4 agent"]);
         // The session is there for context; only the window is a match.
@@ -654,7 +669,7 @@ mod tests {
 
     #[test]
     fn nudging_a_hidden_sidebar_brings_it_back_unchanged() {
-        let mut p = Prefs { visible: false, width: 40, view: View::Workspace };
+        let mut p = Prefs { visible: false, width: 40, ..Prefs::default() };
         p.nudge(STEP as i16, 120);
         assert!(p.visible);
         assert_eq!(p.width, 40);
@@ -667,10 +682,10 @@ mod tests {
         assert_eq!(p.view, View::Workspace);
         assert_eq!(p.clamped_width(200), DEFAULT_WIDTH);
         // A width saved on a big screen does not swallow a small one.
-        let wide = Prefs { width: 150, ..p };
+        let wide = Prefs { width: 150, ..p.clone() };
         assert_eq!(wide.clamped_width(100), 80);
         // Nor does a tiny saved width become unreadable.
-        let thin = Prefs { width: 2, ..p };
+        let thin = Prefs { width: 2, ..p.clone() };
         assert_eq!(thin.clamped_width(100), MIN_WIDTH);
         // On a terminal narrower than the minimum, it simply fits.
         assert_eq!(p.clamped_width(8), 8);
@@ -683,13 +698,26 @@ mod tests {
             #[serde(default)]
             sidebar: Prefs,
         }
-        let text = toml::to_string(&Holder {
-            sidebar: Prefs { visible: false, width: 40, view: View::Sessions },
-        })
-        .unwrap();
+        let prefs = Prefs {
+            visible: false,
+            width: 40,
+            view: View::Sessions,
+            collapsed: ["$4".to_string(), "$1".to_string()].into(),
+            browse: Some("@7".into()),
+        };
+        let text = toml::to_string(&Holder { sidebar: prefs.clone() }).unwrap();
         let back: Holder = toml::from_str(&text).unwrap();
-        assert_eq!(back.sidebar, Prefs { visible: false, width: 40, view: View::Sessions });
+        assert_eq!(back.sidebar, prefs);
+        assert!(text.contains(r#"collapsed = ["$1", "$4"]"#), "in a stable order: {text}");
         let old: Holder = toml::from_str("").unwrap();
         assert_eq!(old.sidebar, Prefs::default());
+        // A sidebar table from before folds and the cursor were kept.
+        let older: Holder =
+            toml::from_str("[sidebar]\nvisible = false\nwidth = 33\nview = \"sessions\"\n")
+                .unwrap();
+        assert_eq!(
+            older.sidebar,
+            Prefs { visible: false, width: 33, view: View::Sessions, ..Prefs::default() }
+        );
     }
 }
