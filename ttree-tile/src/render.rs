@@ -43,6 +43,28 @@ pub struct SidebarCtx<'a> {
     pub selected: Option<usize>,
     /// First row drawn, so the highlight stays on screen in a long tree.
     pub offset: usize,
+    /// The filter narrowing the rows, if one is on.
+    pub filter: Option<&'a str>,
+    /// Keys are still going into the filter.
+    pub filter_typing: bool,
+}
+
+/// The sidebar's title row: the view's name, or the filter while one is on.
+///
+/// The filter sits where the title was rather than in the bar, so it is right
+/// above the rows it is narrowing, and an applied one says how to take it off:
+/// otherwise rows that are missing look like rows that are gone.
+pub fn sidebar_title(view: View, filter: Option<&str>, typing: bool) -> String {
+    match filter {
+        Some(query) if typing => format!(" /{query}█"),
+        Some(query) => format!(" /{query}  Esc clears"),
+        None => match view {
+            View::Workspace => " Workspace ",
+            View::Sessions => " Sessions ",
+            View::Snapshots => " Snapshots ",
+        }
+        .to_string(),
+    }
 }
 
 pub struct RenderCtx<'a> {
@@ -465,14 +487,19 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
     frame.render_widget(Paragraph::new("").style(bar_style), bar);
 
     let p = ctx.prefix_label;
+    let typing = ctx.sidebar.filter_typing;
     let hints = match (ctx.mode, ctx.sidebar.prefs.view, ctx.sidebar.prefs.visible) {
+        (Mode::Normal, _, true) if typing => {
+            "type to filter  Enter act on the selection  Esc clear".to_string()
+        }
         (Mode::Normal, View::Sessions, true) => {
-            "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string()
+            "j/k select  Enter import  h/l fold  / filter  Tab workspace  ? help  q quit"
+                .to_string()
         }
         (Mode::Normal, View::Snapshots, true) => {
-            "j/k select  Enter restore  x delete  Esc back  ? help  q quit".to_string()
+            "j/k select  Enter restore  x delete  / filter  Esc back  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  / filter  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
@@ -528,14 +555,11 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
         frame.buffer_mut()[(divider.x, y)].set_symbol("█").set_style(bar);
     }
 
-    let title = match ctx.sidebar.prefs.view {
-        View::Workspace => " Workspace ",
-        View::Sessions => " Sessions ",
-        View::Snapshots => " Snapshots ",
-    };
+    let title =
+        sidebar_title(ctx.sidebar.prefs.view, ctx.sidebar.filter, ctx.sidebar.filter_typing);
     let inner_width = rect.width.saturating_sub(1);
     frame.render_widget(
-        Paragraph::new(truncate(title, inner_width as usize))
+        Paragraph::new(truncate(&title, inner_width as usize))
             .style(Style::default().fg(theme.active).add_modifier(Modifier::BOLD)),
         Rect::new(rect.x, rect.y, inner_width, 1),
     );
@@ -788,7 +812,14 @@ mod tests {
                     prompt: None,
                     followers: 0,
                     session: "ttree-tile",
-                    sidebar: SidebarCtx { prefs, rows, selected, offset: 0 },
+                    sidebar: SidebarCtx {
+                        prefs,
+                        rows,
+                        selected,
+                        offset: 0,
+                        filter: None,
+                        filter_typing: false,
+                    },
                     prefix_label: "C-b",
                     confirm,
                 };
@@ -1068,6 +1099,19 @@ mod tests {
         assert!(!out.contains("@9 agent ●"), "an untiled window is not marked: {out}");
         // The bar explains what the keys mean in this view.
         assert!(out.lines().last().unwrap().contains("Enter import"));
+    }
+
+    #[test]
+    fn a_filter_takes_the_place_of_the_sidebar_title() {
+        use sidebar::View;
+        assert_eq!(sidebar_title(View::Sessions, None, false), " Sessions ");
+        // While typing, a cursor shows where the next letter goes, as in
+        // ttree's own filter line.
+        assert_eq!(sidebar_title(View::Sessions, Some("bui"), true), " /bui█");
+        assert_eq!(sidebar_title(View::Workspace, Some(""), true), " /█");
+        // Applied and no longer typing: still plainly on, so missing rows
+        // are explained.
+        assert_eq!(sidebar_title(View::Snapshots, Some("old"), false), " /old  Esc clears");
     }
 
     #[test]

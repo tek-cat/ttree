@@ -12,9 +12,14 @@
 //! - **Snapshots**: the saved snapshots, newest first, opened with `R`. Its
 //!   cursor picks one, `Enter` restores it and `x` deletes it.
 //!
+//! `/` filters whichever view is shown, as ttree's `/` filters its tree: a
+//! row that matches keeps the rows it hangs from, so the tree stays a tree.
+//!
 //! Rows are built by pure functions from the tree and from one parsed tmux
 //! query, so everything here is unit tested without a terminal.
 
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -320,6 +325,42 @@ fn ago(then: std::time::SystemTime, now: std::time::SystemTime) -> String {
     }
 }
 
+/// Narrow rows to the ones whose label fuzzy-matches `query`, as ttree's own
+/// filter does, keeping every row above a match that it hangs from.
+///
+/// A pane or window that matches means little on its own, so its containers
+/// or session stay too and the tree stays a tree. Rows come parents first
+/// with a depth each, which is all it takes to know what hangs from what, so
+/// one rule serves all three views. An empty query keeps everything.
+pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
+    if query.is_empty() {
+        return rows;
+    }
+    let matcher = SkimMatcherV2::default();
+    let mut keep = vec![false; rows.len()];
+    // The rows the current one hangs from, outermost first.
+    let mut above: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        while above.last().is_some_and(|&a| rows[a].depth >= row.depth) {
+            above.pop();
+        }
+        if matcher.fuzzy_match(&row.label, query).is_some() {
+            keep[i] = true;
+            for &a in &above {
+                keep[a] = true;
+            }
+        }
+        above.push(i);
+    }
+    rows.into_iter().zip(keep).filter_map(|(row, kept)| kept.then_some(row)).collect()
+}
+
+/// Whether a row matches the query itself, as opposed to being kept only
+/// because something under it does.
+pub fn matches(row: &Row, query: &str) -> bool {
+    query.is_empty() || SkimMatcherV2::default().fuzzy_match(&row.label, query).is_some()
+}
+
 /// Move a cursor kept by id through a list of rows, clamped at both ends.
 /// An id that is no longer present (its window closed) lands on the first row
 /// rather than nowhere.
@@ -499,6 +540,53 @@ mod tests {
         // A selection whose row vanished lands somewhere real.
         assert_eq!(step(&rows, Some("@99"), 1).unwrap(), "$0");
         assert_eq!(step(&[], Some("@1"), 1), None);
+    }
+
+    fn labels(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_filter_keeps_matches_and_the_containers_they_hang_from() {
+        let (t, _a, _b, _c) = sample_tree();
+        let rows = filter_rows(workspace_rows(&t), "carg");
+        // The pane alone would not say where it is, so its groups stay.
+        assert_eq!(labels(&rows), vec!["splith (2)", "tabbed (2)", "cargo"]);
+        // A container can match on its own, without dragging its panes in.
+        let rows = filter_rows(workspace_rows(&t), "tabbed");
+        assert_eq!(labels(&rows), vec!["splith (2)", "tabbed (2)"]);
+    }
+
+    #[test]
+    fn a_filter_keeps_a_window_under_its_session() {
+        let sessions = parse_server(&server_text());
+        let all = session_rows(&sessions, "ttree-tile", &HashSet::new(), &HashSet::new());
+        let rows = filter_rows(all.clone(), "agent");
+        assert_eq!(labels(&rows), vec!["kairos", "@4 agent"]);
+        // The session is there for context; only the window is a match.
+        assert!(!matches(&rows[0], "agent") && matches(&rows[1], "agent"));
+        // A session matching by name keeps only itself; its windows did not match.
+        let rows = filter_rows(all.clone(), "cswap");
+        assert_eq!(labels(&rows), vec!["cswap"]);
+        // Fuzzy, as ttree's is: letters in order, not a substring.
+        let rows = filter_rows(all.clone(), "agnt");
+        assert_eq!(labels(&rows), vec!["kairos", "@4 agent"]);
+        // Nothing typed yet hides nothing, and nothing matching hides everything.
+        assert_eq!(filter_rows(all.clone(), ""), all);
+        assert!(filter_rows(all, "zzzz").is_empty());
+    }
+
+    #[test]
+    fn a_filter_narrows_a_flat_list_too() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let snaps: Vec<_> = ["work", "old", "weekend"]
+            .into_iter()
+            .map(|name| crate::persist::SnapshotInfo { name: name.into(), panes: 2, saved: now })
+            .collect();
+        let rows = filter_rows(snapshot_rows(&snaps, now), "wk");
+        let names: Vec<&str> = rows.iter().map(|r| r.label.split("  ").next().unwrap()).collect();
+        assert_eq!(names, vec!["work", "weekend"]);
     }
 
     #[test]

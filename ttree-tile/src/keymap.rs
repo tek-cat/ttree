@@ -74,6 +74,8 @@ pub enum Command {
     WidenSidebar,
     /// Swap the sidebar between the workspace tree and the server tree.
     SwitchSidebarView,
+    /// Start typing a filter for the sidebar's rows.
+    StartFilter,
     Quit,
     /// Recognized, but there is nothing to do.
     Ignore,
@@ -185,6 +187,8 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('<') => Command::NarrowSidebar,
         KeyCode::Char('>') => Command::WidenSidebar,
         KeyCode::Tab => Command::SwitchSidebarView,
+        // ttree's filter key, and less's and vim's search.
+        KeyCode::Char('/') => Command::StartFilter,
         KeyCode::Char('?') => Command::ToggleHelp,
         KeyCode::Char('q') | KeyCode::Char('Q') => Command::Quit,
         _ => Command::Ignore,
@@ -269,6 +273,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("S / R", "save a named snapshot / list snapshots to restore one"),
     (",", "rename the pane (its tmux window; empty restores automatic naming)"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
+    ("/", "filter the sidebar as you type; Enter acts on the match, Esc clears"),
     ("< / >", "narrow / widen the sidebar"),
     ("q / C-c", "quit (panes keep running in tmux)"),
     ("", ""),
@@ -345,6 +350,9 @@ mod tests {
             Command::SwitchSidebarView
         );
         assert_eq!(resolve(Mode::Normal, &plain('?')), Command::ToggleHelp);
+        assert_eq!(resolve(Mode::Normal, &plain('/')), Command::StartFilter);
+        // Inside a pane, `/` is a search in less or vim.
+        assert_eq!(resolve(Mode::Interactive, &plain('/')), Command::Forward);
     }
 
     #[test]

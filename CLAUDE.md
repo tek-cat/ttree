@@ -83,8 +83,9 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`tmux_layout.rs`** - parses tmux's `#{window_layout}` string (`{}` side by
   side, `[]` stacked, trailing number = numeric pane id, not index), which
   `Tree::graft` turns into containers when a split window is unpacked.
-- **`sidebar.rs`** - the left pane's two views (workspace container tree, and
-  the server's sessions for importing), as pure row builders.
+- **`sidebar.rs`** - the left pane's three views (workspace container tree,
+  the server's sessions for importing, and the saved snapshots), and the `/`
+  filter over them, as pure row builders.
 - **`app.rs`** - terminal setup and the event loop, with input handling written
   once for both roles.
 - **`ipc.rs`** - ttree-tile's own Unix socket: the first instance for a session
@@ -230,6 +231,16 @@ directly by tests.
   in the active color) with its panes unfocused, and the selection reaches
   followers inside the tree snapshot. `a`/`d` are normal-mode only: inside a
   pane those keys, and Alt+d, are the program's.
+- **One filter rule for every sidebar view.** `/` narrows the rows with
+  `fuzzy-matcher`, as ttree's filter does, and a matching row keeps every row
+  above it with a smaller depth, which is its containers or its session in any
+  view. Rows are filtered inside `sidebar_rows`, so drawing, clicks, the cursor
+  and scrolling agree. Each edit moves the selection to the first row that
+  matches the query itself (a pane before a container in the workspace view)
+  unless the selected row still matches, so nothing acts on a hidden row.
+  While typing, letters are the query; `Enter` stops typing and then does what
+  `Enter` does in that view, and `Esc` clears the filter before it means
+  anything else. The filter is not persisted, and a view change drops it.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

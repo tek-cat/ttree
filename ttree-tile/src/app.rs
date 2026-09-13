@@ -375,6 +375,12 @@ struct UiState {
     snapshots: Vec<crate::persist::SnapshotInfo>,
     snapshot_dir: Option<std::path::PathBuf>,
     collapsed: HashSet<String>,
+    /// The sidebar's fuzzy filter. `Some("")` is a filter just opened, which
+    /// hides nothing yet. Not persisted: a filter is where you are looking
+    /// right now, as ttree's is.
+    filter: Option<String>,
+    /// Keys are going into the filter rather than to commands.
+    filter_typing: bool,
     sidebar_offset: usize,
     dragging_divider: bool,
     /// Where on the edge the drag started, relative to the divider, so the
@@ -431,6 +437,8 @@ impl UiState {
             snapshots: Vec::new(),
             snapshot_dir: crate::persist::snapshot_dir(),
             collapsed: HashSet::new(),
+            filter: None,
+            filter_typing: false,
             sidebar_offset: 0,
             dragging_divider: false,
             divider_grab: 0,
@@ -478,7 +486,7 @@ impl UiState {
 
 /// The rows the sidebar currently shows.
 fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
-    match ui.sidebar.view {
+    let rows = match ui.sidebar.view {
         View::Workspace => sidebar::workspace_rows(ws.tree()),
         View::Sessions => {
             let tiled: HashSet<String> = ws
@@ -492,6 +500,44 @@ fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
             sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.collapsed)
         }
         View::Snapshots => sidebar::snapshot_rows(&ui.snapshots, std::time::SystemTime::now()),
+    };
+    // Filtered here, so drawing, clicks, the cursor and scrolling all agree
+    // on which rows exist.
+    match ui.filter.as_deref() {
+        Some(query) => sidebar::filter_rows(rows, query),
+        None => rows,
+    }
+}
+
+/// Keep the selection on something the filter matches.
+///
+/// Each edit moves it to the first row matching the query itself, unless the
+/// row it is on still matches, so refining a search never jumps away from
+/// what it already found. Every action reads the selection, so it must not be
+/// left on a row the filter hid; ttree's own filter keeps the same rule.
+fn follow_filter(ws: &mut dyn Workspace, ui: &mut UiState) {
+    let Some(query) = ui.filter.clone() else { return };
+    let rows = sidebar_rows(ws, ui);
+    if sidebar_selected(ws, ui, &rows).is_some_and(|i| sidebar::matches(&rows[i], &query)) {
+        return;
+    }
+    let mut found = rows.iter().filter(|r| sidebar::matches(r, &query));
+    match ui.sidebar.view {
+        View::Workspace => {
+            // A pane before the container around it: Enter goes into a pane,
+            // and a container matching by its layout name is rarely the aim.
+            let row = found.min_by_key(|r| !matches!(r.kind, RowKind::Leaf(_)));
+            if let Some(RowKind::Leaf(id) | RowKind::Container(id)) = row.map(|r| r.kind.clone()) {
+                if id != ws.tree().focused {
+                    ws.request(Action::FocusNode(id));
+                }
+            }
+        }
+        View::Sessions | View::Snapshots => {
+            if let Some(row) = found.next() {
+                ui.browse = Some(row.id());
+            }
+        }
     }
 }
 
@@ -587,6 +633,46 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
     // Help is dismissed by anything, so it can never trap anyone.
     if ui.show_help {
         ui.show_help = false;
+        return;
+    }
+
+    // A filter being typed owns the keyboard, as a prompt does, except that
+    // Enter goes on to do whatever Enter does in this view.
+    if ui.filter_typing {
+        match key.code {
+            KeyCode::Esc => {
+                ui.filter = None;
+                ui.filter_typing = false;
+                return;
+            }
+            KeyCode::Enter => {
+                ui.filter_typing = false;
+                if ui.filter.as_deref() == Some("") {
+                    ui.filter = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(query) = &mut ui.filter {
+                    query.pop();
+                }
+                follow_filter(ws, ui);
+                return;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                ui.filter.get_or_insert_with(String::new).push(c);
+                follow_filter(ws, ui);
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    // An applied filter is why rows are missing, so Esc takes it off before it
+    // means anything else in the view.
+    if ui.mode == Mode::Normal && key.code == KeyCode::Esc && ui.filter.is_some() {
+        ui.filter = None;
         return;
     }
 
@@ -709,6 +795,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         Command::BrowseSnapshots => {
             ui.sidebar.visible = true;
             ui.sidebar.view = View::Snapshots;
+            // A query typed for one view rarely means anything in another.
+            ui.filter = None;
             ui.browse = None;
             ui.reload_snapshots();
         }
@@ -749,6 +837,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         Command::WidenSidebar => ui.sidebar.nudge(sidebar::STEP as i16, ui.areas.bar.width),
         Command::SwitchSidebarView => {
             ui.sidebar.visible = true;
+            ui.filter = None;
             ui.sidebar.view = match ui.sidebar.view {
                 View::Workspace => View::Sessions,
                 View::Sessions | View::Snapshots => View::Workspace,
@@ -756,6 +845,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             if ui.sidebar.view == View::Sessions {
                 ui.server_stale = true;
             }
+        }
+        Command::StartFilter => {
+            // A filter over nothing on screen would be no use.
+            ui.sidebar.visible = true;
+            // `/` again edits the filter already on rather than losing it.
+            ui.filter.get_or_insert_with(String::new);
+            ui.filter_typing = true;
         }
         Command::Quit => ui.quit = true,
         Command::Ignore => {}
@@ -1206,6 +1302,8 @@ fn draw<W: Workspace>(
         sidebar: prefs,
         sidebar_offset,
         prefix_label,
+        filter,
+        filter_typing,
         ..
     } = ui;
 
@@ -1223,7 +1321,14 @@ fn draw<W: Workspace>(
             prompt: prompt.as_ref(),
             followers: *followers,
             session: &session,
-            sidebar: SidebarCtx { prefs: *prefs, rows: &rows, selected, offset: *sidebar_offset },
+            sidebar: SidebarCtx {
+                prefs: *prefs,
+                rows: &rows,
+                selected,
+                offset: *sidebar_offset,
+                filter: filter.as_deref(),
+                filter_typing: *filter_typing,
+            },
             prefix_label,
             confirm: confirm.as_ref().map(|(q, _)| q.as_str()),
         };
@@ -1930,6 +2035,12 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
                 // Prompts are single-line: a pasted line break would end up
                 // inside a window name, as ttree strips it from its own fields.
                 prompt.input.extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
+            } else if ui.filter_typing {
+                // Into the filter the same way, one line of it.
+                if let Some(query) = &mut ui.filter {
+                    query.extend(text.chars().filter(|c| !c.is_control()));
+                }
+                follow_filter(ws, ui);
             } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
                 // A paste is typing, so it follows the same rule keys do: it
                 // reaches a pane only in interactive mode.
@@ -3034,6 +3145,112 @@ mod tests {
         // Escape goes back to the workspace view.
         press(&mut ws, &mut ui, KeyCode::Esc);
         assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    // ---- the sidebar filter ----
+
+    fn type_text(ws: &mut TestWs, ui: &mut UiState, text: &str) {
+        for c in text.chars() {
+            press(ws, ui, KeyCode::Char(c));
+        }
+    }
+
+    fn row_ids(ws: &TestWs, ui: &UiState) -> Vec<String> {
+        sidebar_rows(ws, ui).iter().map(|r| r.id()).collect()
+    }
+
+    #[test]
+    fn slash_narrows_the_sessions_view_live_and_enter_still_imports() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        with_server(&mut ui);
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        assert_eq!(ui.filter.as_deref(), Some(""));
+        assert_eq!(row_ids(&ws, &ui).len(), 5, "a filter just opened hides nothing");
+
+        type_text(&mut ws, &mut ui, "buil");
+        assert_eq!(row_ids(&ws, &ui), vec!["$1", "@7"], "the window keeps its session");
+        assert_eq!(ui.browse.as_deref(), Some("@7"), "the cursor lands on the match");
+
+        // Letters are the query now, not commands.
+        type_text(&mut ws, &mut ui, "xq");
+        assert!(!ui.quit && ui.confirm.is_none(), "x and q were typed, not run");
+        press(&mut ws, &mut ui, KeyCode::Backspace);
+        press(&mut ws, &mut ui, KeyCode::Backspace);
+        assert_eq!(ui.filter.as_deref(), Some("buil"));
+        // A paste is typing too.
+        let mut area = Rect::new(0, 0, 100, 30);
+        handle_event(&mut ws, &mut ui, Event::Paste("d".into()), &mut area);
+        assert_eq!(ui.filter.as_deref(), Some("build"));
+        assert!(ws.asked.is_empty());
+
+        // Enter acts on the selection as it always does here, and the filter
+        // stays on, so j/k browse what it narrowed to.
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
+        assert_eq!(ui.filter.as_deref(), Some("build"));
+        press(&mut ws, &mut ui, KeyCode::Char('k'));
+        assert_eq!(ui.browse.as_deref(), Some("$1"));
+
+        // Esc clears the filter first, and only a second one leaves the view.
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert!(ui.filter.is_none());
+        assert_eq!(ui.sidebar.view, View::Sessions);
+        assert_eq!(row_ids(&ws, &ui).len(), 5);
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn a_workspace_filter_selects_the_pane_it_finds_and_esc_clears_it() {
+        let (mut ws, mut ui, a, b) = with_sidebar(shown(View::Workspace));
+        assert_eq!(ws.tree.focused, b);
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        for c in "lef".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+            settle(&mut ws, &mut ui);
+        }
+        assert_eq!(ws.tree.focused, a, "the selection follows the match");
+        let rows = sidebar_rows(&ws, &ui);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["splith (2)", "left"]);
+        assert_eq!(sidebar_selected(&ws, &ui, &rows), Some(1));
+
+        // Esc while typing clears it and leaves, with nothing else done.
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert!(ui.filter.is_none() && !ui.filter_typing);
+        assert_eq!(row_ids(&ws, &ui).len(), 3);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // Enter goes into the pane it found, as Enter always does here.
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        type_text(&mut ws, &mut ui, "righ");
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, b);
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert!(!ui.filter_typing);
+    }
+
+    #[test]
+    fn slash_opens_a_hidden_sidebar_and_filters_snapshots_too() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        assert!(ui.sidebar.visible, "a filter over nothing on screen would be no use");
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        // The loop places the view again before the next key; so does this.
+        ui.place(Rect::new(0, 0, 100, 30));
+
+        let dir = with_snapshots(&mut ui, &ws.tree);
+        shift(&mut ws, &mut ui, 'R');
+        assert_eq!(ui.browse.as_deref(), Some("snapshot:newer"));
+        press(&mut ws, &mut ui, KeyCode::Char('/'));
+        type_text(&mut ws, &mut ui, "old");
+        assert_eq!(row_ids(&ws, &ui), vec!["snapshot:older"]);
+        assert_eq!(ui.browse.as_deref(), Some("snapshot:older"));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
+        assert!(question.contains("older"), "{question}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

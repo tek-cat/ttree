@@ -838,6 +838,60 @@ fn clicking_a_sidebar_row_focuses_that_pane() {
     tile.quit();
 }
 
+/// The sidebar's own columns of the screen, without the divider.
+fn sidebar_of(contents: &str) -> String {
+    contents
+        .lines()
+        .map(|l| l.chars().take(SIDEBAR as usize - 1).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn slash_narrows_the_sidebar_as_you_type_and_esc_brings_it_back() {
+    let tmux = TestTmux::new("filter");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    // Two more sessions on this private server, so the sessions view has
+    // something to narrow.
+    tmux.tmux(&["new-session", "-d", "-s", "zebra"]);
+    tmux.tmux(&["new-session", "-d", "-s", "otter"]);
+    tile.send(TAB);
+    assert!(
+        tile.wait_until(Duration::from_secs(20), |s| {
+            let side = sidebar_of(s);
+            side.contains("zebra") && side.contains("otter") && side.contains("e2e")
+        }),
+        "{}",
+        tile.contents()
+    );
+
+    tile.send(b"/zeb");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" /zeb")
+                && side.contains("zebra")
+                && !side.contains("otter")
+                && !side.contains("e2e")
+        }),
+        "the filter did not narrow the sidebar:\n{}",
+        tile.contents()
+    );
+
+    // Esc takes it off and every session is back.
+    tile.send(b"\x1b");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| {
+            let side = sidebar_of(s);
+            side.starts_with(" Sessions") && side.contains("otter") && side.contains("e2e")
+        }),
+        "{}",
+        tile.contents()
+    );
+    tile.quit();
+}
+
 #[test]
 fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
     let (tmux, mut tile) = two_panes("bdrag");
