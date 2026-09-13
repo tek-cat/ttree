@@ -427,6 +427,58 @@ pub async fn session_exists(socket: &TmuxSocket, session: &str) -> bool {
     tmux_socket::run(socket, &["has-session", "-t", session]).await.is_ok()
 }
 
+/// Whether `$TMUX` (`tmux_env`) names the server whose socket is
+/// `socket_path`. The path is `$TMUX`'s first comma-separated field.
+pub fn same_server(tmux_env: Option<&str>, socket_path: &str) -> bool {
+    let Some(theirs) = tmux_env.and_then(|v| v.split(',').next()).map(str::trim) else {
+        return false;
+    };
+    !theirs.is_empty() && theirs == socket_path.trim()
+}
+
+/// What a refused import says, in the bar and in the error.
+pub const OWN_WINDOW_REFUSAL: &str = "ttree-tile is running in it";
+
+/// The pane ttree-tile is running in, when that pane is on this server.
+///
+/// Asked rather than assumed: `$TMUX_PANE` is a pane id, and pane ids repeat
+/// across servers, so on a different server (`-L elsewhere`) the same id is
+/// somebody else's pane. Whichever server answers reports its own
+/// `#{socket_path}`, which says whether it is the one `$TMUX` names.
+pub async fn own_pane(socket: &TmuxSocket) -> Option<String> {
+    let pane = std::env::var("TMUX_PANE").ok()?.trim().to_string();
+    if !pane.starts_with('%') {
+        return None;
+    }
+    let tmux = std::env::var("TMUX").ok()?;
+    let path =
+        tmux_socket::run(socket, &["display-message", "-p", "-t", &pane, "#{socket_path}"]).await;
+    same_server(Some(&tmux), &path.ok()?).then_some(pane)
+}
+
+/// Whether a window target holds `pane`. `false` when the target resolves to
+/// nothing, so tmux is left to report that itself.
+pub async fn window_holds_pane(ctl: &ControlClient, target: &str, pane: &str) -> bool {
+    let cmd = format!("list-panes -t {} -F '#{{pane_id}}'", quote(target));
+    match ctl.command(cmd).await {
+        Ok(reply) if !reply.error => holds(&reply.text(), pane),
+        _ => false,
+    }
+}
+
+/// The same question through a tmux process, for a follower, which holds no
+/// control connection of its own.
+pub async fn window_holds_pane_on(socket: &TmuxSocket, target: &str, pane: &str) -> bool {
+    match tmux_socket::run(socket, &["list-panes", "-t", target, "-F", "#{pane_id}"]).await {
+        Ok(text) => holds(&text, pane),
+        Err(_) => false,
+    }
+}
+
+fn holds(text: &str, pane: &str) -> bool {
+    text.lines().any(|line| line.trim() == pane)
+}
+
 /// Read the session's current windows through the control connection.
 pub async fn list_windows(ctl: &ControlClient, session: &str) -> Result<Vec<WindowInfo>> {
     let reply = ctl.command(list_windows_cmd(session)).await?;
@@ -672,6 +724,18 @@ mod tests {
         let empty = reply(&["0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0"]);
         assert!(parse_seed(&[reply(&[]), empty, reply(&[])]).is_none());
         assert!(parse_seed(&[]).is_none());
+    }
+
+    #[test]
+    fn a_pane_from_the_environment_is_ours_only_on_the_same_server() {
+        // $TMUX_PANE is a pane id on the server ttree-tile was started in. Pane
+        // ids repeat across servers, so on another server (-L elsewhere) the
+        // same id is somebody else's pane and must not be protected.
+        let env = Some("/tmp/tmux-1000/default,4242,0");
+        assert!(same_server(env, "/tmp/tmux-1000/default"));
+        assert!(!same_server(env, "/tmp/tmux-1000/work"));
+        assert!(!same_server(None, "/tmp/tmux-1000/default"));
+        assert!(!same_server(Some(""), ""));
     }
 
     #[test]

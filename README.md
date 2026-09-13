@@ -63,7 +63,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   does not autoindent it line by line.
 - A **sidebar** on the left shows the workspace's container tree, and `Tab`
   swaps it for every session and window on the tmux server, where `Enter` pulls
-  the selected window in with its process still running. `t` shows or hides it;
+  the selected window in with its process still running. The window ttree-tile
+  itself is running in is refused, since tiling it would draw ttree-tile inside
+  itself. `t` shows or hides it;
   `<` / `>` narrow and widen it from normal mode, or drag its edge. Nested
   stacks indent their title rows by nesting level.
 - Mouse: click to focus, click a tab or a sidebar row, scroll over any header

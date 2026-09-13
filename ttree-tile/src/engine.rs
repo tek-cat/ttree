@@ -173,6 +173,9 @@ pub struct Engine {
     pub ended: Option<String>,
     /// What respawned panes' programs come back as; see [`crate::restore`].
     rules: Vec<crate::restore::Rule>,
+    /// The tmux pane ttree-tile itself is running in, when that pane is on
+    /// this server. Its window is never imported.
+    pub own_pane: Option<String>,
 }
 
 impl Engine {
@@ -242,6 +245,7 @@ impl Engine {
             closed: Vec::new(),
             ended: None,
             rules,
+            own_pane: None,
         };
         if let Some(e) = rules_error {
             engine.note(format!("restore rules ignored: {e}"));
@@ -478,6 +482,15 @@ impl Engine {
             }
             Action::Import(window) => {
                 let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+                // Never the window ttree-tile is drawn in: it would be tiled
+                // into its own workspace, drawing itself, with two clients
+                // fighting over its size. ttree refuses to mirror the session
+                // it runs in for the same reason.
+                if let Some(own) = self.own_pane.as_deref() {
+                    if tmux_tile::window_holds_pane(ctl, &window, own).await {
+                        anyhow::bail!("not importing {window}: {}", tmux_tile::OWN_WINDOW_REFUSAL);
+                    }
+                }
                 let info = tmux_tile::import_window(ctl, &self.session.id, &window).await?;
                 let target = self.tree.focused_leaf();
                 let mut leaf = Leaf::new(info.window.clone(), info.pane.clone());

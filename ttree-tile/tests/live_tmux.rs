@@ -518,6 +518,41 @@ async fn adopted_and_imported_windows_show_what_they_printed_before() {
 }
 
 #[tokio::test]
+async fn the_window_ttree_tile_runs_in_is_never_imported() {
+    // Started inside tmux on the same server, ttree-tile could import the very
+    // window it is drawn in, and then tile itself drawing itself.
+    let tmux = TestTmux::new("ownwindow");
+    tmux.run(&["new-session", "-d", "-s", "outer", "-x", "80", "-y", "24", "cat"]).await;
+    tmux.run(&["split-window", "-d", "-t", "outer:", "cat"]).await;
+    let own = tmux.run(&["list-panes", "-t", "outer:", "-F", "#{pane_id}"]).await;
+    let own = own.lines().last().unwrap().to_string();
+    let window = tmux.run(&["display-message", "-p", "-t", &own, "#{window_id}"]).await;
+    let window = window.trim().to_string();
+    tmux.run(&["rename-window", "-t", &window, "home"]).await;
+    tmux.run(&["new-session", "-d", "-s", "elsewhere", "cat"]).await;
+    let other = tmux.run(&["list-windows", "-t", "elsewhere", "-F", "#{window_id}"]).await;
+    let other = other.trim().to_string();
+
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.own_pane = Some(own.clone());
+
+    // By id and by name: either way it is the same window.
+    for target in [window.clone(), "outer:home".to_string()] {
+        let refused = engine.apply(Action::Import(target.clone())).await;
+        let err = refused.expect_err("importing ttree-tile's own window should be refused");
+        assert!(err.to_string().contains("ttree-tile is running in it"), "{err}");
+    }
+    let still = tmux.run(&["list-windows", "-t", "outer", "-F", "#{window_id}"]).await;
+    assert!(still.lines().any(|l| l == window), "the window moved anyway: {still}");
+    assert!(engine.tree.leaf_by_window(&window).is_none());
+
+    // Everything else imports as before.
+    engine.apply(Action::Import(other.clone())).await.unwrap();
+    assert!(engine.tree.leaf_by_window(&other).is_some());
+}
+
+#[tokio::test]
 async fn a_window_added_with_plain_tmux_is_adopted_rather_than_hidden() {
     let tmux = TestTmux::new("adopt");
     let area = Rect::new(0, 0, 100, 30);

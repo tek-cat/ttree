@@ -261,6 +261,8 @@ trait Workspace {
     fn session(&self) -> &str;
     fn status(&self) -> Status;
     fn message(&self) -> Option<String>;
+    /// Show a short line in the bar.
+    fn note(&mut self, text: String);
 }
 
 struct ServerWs {
@@ -286,6 +288,9 @@ impl Workspace for ServerWs {
     }
     fn message(&self) -> Option<String> {
         self.engine.current_message().map(str::to_string)
+    }
+    fn note(&mut self, text: String) {
+        self.engine.note(text);
     }
 }
 
@@ -318,6 +323,9 @@ impl Workspace for ClientWs {
             Some((text, at)) if at.elapsed() < Duration::from_secs(4) => Some(text.clone()),
             _ => None,
         }
+    }
+    fn note(&mut self, text: String) {
+        self.note = Some((text, Instant::now()));
     }
 }
 
@@ -369,6 +377,8 @@ struct UiState {
     /// edge follows the pointer without jumping a column on the first move.
     divider_grab: i32,
     followers: usize,
+    /// The tmux pane this process runs in, when it is on the same server.
+    own_pane: Option<String>,
     quit: bool,
     /// Panes to snapshot from the last drawn frame before the next draw.
     ///
@@ -421,6 +431,7 @@ impl UiState {
             freeze: Vec::new(),
             switching: None,
             followers: 0,
+            own_pane: None,
             quit: false,
             dirty: true,
             last_writes: 0,
@@ -711,6 +722,16 @@ fn on_browse(
         },
         Browse::Import => match selected.map(|r| r.kind) {
             Some(RowKind::Window { id, tiled: false }) => {
+                // Never the window ttree-tile itself is drawn in.
+                let own =
+                    ui.own_pane.as_deref().and_then(|p| sidebar::window_holding(&ui.server, p));
+                if own.is_some_and(|w| w.id == id) {
+                    ws.note(format!(
+                        "not importing {id}: {}",
+                        crate::tmux_tile::OWN_WINDOW_REFUSAL
+                    ));
+                    return;
+                }
                 ui.server_stale = true;
                 ws.request(Action::Import(id));
             }
@@ -1236,7 +1257,10 @@ async fn run_server(
     let relay: Arc<dyn OutputSink> =
         Arc::new(Relay { terms: terms.clone(), registry: registry.clone() });
 
-    let engine = Engine::start(
+    // Which pane ttree-tile is drawn in, when that is a pane on this server.
+    let own_pane = crate::tmux_tile::own_pane(&socket).await;
+
+    let mut engine = Engine::start(
         socket.clone(),
         &cli.session,
         // The saved sidebar width is not known until the layout file is read
@@ -1248,6 +1272,7 @@ async fn run_server(
     )
     .await?;
     engine.notifications.set_wake(wake.clone());
+    engine.own_pane = own_pane.clone();
 
     // Put the session's options and window sizes back even if we panic.
     {
@@ -1268,6 +1293,7 @@ async fn run_server(
     let saved_sidebar = engine.sidebar;
     let mut ws = ServerWs { engine, pending: Vec::new() };
     let mut ui = UiState::new(theme, prefix, !cli.no_animations, saved_sidebar);
+    ui.own_pane = own_pane;
     ui.place(term_area);
     for window in &cli.imports {
         ws.pending.push(Action::Import(window.clone()));
@@ -1603,6 +1629,7 @@ async fn run_client(
     let mut term_area = Rect::new(0, 0, size.width, size.height);
 
     let mut ui = UiState::new(theme, prefix, !cli.no_animations, sidebar::Prefs::default());
+    ui.own_pane = crate::tmux_tile::own_pane(&socket).await;
     ui.place(term_area);
 
     // The authority sizes panes from the area this follower gives them, which
@@ -1667,6 +1694,16 @@ async fn run_client(
         }
 
         for action in std::mem::take(&mut ws.pending) {
+            // The authority knows which pane it is drawn in, not which one a
+            // follower is, so a follower checks its own window itself.
+            if let (Action::Import(target), Some(own)) = (&action, ui.own_pane.as_deref()) {
+                if crate::tmux_tile::window_holds_pane_on(&socket, target, own).await {
+                    let refusal = crate::tmux_tile::OWN_WINDOW_REFUSAL;
+                    ws.note(format!("not importing {target}: {refusal}"));
+                    ui.dirty = true;
+                    continue;
+                }
+            }
             let frame = crate::ipc::encode_json(&crate::ipc::ToServer::Do(action))?;
             if write_half.write_all(&frame).await.is_err() {
                 ui.quit = true;
@@ -1904,6 +1941,7 @@ mod tests {
         tree: Tree,
         terms: Arc<Terms>,
         asked: Vec<Action>,
+        noted: Vec<String>,
     }
 
     impl Workspace for TestWs {
@@ -1925,6 +1963,9 @@ mod tests {
         fn message(&self) -> Option<String> {
             None
         }
+        fn note(&mut self, text: String) {
+            self.noted.push(text);
+        }
     }
 
     /// Two panes side by side in a 100x30 terminal with the sidebar hidden, so
@@ -1944,7 +1985,7 @@ mod tests {
         let mut ui = UiState::new(Theme::default(), Prefix::default(), false, prefs);
         ui.place(Rect::new(0, 0, 100, 30));
         tree.layout_into(ui.areas.body, &mut ui.rects);
-        (TestWs { tree, terms, asked: Vec::new() }, ui, a, b)
+        (TestWs { tree, terms, asked: Vec::new(), noted: Vec::new() }, ui, a, b)
     }
 
     fn press(ws: &mut TestWs, ui: &mut UiState, code: KeyCode) {
@@ -2766,6 +2807,25 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Enter);
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
         assert_eq!(ui.sidebar.view, View::Workspace);
+    }
+
+    #[test]
+    fn enter_on_the_window_ttree_tile_runs_in_is_refused_with_a_note() {
+        // Importing it would move ttree-tile's own window into its workspace,
+        // where it tiles itself drawing itself, as ttree refuses to mirror the
+        // session it runs in.
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Sessions));
+        ui.server = sidebar::parse_server("S$1\u{1f}kairos\nW@7\u{1f}$1\u{1f}build\u{1f}%30 %31 ");
+        ui.own_pane = Some("%31".into());
+        ui.browse = Some("@7".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert!(ws.asked.is_empty(), "asked for {:?}", ws.asked);
+        assert_eq!(ws.noted.len(), 1, "the refusal says why");
+
+        // Any other window still imports.
+        ui.own_pane = Some("%99".into());
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Import("@7".into())]);
     }
 
     #[test]

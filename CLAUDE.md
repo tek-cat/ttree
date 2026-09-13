@@ -202,6 +202,13 @@ directly by tests.
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
   The real cursor is placed only for the focused pane in interactive mode.
+- **Never the window it runs in.** Inside tmux on the same server (`$TMUX_PANE`
+  believed only when the server's own `#{socket_path}` matches `$TMUX`, since
+  pane ids repeat across servers), the sessions view and `Action::Import`
+  refuse the window holding ttree-tile's own pane, with a short note:
+  importing it would tile ttree-tile into itself, as ttree refuses to mirror
+  the session it runs in. A follower checks its own window before asking,
+  because the authority only knows its own pane.
 - **A new screen is seeded from tmux, once.** `Engine::open_screen` is the one
   place a pane's vt100 screen is created (adopt, import, unpack, split,
   respawn, a pane change), and it reads what tmux shows through the existing
