@@ -1275,6 +1275,66 @@ fn clicking_a_stack_title_shows_that_pane() {
 }
 
 #[test]
+fn a_tab_steps_out_of_its_group_and_a_selected_group_moves_whole() {
+    let (tmux, mut tile) = two_panes("groupedge");
+    // The sidebar's own columns of a screen row, apart from the panes.
+    let sidebar_row = |tile: &TileProcess, row: usize| -> String {
+        tile.contents()
+            .lines()
+            .nth(row)
+            .map(|l| l.chars().take(SIDEBAR as usize).collect())
+            .unwrap_or_default()
+    };
+
+    // Both panes in one tabbed group: one frame under a tab strip.
+    tile.send(b"w");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1
+            && s.contains("tabbed (2)")),
+        "{}",
+        tile.contents()
+    );
+
+    // The leftmost tab, moved left, steps out beside the group, which stays.
+    tile.send(b"h");
+    std::thread::sleep(Duration::from_millis(250));
+    tile.send(b"H");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 2
+            && s.contains("tabbed (1)")),
+        "the tab should be beside its group now:\n{}",
+        tile.contents()
+    );
+    // Rows: title, the root, the moved pane, then the group and its pane.
+    assert!(sidebar_row(&tile, 1).contains("splith (2)"), "{}", tile.contents());
+    assert!(sidebar_row(&tile, 2).contains('•'), "{}", tile.contents());
+    assert!(sidebar_row(&tile, 3).contains("tabbed (1)"), "{}", tile.contents());
+    // Rearranging is not closing: both windows are still there.
+    let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
+    assert_eq!(windows.lines().count(), 2, "{windows}");
+    // The moved pane's frame starts at the left edge of the pane area.
+    assert!(tile.panes().lines().next().unwrap_or_default().starts_with('┌'), "{}", tile.panes());
+
+    // Into the group's pane, select the group, and move the whole of it left.
+    tile.send(b"l");
+    std::thread::sleep(Duration::from_millis(250));
+    tile.send(b"a");
+    std::thread::sleep(Duration::from_millis(250));
+    tile.send(b"H");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |_| sidebar_row(&tile, 2).contains("tabbed (1)")),
+        "the selected group should have moved left:\n{}",
+        tile.contents()
+    );
+    // The tab strip is on the left now and the other pane's frame is right of it.
+    assert_eq!(pane_count(&tile.contents()), 2, "{}", tile.contents());
+    let top = tile.panes().lines().next().unwrap_or_default().to_string();
+    let frame = top.chars().position(|c| c == '┌').unwrap_or(0);
+    assert!(frame > 20, "the group's tab strip should come first: {top:?}");
+    tile.quit();
+}
+
+#[test]
 fn page_keys_reach_the_pane_from_normal_mode() {
     let (tmux, mut tile) = two_panes("pagekeys");
     // The terminal echoes what `cat -v` is sent, escape sequences spelled out.

@@ -185,6 +185,46 @@ fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
             }
         }
     }
+    if ctx.tree.focused == id {
+        outline_selection(frame, ctx, id, rect);
+    }
+}
+
+/// Outline a selected container in the active color, over the frames already
+/// drawn inside it. Only box-drawing cells on its edge change, so titles and
+/// content stay as they were and the panes inside still read as unfocused.
+fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
+    let header = hit::header_height(ctx.tree, id, rect);
+    let body = Rect::new(rect.x, rect.y + header, rect.width, rect.height.saturating_sub(header));
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let (right, bottom) = (body.right() - 1, body.bottom() - 1);
+    let edge = (body.x..=right)
+        .flat_map(|x| [(x, body.y), (x, bottom)])
+        .chain((body.y..=bottom).flat_map(|y| [(body.x, y), (right, y)]));
+    let buffer = frame.buffer_mut();
+    for (x, y) in edge {
+        if let Some(cell) = buffer.cell_mut((x, y)) {
+            if matches!(cell.symbol(), "─" | "│" | "┌" | "┐" | "└" | "┘") {
+                cell.set_fg(ctx.theme.active);
+            }
+        }
+    }
+}
+
+/// A tab or stack title's style. A selected group shows its other titles the
+/// way the sidebar shows a selected row, beside its outline.
+fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool) -> Style {
+    if shown && focused_group {
+        Style::default().bg(ctx.theme.pill_bg).fg(ctx.theme.pill_fg).add_modifier(Modifier::BOLD)
+    } else if shown {
+        Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.bar_fg)
+    } else if ctx.tree.focused == group {
+        Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.active)
+    } else {
+        Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg)
+    }
 }
 
 /// Whether this node holds the focus, directly or through its children.
@@ -201,7 +241,9 @@ fn on_focus_path(tree: &Tree, id: NodeId) -> bool {
 
 fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, rect: Rect) {
     let Some(leaf) = ctx.tree.leaf(id) else { return };
-    let focused = ctx.tree.focused_leaf() == Some(id);
+    // The selection itself, so the panes inside a selected container are drawn
+    // unfocused and the container's outline is what stands out.
+    let focused = ctx.tree.focused == id;
     let dragging = matches!(ctx.drag, Some(Drag::Pane { id: dragged, .. }) if dragged == id);
 
     let border_style = if focused {
@@ -303,17 +345,7 @@ fn draw_tab_strip(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
     let focused_group = on_focus_path(ctx.tree, id);
     for (index, span) in hit::tab_spans(container.children.len(), header).iter().enumerate() {
         let child = container.children[index];
-        let selected = Some(child) == visible;
-        let style = if selected && focused_group {
-            Style::default()
-                .bg(ctx.theme.pill_bg)
-                .fg(ctx.theme.pill_fg)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.bar_fg)
-        } else {
-            Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg)
-        };
+        let style = title_style(ctx, id, Some(child) == visible, focused_group);
         let label = format!(" {} ", node_label(ctx.tree, child));
         frame.render_widget(
             Paragraph::new(truncate(&label, span.width as usize)).style(style),
@@ -329,16 +361,7 @@ fn draw_stack_titles(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
     for (index, row) in hit::stack_rows(container.children.len(), rect).iter().enumerate() {
         let child = container.children[index];
         let selected = Some(child) == visible;
-        let style = if selected && focused_group {
-            Style::default()
-                .bg(ctx.theme.pill_bg)
-                .fg(ctx.theme.pill_fg)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.bar_fg)
-        } else {
-            Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg)
-        };
+        let style = title_style(ctx, id, selected, focused_group);
         let marker = if selected { "▾" } else { "▸" };
         let indent = "  ".repeat(group_depth(ctx.tree, id));
         let label = format!(" {indent}{marker} {} ", node_label(ctx.tree, child));
@@ -812,6 +835,52 @@ mod tests {
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%2", b"\x1b[?25l");
         let hiding = frame(Mode::Interactive);
         assert!(!hiding.backend().cursor_visible());
+    }
+
+    #[test]
+    fn a_selected_container_is_outlined_and_its_panes_are_drawn_unfocused() {
+        // A tabbed root over `left` and `right`, with `right` showing.
+        let (mut h, a, _b) = harness();
+        h.tree.retype(a, Layout::Tabbed);
+        let area = Rect::new(0, 0, 80, 24);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let theme = theme();
+        let cell = |t: &Terminal<TestBackend>, x: u16, y: u16| t.backend().buffer()[(x, y)].clone();
+        // The body starts under the tab strip: its corners are the shown pane's.
+        let (top_left, bottom_right, title, hidden_tab) = ((0, 1), (79, 22), (2, 1), (1, 0));
+
+        let pane = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let corner = cell(&pane, top_left.0, top_left.1);
+        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.fg, theme.active);
+        assert!(corner.modifier.contains(Modifier::BOLD), "a focused pane's frame is bold");
+        assert_eq!(cell(&pane, title.0, title.1).fg, theme.active);
+        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).symbol(), "l");
+        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).fg, theme.bar_fg);
+
+        h.tree.focus(h.tree.root);
+        let group = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let corner = cell(&group, top_left.0, top_left.1);
+        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.fg, theme.active, "the outline is in the active color");
+        assert!(!corner.modifier.contains(Modifier::BOLD), "but not as loud as a focused pane");
+        assert_eq!(cell(&group, bottom_right.0, bottom_right.1).symbol(), "┘");
+        assert_eq!(cell(&group, bottom_right.0, bottom_right.1).fg, theme.active);
+        assert_eq!(cell(&group, title.0, title.1).symbol(), "r");
+        assert_eq!(cell(&group, title.0, title.1).fg, Color::Gray, "the pane inside is unfocused");
+        assert_eq!(cell(&group, hidden_tab.0, hidden_tab.1).fg, theme.active);
+        assert!(!group.backend().cursor_visible());
+
+        // In a split, only the outside edge is outlined, not the border between.
+        let (mut h, a, _b) = harness();
+        h.tree.focus(h.tree.root);
+        let split = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let rects = h.tree.layout(body_area(area, &hidden));
+        let inner_edge = rects[a].x + rects[a].width - 1;
+        assert_eq!(cell(&split, 0, 5).fg, theme.active);
+        assert_eq!(cell(&split, 79, 5).fg, theme.active);
+        assert_eq!(cell(&split, inner_edge, 5).symbol(), "│");
+        assert_eq!(cell(&split, inner_edge, 5).fg, Color::DarkGray);
     }
 
     #[test]

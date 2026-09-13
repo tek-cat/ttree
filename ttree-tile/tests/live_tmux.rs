@@ -280,6 +280,43 @@ async fn closing_a_pane_kills_its_window() {
 }
 
 #[tokio::test]
+async fn a_selected_group_splits_beside_itself_and_closes_with_every_pane_in_it() {
+    let tmux = TestTmux::new("group");
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    // x | tabbed[a, b]
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    engine.apply(Action::Retype(Layout::Tabbed)).await.unwrap();
+    let group = engine.tree.parent(engine.tree.focused).unwrap();
+    assert_eq!(engine.tree.container(group).unwrap().layout, Layout::Tabbed);
+
+    engine.apply(Action::FocusParent).await.unwrap();
+    assert_eq!(engine.tree.focused, group);
+
+    // A split goes beside the whole group, not into it.
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    let added = engine.tree.focused;
+    assert_eq!(engine.tree.parent(added), Some(engine.tree.root));
+    assert_eq!(engine.tree.children(group).len(), 2);
+    assert_eq!(tmux.windows_of("tile").await.len(), 4);
+
+    // Unpacking asks for a pane, so a selected group sends tmux nothing.
+    engine.apply(Action::FocusNode(group)).await.unwrap();
+    engine.apply(Action::FocusParent).await.unwrap();
+    assert_eq!(engine.tree.focused, group);
+    engine.apply(Action::Unpack).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 4);
+
+    // Closing it kills both of its windows and nothing else.
+    engine.apply(Action::Close).await.unwrap();
+    assert_eq!(engine.tree.leaves().len(), 2);
+    assert!(eventually(&mut engine, Duration::from_secs(3), |_| true).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(tmux.windows_of("tile").await.len(), 2, "the group's windows should be gone");
+}
+
+#[tokio::test]
 async fn importing_a_window_keeps_the_process_that_was_running_in_it() {
     let tmux = TestTmux::new("import");
     let area = Rect::new(0, 0, 100, 30);

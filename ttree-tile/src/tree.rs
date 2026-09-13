@@ -220,8 +220,9 @@ const MIN_WEIGHT: f32 = 0.02;
 pub struct Tree {
     nodes: SlotMap<NodeId, Node>,
     pub root: NodeId,
-    /// The focused node, always a leaf in normal operation. O(1) "what is
-    /// active" (i3's global `focused`).
+    /// The selection: a leaf, or a whole container after `a` climbs to one.
+    /// O(1) "what is active" (i3's global `focused`), and what the layout
+    /// commands act on.
     pub focused: NodeId,
     /// Flat, idempotent, drained once per render tick.
     #[serde(skip)]
@@ -581,6 +582,30 @@ impl Tree {
         self.mark_dirty(id);
     }
 
+    /// Select the parent of the selection, i3's `focus parent`. Stops at the
+    /// root.
+    pub fn focus_parent(&mut self) -> bool {
+        match self.parent(self.focused) {
+            Some(parent) => {
+                self.focus(parent);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Go back down one level from a selected container, to the child the
+    /// selection last came up through, so repeating it ends on that pane.
+    pub fn focus_child(&mut self) -> bool {
+        let Some(c) = self.container(self.focused) else { return false };
+        let Some(next) = c.focus_order.first().copied().or_else(|| c.children.first().copied())
+        else {
+            return false;
+        };
+        self.focus(next);
+        true
+    }
+
     /// Split `target` and put `leaf` beside it.
     ///
     /// When `target`'s parent already runs along the requested layout, this is
@@ -594,6 +619,9 @@ impl Tree {
             self.focus(id);
             return Some(id);
         }
+        if target == self.root {
+            return self.split_root(layout, leaf);
+        }
         let parent = self.parent(target)?;
         let parent_layout = self.container(parent)?.layout;
         let index = self.index_in_parent(target)?;
@@ -601,8 +629,9 @@ impl Tree {
         // A parent holding nothing but `target` just changes orientation:
         // wrapping a lone child in a new container would leave a wrapper that
         // does nothing, which is exactly the accumulation i3 avoids by
-        // retyping instead.
-        if self.children(parent).len() == 1 {
+        // retyping instead. A one-tab group is not such a wrapper, so it keeps
+        // its layout and `target` is wrapped inside it below.
+        if self.children(parent).len() == 1 && !parent_layout.is_group() {
             if let Some(c) = self.container_mut(parent) {
                 c.layout = layout;
             }
@@ -645,6 +674,25 @@ impl Tree {
         Some(id)
     }
 
+    /// Split the selected root: the new pane goes beside everything else.
+    fn split_root(&mut self, layout: Layout, leaf: Leaf) -> Option<NodeId> {
+        let root = self.root;
+        if let [only] = self.children(root) {
+            if !self.container(root)?.layout.is_group() {
+                // A plain root around one node is that node, split.
+                let only = *only;
+                return self.split(only, layout, leaf);
+            }
+        }
+        let dir = match layout.axis() {
+            Axis::Horizontal => Direction::Right,
+            Axis::Vertical => Direction::Down,
+        };
+        let id = self.nodes.insert(Node::Leaf(leaf));
+        self.wrap_root(id, dir);
+        Some(id)
+    }
+
     /// Add `leaf` to `target`'s tab/stack group, creating the group if
     /// `target` is a bare leaf. This is what dropping onto the center of a
     /// leaf does.
@@ -677,7 +725,13 @@ impl Tree {
             return false;
         }
         c.layout = layout;
+        let lone = c.children.len() == 1;
         self.mark_dirty(target);
+        // A one-tab group turned into a split is a wrapper around one node now,
+        // which is exactly what pruning removes.
+        if lone && !layout.is_group() && target != self.root {
+            self.prune(target);
+        }
         true
     }
 
@@ -688,7 +742,18 @@ impl Tree {
     /// which is i3's behavior and the only choice that does not feel random.
     pub fn close(&mut self, id: NodeId) -> Vec<Leaf> {
         if id == self.root {
-            return Vec::new();
+            // A selected root holds the whole workspace, so closing it closes
+            // everything. One child at a time, because each close may prune
+            // or absorb what is left.
+            let mut removed = Vec::new();
+            while let Some(child) = self.children(self.root).first().copied() {
+                let before = self.nodes.len();
+                removed.extend(self.close(child));
+                if self.nodes.len() == before {
+                    break;
+                }
+            }
+            return removed;
         }
         let parent = match self.parent(id) {
             Some(p) => p,
@@ -702,6 +767,8 @@ impl Tree {
             .unwrap_or(parent);
 
         let doomed = self.subtree(id);
+        // A pane exiting somewhere else must not take the selection away.
+        let selection_survives = !doomed.contains(&self.focused);
         let mut removed = Vec::new();
         self.detach(id);
         for node in doomed {
@@ -710,6 +777,11 @@ impl Tree {
             }
         }
         self.prune(parent);
+        if selection_survives && self.nodes.contains_key(self.focused) {
+            let keep = self.focused;
+            self.focus(keep);
+            return removed;
+        }
         let focus = if self.nodes.contains_key(next_focus) { next_focus } else { self.root };
         let focus = self.descend_focus(focus).unwrap_or(self.root);
         self.focus(focus);
@@ -719,14 +791,18 @@ impl Tree {
     /// Prune degenerate wrappers from `start` upward (i3's `tree_flatten`), so
     /// unlimited nesting cannot silently become unbounded wrapper
     /// accumulation. Two cases: a container with no children at all goes away,
-    /// and a non-root container with exactly one child is replaced by that
-    /// child.
+    /// and a non-root split with exactly one child is replaced by that child.
+    ///
+    /// A tab or stack group with one child stays. It is still a group on
+    /// screen, with a tab strip to move panes back into, and dissolving it is
+    /// a move of its own (see [`Tree::move_node`]).
     fn prune(&mut self, start: NodeId) {
         let mut cur = Some(start);
         while let Some(id) = cur {
             let Some(c) = self.container(id) else { break };
             let parent = c.parent;
             let n = c.children.len();
+            let group = c.layout.is_group();
             if id == self.root {
                 // The root absorbs a lone child container rather than keeping a
                 // pointless wrapper between itself and the content.
@@ -748,6 +824,10 @@ impl Tree {
                         self.nodes.remove(only);
                         self.fix_weights(id);
                         self.mark_dirty(id);
+                        // The root now is that container, selection included.
+                        if self.focused == only {
+                            self.focus(id);
+                        }
                     }
                 }
                 break;
@@ -758,7 +838,7 @@ impl Tree {
                 cur = parent;
                 continue;
             }
-            if n == 1 {
+            if n == 1 && !group {
                 let only = c.children[0];
                 let Some(grandparent) = parent else { break };
                 // Swap the wrapper for its lone child in place, keeping the
@@ -773,9 +853,10 @@ impl Tree {
                 }
                 if self.replace_child(id, only).is_some() {
                     self.nodes.remove(id);
+                    // A selected wrapper passes the selection to what it held,
+                    // which occupies the same box on screen.
                     if self.focused == id {
-                        let focus = self.descend_focus(only).unwrap_or(only);
-                        self.focus(focus);
+                        self.focus(only);
                     }
                     cur = Some(grandparent);
                     continue;
@@ -811,12 +892,11 @@ impl Tree {
     }
 
     /// Move focus in a direction. `false` when there is nothing that way.
+    ///
+    /// Travels from the selection itself, so a selected container moves focus
+    /// out of its own edge rather than between the panes inside it.
     pub fn focus_dir(&mut self, dir: Direction) -> bool {
-        let from = match self.focused_leaf() {
-            Some(f) => f,
-            None => return false,
-        };
-        match self.focus_target(from, dir) {
+        match self.focus_target(self.focused, dir) {
             Some(target) => {
                 self.focus(target);
                 true
@@ -828,10 +908,14 @@ impl Tree {
     /// Move the focused node in a direction, i3-style: swap with a sibling
     /// leaf, descend into a sibling container, bubble up to an ancestor that
     /// runs along the axis, or, as a last resort, grow a new root container in
-    /// that direction.
+    /// that direction. A node whose parent is a tab or stack group follows the
+    /// group's own rules first (see [`Tree::move_from_group`]).
     pub fn move_node(&mut self, id: NodeId, dir: Direction) -> bool {
-        if id == self.root {
+        if id == self.root || !self.nodes.contains_key(id) {
             return false;
+        }
+        if let Some(moved) = self.move_from_group(id, dir) {
+            return moved;
         }
         let mut cur = id;
         while let Some(parent) = self.parent(cur) {
@@ -882,6 +966,98 @@ impl Tree {
         self.grow_root(id, dir)
     }
 
+    /// The moves of a node whose own parent is a tab or stack group, or `None`
+    /// when the general rules apply.
+    ///
+    /// A group's only child leaves it in any direction, and the group
+    /// dissolves into its slot. The first or last child moving along the
+    /// group's axis steps out to sit beside the group, on the side it moved
+    /// towards; the general rules would find no ancestor to move along from a
+    /// tabbed root and do nothing. Moving back in is the general rule for
+    /// entering a neighboring container, which lands on the nearest tab, so
+    /// the two moves undo each other.
+    fn move_from_group(&mut self, id: NodeId, dir: Direction) -> Option<bool> {
+        let group = self.parent(id)?;
+        let c = self.container(group)?;
+        if !c.layout.is_group() {
+            return None;
+        }
+        if c.children.len() == 1 {
+            self.ungroup(group, id, dir);
+            return Some(true);
+        }
+        if c.layout.axis() != dir.axis() {
+            return None;
+        }
+        let index = c.children.iter().position(|x| *x == id)?;
+        let at_edge = if dir.forward() { index + 1 == c.children.len() } else { index == 0 };
+        if !at_edge {
+            return None;
+        }
+        match self.parent(group) {
+            Some(outer) if self.container(outer).map(|o| o.layout.axis()) == Some(dir.axis()) => {
+                let slot = self.index_in_parent(group)? + usize::from(dir.forward());
+                self.relocate(id, outer, slot);
+            }
+            Some(_) => self.wrap_beside(group, id, dir),
+            None => self.wrap_root(id, dir),
+        }
+        Some(true)
+    }
+
+    /// Take `id` out of `group` and wrap the group where it stands in a new
+    /// split along `dir`, holding `id` on that side. The wrapper takes the
+    /// group's slot and share, so nothing else on screen moves.
+    fn wrap_beside(&mut self, group: NodeId, id: NodeId, dir: Direction) {
+        self.detach(id);
+        let wrapper = self.new_container(dir.split_layout());
+        if self.replace_child(group, wrapper).is_none() {
+            self.nodes.remove(wrapper);
+            return;
+        }
+        let (first, second) = if dir.forward() { (group, id) } else { (id, group) };
+        self.attach(wrapper, first, 0, None);
+        self.attach(wrapper, second, 1, None);
+        self.focus(id);
+    }
+
+    /// Dissolve a group holding only `id`, which takes the group's exact slot
+    /// and share.
+    fn ungroup(&mut self, group: NodeId, id: NodeId, dir: Direction) {
+        if self.parent(group).is_some() {
+            if let Some(g) = self.container_mut(group) {
+                g.children.clear();
+                g.weights.clear();
+                g.focus_order.clear();
+            }
+            if self.replace_child(group, id).is_some() {
+                self.nodes.remove(group);
+            }
+        } else {
+            // The root has no slot to give away, so it stops being a group,
+            // oriented the way the move pointed. A lone container under it is
+            // absorbed as always.
+            if let Some(root) = self.container_mut(group) {
+                root.layout = dir.split_layout();
+            }
+            self.mark_dirty(group);
+            self.prune(group);
+        }
+        let focus = if self.nodes.contains_key(id) { id } else { self.root };
+        self.focus(focus);
+    }
+
+    fn new_container(&mut self, layout: Layout) -> NodeId {
+        self.nodes.insert(Node::Container(Container {
+            layout,
+            parent: None,
+            children: Vec::new(),
+            weights: Vec::new(),
+            focus_order: Vec::new(),
+            rect: Rect::default(),
+        }))
+    }
+
     /// Detach `id`, put it into `new_parent` at `index`, prune whatever it left
     /// behind, and follow it with the focus.
     ///
@@ -897,19 +1073,15 @@ impl Tree {
                 self.prune(p);
             }
         }
-        let focus = self.descend_focus(id).unwrap_or(id);
-        self.focus(focus);
+        // The moved node stays selected, so a moved container can keep moving.
+        self.focus(id);
     }
 
     /// Nothing above ran along the requested axis, so the workspace itself
-    /// grows one level: a new root container of the right orientation holds the
-    /// old content plus the moved node.
+    /// grows one level (see [`Tree::wrap_root`]).
     fn grow_root(&mut self, id: NodeId, dir: Direction) -> bool {
         let root = self.root;
-        let root_layout = self.container(root).map(|c| c.layout);
-        if root_layout.is_none() {
-            return false;
-        }
+        let Some(root_layout) = self.container(root).map(|c| c.layout) else { return false };
         if self.children(root).len() <= 1 && self.parent(id) == Some(root) {
             // A single child: just reorient the workspace, which is what i3
             // does rather than creating a container that holds one thing.
@@ -919,55 +1091,66 @@ impl Tree {
             self.mark_dirty(root);
             return true;
         }
-        if self.parent(id) == Some(root) && root_layout.map(|l| l.axis()) == Some(dir.axis()) {
+        if self.parent(id) == Some(root) && root_layout.axis() == dir.axis() {
             return false;
         }
+        self.wrap_root(id, dir);
+        true
+    }
+
+    /// The root becomes a split along `dir` holding the old content and `id`,
+    /// with `id` on that side and an even share each.
+    ///
+    /// The old content keeps the root's layout in a new inner container,
+    /// unless it is a single node under a plain split: a split around one
+    /// node is exactly the wrapper pruning exists to remove.
+    fn wrap_root(&mut self, id: NodeId, dir: Direction) {
+        let root = self.root;
+        let Some(c) = self.container(root) else { return };
         let old_parent = self.parent(id);
+        let root_layout = c.layout;
         self.detach(id);
-        // Re-home the old root's children under a new inner container, then put
-        // the moved node beside it.
-        let inner = self.nodes.insert(Node::Container(Container {
-            layout: root_layout.unwrap(),
-            parent: None,
-            children: Vec::new(),
-            weights: Vec::new(),
-            focus_order: Vec::new(),
-            rect: Rect::default(),
-        }));
-        let (children, weights, focus_order) = {
-            let c = self.container(root).unwrap();
-            (c.children.clone(), c.weights.clone(), c.focus_order.clone())
-        };
-        if let Some(c) = self.container_mut(inner) {
-            c.children = children.clone();
-            c.weights = weights;
-            c.focus_order = focus_order;
-        }
-        for child in &children {
-            if let Some(node) = self.nodes.get_mut(*child) {
-                node.set_parent(Some(inner));
+        let Some(c) = self.container(root) else { return };
+        let (children, weights, focus_order) =
+            (c.children.clone(), c.weights.clone(), c.focus_order.clone());
+        let rest = match children.as_slice() {
+            [] => None,
+            [only] if !root_layout.is_group() => Some(*only),
+            _ => {
+                let inner = self.new_container(root_layout);
+                if let Some(c) = self.container_mut(inner) {
+                    c.children = children.clone();
+                    c.weights = weights;
+                    c.focus_order = focus_order;
+                }
+                for child in &children {
+                    if let Some(node) = self.nodes.get_mut(*child) {
+                        node.set_parent(Some(inner));
+                    }
+                }
+                Some(inner)
             }
-        }
+        };
         if let Some(c) = self.container_mut(root) {
             c.layout = dir.split_layout();
             c.children.clear();
             c.weights.clear();
             c.focus_order.clear();
         }
-        if let Some(node) = self.nodes.get_mut(inner) {
-            node.set_parent(Some(root));
+        match rest {
+            Some(rest) => {
+                let (first, second) = if dir.forward() { (rest, id) } else { (id, rest) };
+                self.attach(root, first, 0, None);
+                self.attach(root, second, 1, None);
+            }
+            None => self.attach(root, id, 0, None),
         }
-        let (first, second) = if dir.forward() { (inner, id) } else { (id, inner) };
-        self.attach(root, first, 0, None);
-        self.attach(root, second, 1, None);
         if let Some(p) = old_parent {
-            if p != root {
+            if p != root && self.nodes.contains_key(p) {
                 self.prune(p);
             }
         }
-        let focus = self.descend_focus(id).unwrap_or(id);
-        self.focus(focus);
-        true
+        self.focus(id);
     }
 
     /// Move a border of `id` by `step` of its split, in `dir`: the key names
@@ -2109,5 +2292,382 @@ mod tests {
         );
         assert_eq!(back.container(back.root).unwrap().layout, Layout::Tabbed);
         assert_eq!(windows_in_order(&back), vec!["@a", "@b"]);
+    }
+
+    // ---- groups: moving out at the edge, one-tab groups, selection ---------
+
+    /// A tabbed root holding a and b, with b focused.
+    fn tabbed_root() -> (Tree, NodeId, NodeId) {
+        let (mut t, a, b) = tree2();
+        t.retype(a, Layout::Tabbed);
+        (t, a, b)
+    }
+
+    /// x beside a tabbed group of a and b: `splith[x, tabbed[a, b]]`.
+    fn group_beside_x() -> (Tree, NodeId, NodeId, NodeId, NodeId) {
+        let (mut t, x) = Tree::with_leaf(leaf("x"));
+        let a = t.split(x, Layout::SplitH, leaf("a")).unwrap();
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        t.retype(b, Layout::Tabbed);
+        let group = t.parent(b).unwrap();
+        assert_eq!(t.children(t.root), &[x, group]);
+        (t, x, a, b, group)
+    }
+
+    fn layout_of(t: &Tree, id: NodeId) -> Layout {
+        t.container(id).unwrap().layout
+    }
+
+    fn assert_even(w: &[f32]) {
+        let even = 1.0 / w.len() as f32;
+        assert!(w.iter().all(|x| (x - even).abs() < 1e-5), "not even: {w:?}");
+    }
+
+    #[test]
+    fn the_end_tabs_of_a_tabbed_root_step_out_beside_it() {
+        // Leftmost moved left: the pane goes left of the group, which stays.
+        let (mut t, a, b) = tabbed_root();
+        t.focus(a);
+        assert!(t.move_node(a, Direction::Left));
+        assert_eq!(layout_of(&t, t.root), Layout::SplitH);
+        let group = t.children(t.root)[1];
+        assert_eq!(t.children(t.root), &[a, group]);
+        assert_eq!(layout_of(&t, group), Layout::Tabbed);
+        assert_eq!(t.children(group), &[b]);
+        assert_even(&root_weights(&t));
+        assert_eq!(t.focused, a);
+
+        // Rightmost moved right: the pane goes right of it.
+        let (mut t, a, b) = tabbed_root();
+        assert!(t.move_node(b, Direction::Right));
+        let group = t.children(t.root)[0];
+        assert_eq!(t.children(t.root), &[group, b]);
+        assert_eq!(t.children(group), &[a]);
+        assert_eq!(layout_of(&t, group), Layout::Tabbed);
+        assert_eq!(t.focused, b);
+    }
+
+    #[test]
+    fn the_end_panes_of_a_stacked_root_step_out_above_and_below_it() {
+        let (mut t, a, b) = tabbed_root();
+        t.retype(a, Layout::Stacked);
+        t.focus(a);
+        assert!(t.move_node(a, Direction::Up));
+        assert_eq!(layout_of(&t, t.root), Layout::SplitV);
+        let group = t.children(t.root)[1];
+        assert_eq!(t.children(t.root), &[a, group]);
+        assert_eq!(layout_of(&t, group), Layout::Stacked);
+        assert_eq!(t.children(group), &[b]);
+
+        let (mut t, a, b) = tabbed_root();
+        t.retype(a, Layout::Stacked);
+        assert!(t.move_node(b, Direction::Down));
+        assert_eq!(layout_of(&t, t.root), Layout::SplitV);
+        let group = t.children(t.root)[0];
+        assert_eq!(t.children(t.root), &[group, b]);
+        assert_eq!(t.children(group), &[a]);
+    }
+
+    #[test]
+    fn a_middle_tab_still_swaps_and_the_cross_axis_still_grows_the_root() {
+        let (mut t, a, b) = tabbed_root();
+        let c = t.push_leaf(t.root, leaf("c"));
+        assert!(t.move_node(b, Direction::Right));
+        assert_eq!(t.children(t.root), &[a, c, b], "a middle tab swaps with its neighbor");
+        assert_eq!(layout_of(&t, t.root), Layout::Tabbed);
+    }
+
+    #[test]
+    fn a_group_in_a_perpendicular_split_is_wrapped_where_it_stands() {
+        // x over tabbed[a, b], the group holding 70%.
+        let (mut t, x) = Tree::with_leaf(leaf("x"));
+        let a = t.split(x, Layout::SplitV, leaf("a")).unwrap();
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        t.retype(b, Layout::Tabbed);
+        let group = t.parent(b).unwrap();
+        t.set_weights(t.root, &[0.3, 0.7]);
+
+        assert!(t.move_node(b, Direction::Right));
+        let wrapper = t.children(t.root)[1];
+        assert_eq!(t.children(t.root), &[x, wrapper]);
+        assert_eq!(layout_of(&t, wrapper), Layout::SplitH);
+        assert_eq!(t.children(wrapper), &[group, b]);
+        assert_eq!(t.children(group), &[a]);
+        // The wrap took the group's share, and splits it evenly.
+        let w = root_weights(&t);
+        assert!((w[0] - 0.3).abs() < 1e-5 && (w[1] - 0.7).abs() < 1e-5, "{w:?}");
+        assert_even(&t.container(wrapper).unwrap().weights);
+
+        // And moving back undoes it exactly.
+        assert!(t.move_node(b, Direction::Left));
+        assert_eq!(t.children(t.root), &[x, group]);
+        assert_eq!(t.children(group), &[a, b]);
+        let w = root_weights(&t);
+        assert!((w[0] - 0.3).abs() < 1e-5, "{w:?}");
+        assert_eq!(t.focused, b);
+    }
+
+    #[test]
+    fn a_group_in_a_parallel_split_gets_a_sibling_and_takes_it_back() {
+        // x | tabbed[a, b] | (y over z)
+        let (mut t, x, a, b, group) = group_beside_x();
+        let y = t.push_leaf(t.root, leaf("y"));
+        let z = t.split(y, Layout::SplitV, leaf("z")).unwrap();
+        let yz = t.parent(z).unwrap();
+        assert_even(&root_weights(&t));
+
+        // Out to the right: beside the group, not into the stack beyond it.
+        assert!(t.move_node(b, Direction::Right));
+        assert_eq!(t.children(t.root), &[x, group, b, yz]);
+        assert_eq!(t.children(group), &[a]);
+        assert_even(&root_weights(&t));
+
+        // Back to the left: the nearest tab again, and everything as it was.
+        assert!(t.move_node(b, Direction::Left));
+        assert_eq!(t.children(t.root), &[x, group, yz]);
+        assert_eq!(t.children(group), &[a, b]);
+        assert_even(&root_weights(&t));
+
+        // The first tab leaves to the left the same way, and comes back first.
+        assert!(t.move_node(a, Direction::Left));
+        assert_eq!(t.children(t.root), &[x, a, group, yz]);
+        assert!(t.move_node(a, Direction::Right));
+        assert_eq!(t.children(group), &[a, b]);
+    }
+
+    #[test]
+    fn a_tab_moved_back_into_a_tabbed_root_restores_the_root() {
+        let (mut t, a, b) = tabbed_root();
+        let nodes = t.len();
+        assert!(t.move_node(b, Direction::Right));
+        assert!(t.move_node(b, Direction::Left));
+        assert_eq!(layout_of(&t, t.root), Layout::Tabbed);
+        assert_eq!(t.children(t.root), &[a, b]);
+        assert_eq!(t.len(), nodes, "no wrapper left behind");
+    }
+
+    #[test]
+    fn a_one_tab_group_persists_when_the_other_tab_closes() {
+        let (mut t, _x, a, b, group) = group_beside_x();
+        t.close(b);
+        assert_eq!(t.parent(a), Some(group));
+        assert_eq!(layout_of(&t, group), Layout::Tabbed);
+        assert_eq!(t.children(group), &[a]);
+        // Closing its last pane does remove it.
+        t.close(a);
+        assert!(t.get_node_for_test(group).is_none());
+    }
+
+    #[test]
+    fn moving_the_only_pane_of_a_group_ungroups_it_in_place() {
+        let (mut t, x, a, b, group) = group_beside_x();
+        t.close(b);
+        t.set_weights(t.root, &[0.3, 0.7]);
+        let nodes = t.len();
+
+        // Any direction: the pane takes the group's slot and share, and that is
+        // all that happens on this press.
+        assert!(t.move_node(a, Direction::Up));
+        assert_eq!(t.children(t.root), &[x, a]);
+        assert_eq!(layout_of(&t, t.root), Layout::SplitH);
+        let w = root_weights(&t);
+        assert!((w[0] - 0.3).abs() < 1e-5 && (w[1] - 0.7).abs() < 1e-5, "{w:?}");
+        assert!(t.get_node_for_test(group).is_none());
+        assert_eq!(t.len(), nodes - 1);
+        assert_eq!(t.focused, a);
+
+        // The next press moves it as any pane.
+        assert!(t.move_node(a, Direction::Up));
+        assert_eq!(layout_of(&t, t.root), Layout::SplitV);
+        assert_eq!(t.children(t.root), &[a, x]);
+    }
+
+    #[test]
+    fn the_only_pane_of_a_tabbed_root_ungroups_it_too() {
+        let (mut t, a, b) = tabbed_root();
+        t.close(b);
+        assert_eq!(layout_of(&t, t.root), Layout::Tabbed, "the root group persists");
+        assert!(t.move_node(a, Direction::Left));
+        assert!(!layout_of(&t, t.root).is_group());
+        assert_eq!(t.children(t.root), &[a]);
+    }
+
+    #[test]
+    fn split_wrappers_with_one_child_are_still_pruned() {
+        // x | (a over b): closing b leaves no wrapper around a.
+        let (mut t, x) = Tree::with_leaf(leaf("x"));
+        let a = t.split(x, Layout::SplitH, leaf("a")).unwrap();
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        let wrapper = t.parent(b).unwrap();
+        t.close(b);
+        assert_eq!(t.children(t.root), &[x, a]);
+        assert!(t.get_node_for_test(wrapper).is_none());
+
+        // A one-tab group retyped to a split is a plain wrapper, so it goes too.
+        let (mut t, x, a, b, group) = group_beside_x();
+        t.close(b);
+        assert!(t.retype(a, Layout::SplitV));
+        assert_eq!(t.children(t.root), &[x, a]);
+        assert!(t.get_node_for_test(group).is_none());
+    }
+
+    #[test]
+    fn a_selected_group_moves_as_one() {
+        // tabbed[a, b] | x, the group selected.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let x = t.split(a, Layout::SplitH, leaf("x")).unwrap();
+        let b = t.split(a, Layout::SplitV, leaf("b")).unwrap();
+        t.retype(b, Layout::Tabbed);
+        let group = t.parent(b).unwrap();
+        t.focus(group);
+        assert!(t.move_node(group, Direction::Right));
+        assert_eq!(t.children(t.root), &[x, group]);
+        assert_eq!(t.children(group), &[a, b]);
+        assert_eq!(t.focused, group, "the selection stays on the group");
+
+        // A selected group at the end of a tabbed root steps out of it too.
+        let (mut t, x, a, b, group) = group_beside_x();
+        t.retype(x, Layout::Tabbed);
+        assert_eq!(t.children(t.root), &[x, group]);
+        t.focus(group);
+        assert!(t.move_node(group, Direction::Right));
+        assert_eq!(layout_of(&t, t.root), Layout::SplitH);
+        let rest = t.children(t.root)[0];
+        assert_eq!(t.children(t.root), &[rest, group]);
+        assert_eq!(layout_of(&t, rest), Layout::Tabbed);
+        assert_eq!(t.children(rest), &[x]);
+        assert_eq!(t.children(group), &[a, b]);
+        assert_eq!(t.focused, group);
+    }
+
+    #[test]
+    fn a_selected_container_is_what_splits_retypes_resizes_and_closes() {
+        let (mut t, x, a, b, group) = group_beside_x();
+        t.focus(group);
+
+        // A split puts the new pane beside the whole group.
+        let c = t.split(group, Layout::SplitH, leaf("c")).unwrap();
+        assert_eq!(t.children(t.root), &[x, group, c]);
+        assert_eq!(t.children(group), &[a, b]);
+
+        // Retyping changes the group itself, not its parent.
+        t.focus(group);
+        assert!(t.retype(group, Layout::Stacked));
+        assert_eq!(layout_of(&t, group), Layout::Stacked);
+        assert_eq!(layout_of(&t, t.root), Layout::SplitH);
+
+        // Resizing moves the group's own border.
+        let before = root_weights(&t);
+        assert!(t.resize(group, Direction::Right, 0.1));
+        let after = root_weights(&t);
+        assert!(after[1] > before[1] && after[2] < before[2], "{before:?} -> {after:?}");
+
+        // Closing it closes every pane in it.
+        let removed = t.close(group);
+        let mut windows: Vec<_> = removed.iter().map(|l| l.window.clone()).collect();
+        windows.sort();
+        assert_eq!(windows, vec!["@a", "@b"]);
+        assert_eq!(t.leaves(), vec![x, c]);
+    }
+
+    #[test]
+    fn splitting_or_closing_the_selected_root_covers_the_whole_workspace() {
+        let (mut t, a, b) = tabbed_root();
+        t.focus(t.root);
+        let c = t.split(t.root, Layout::SplitH, leaf("c")).unwrap();
+        assert_eq!(layout_of(&t, t.root), Layout::SplitH);
+        let rest = t.children(t.root)[0];
+        assert_eq!(t.children(t.root), &[rest, c]);
+        assert_eq!(layout_of(&t, rest), Layout::Tabbed);
+        assert_eq!(t.children(rest), &[a, b]);
+        assert_even(&root_weights(&t));
+
+        t.focus(t.root);
+        let removed = t.close(t.root);
+        assert_eq!(removed.len(), 3);
+        assert!(t.is_empty());
+        assert_eq!(t.focused, t.root);
+    }
+
+    #[test]
+    fn a_climbs_to_the_root_and_d_comes_back_down_the_same_way() {
+        let (mut t, _x, a, b, group) = group_beside_x();
+        t.focus(a);
+        assert!(t.focus_parent());
+        assert_eq!(t.focused, group);
+        assert_eq!(t.focused_leaf(), Some(a), "the pane inside is still the one keys reach");
+        assert!(t.focus_parent());
+        assert_eq!(t.focused, t.root);
+        assert!(!t.focus_parent(), "the root is as far as it goes");
+        assert_eq!(t.focused, t.root);
+
+        assert!(t.focus_child());
+        assert_eq!(t.focused, group);
+        assert!(t.focus_child());
+        assert_eq!(t.focused, a);
+        assert!(!t.focus_child(), "a pane has nothing below it");
+
+        // Down follows the pane the selection came up from.
+        t.focus(b);
+        t.focus_parent();
+        t.focus_parent();
+        t.focus_child();
+        t.focus_child();
+        assert_eq!(t.focused, b);
+    }
+
+    #[test]
+    fn focus_moves_from_a_selected_container_and_lands_on_a_pane() {
+        // top over (a | b), with (a | b) selected from a.
+        let (mut t, top) = Tree::with_leaf(leaf("top"));
+        let a = t.split(top, Layout::SplitV, leaf("a")).unwrap();
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let row = t.parent(b).unwrap();
+        t.focus(a);
+        t.focus_parent();
+        assert_eq!(t.focused, row);
+        // From a, right would be b; from the row there is nothing to the right.
+        assert!(!t.focus_dir(Direction::Right));
+        assert_eq!(t.focused, row);
+        assert!(t.focus_dir(Direction::Up));
+        assert_eq!(t.focused, top);
+    }
+
+    #[test]
+    fn a_selected_container_survives_serialization() {
+        // Followers get the tree as JSON, so the selection has to travel too.
+        let (mut t, _x, _a, _b, group) = group_beside_x();
+        t.focus(group);
+        let back: Tree = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert!(!back.is_leaf(back.focused));
+        assert_eq!(back.container(back.focused).unwrap().layout, Layout::Tabbed);
+        assert_eq!(back.children(back.focused).len(), 2);
+    }
+
+    #[test]
+    fn splitting_inside_a_one_tab_group_keeps_the_group() {
+        let (mut t, _x, a, b, group) = group_beside_x();
+        t.close(b);
+        let c = t.split(a, Layout::SplitH, leaf("c")).unwrap();
+        assert_eq!(layout_of(&t, group), Layout::Tabbed);
+        let inner = t.parent(c).unwrap();
+        assert_eq!(t.children(group), &[inner]);
+        assert_eq!(t.children(inner), &[a, c]);
+    }
+
+    #[test]
+    fn something_else_closing_leaves_the_selection_alone() {
+        let (mut t, x, _a, b, group) = group_beside_x();
+        let y = t.push_leaf(t.root, leaf("y"));
+        t.focus(group);
+        t.close(x);
+        assert_eq!(t.focused, group);
+        t.close(b);
+        assert_eq!(t.focused, group);
+        // Left alone under the root, the group is absorbed into it, and the
+        // selection goes with it.
+        t.close(y);
+        assert_eq!(t.focused, t.root);
+        assert_eq!(layout_of(&t, t.root), Layout::Tabbed);
     }
 }

@@ -332,8 +332,10 @@ pub fn reconcile(tree: &mut Tree, live: &[WindowInfo]) -> Reconciled {
         out.appended.push(id);
     }
 
-    if tree.focused_leaf().is_none() {
-        if let Some(first) = tree.leaves().first().copied() {
+    // On a pane, not a container: a fresh tree's focus is its root, and a
+    // selected root would make the first split or close act on everything.
+    if !tree.is_leaf(tree.focused) {
+        if let Some(first) = tree.focused_leaf().or(tree.leaves().first().copied()) {
             tree.focus(first);
         }
     }
@@ -677,6 +679,7 @@ mod tests {
         let r = reconcile(&mut t, &[info("@1", "%1", "only")]);
         assert_eq!(r.appended.len(), 1);
         assert_eq!(t.focused_leaf(), Some(r.appended[0]));
+        assert_eq!(t.focused, r.appended[0], "the pane is selected, not the root around it");
     }
 
     #[test]
