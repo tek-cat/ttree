@@ -446,7 +446,10 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
         (Mode::Normal, View::Sessions, true) => {
             "j/k select  Enter import  h/l fold  Tab workspace  ? help  q quit".to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, View::Snapshots, true) => {
+            "j/k select  Enter restore  x delete  Esc back  ? help  q quit".to_string()
+        }
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter type  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
@@ -505,6 +508,7 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
     let title = match ctx.sidebar.prefs.view {
         View::Workspace => " Workspace ",
         View::Sessions => " Sessions ",
+        View::Snapshots => " Snapshots ",
     };
     let inner_width = rect.width.saturating_sub(1);
     frame.render_widget(
@@ -522,7 +526,7 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
         let marker = match (&row.kind, row.expanded) {
             (RowKind::Container(_), _) | (RowKind::Session(_), true) => "▾ ",
             (RowKind::Session(_), false) => "▸ ",
-            (RowKind::Leaf(_), _) | (RowKind::Window { .. }, _) => "• ",
+            (RowKind::Leaf(_), _) | (RowKind::Window { .. }, _) | (RowKind::Snapshot(_), _) => "• ",
         };
         let tiled = matches!(row.kind, RowKind::Window { tiled: true, .. });
         let indent = "  ".repeat(row.depth as usize);

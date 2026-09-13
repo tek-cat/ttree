@@ -29,6 +29,10 @@ pub const VERSION: u32 = 1;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedLayout {
     pub version: u32,
+    /// A snapshot's name as the user typed it; the file name is a sanitized
+    /// form of it. Empty for the automatic layout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub session: String,
     /// How the left pane was left: shown or hidden, how wide, which view.
     /// Optional in the file, so a layout saved before the sidebar existed
@@ -76,7 +80,9 @@ pub struct SavedChild {
     pub node: SavedNode,
 }
 
-/// Where the layout for a given tiling session lives.
+/// Where the layout for a given tiling session lives: the arrangement of its
+/// panes, kept up to date automatically so quitting and starting again
+/// reattaches to everything still running. It never starts anything.
 pub fn layout_path(session: &str, socket_slug: &str) -> Option<PathBuf> {
     let dir = ttree_core::config::config_dir()?;
     let name = if socket_slug == "default" {
@@ -87,32 +93,105 @@ pub fn layout_path(session: &str, socket_slug: &str) -> Option<PathBuf> {
     Some(dir.join(name))
 }
 
+/// Where named snapshots live. Shared by every workspace, so a snapshot saved
+/// in one session can be restored into another.
+pub fn snapshot_dir() -> Option<PathBuf> {
+    Some(ttree_core::config::config_dir()?.join("snapshots"))
+}
+
+/// The file a snapshot of this name is saved in.
+pub fn snapshot_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.toml", sanitize(name.trim())))
+}
+
+/// A saved snapshot, as the restore list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotInfo {
+    pub name: String,
+    pub panes: usize,
+    pub saved: std::time::SystemTime,
+}
+
+/// Every readable snapshot in `dir`, newest first. Files that do not parse
+/// are left out rather than failing the list.
+pub fn list_snapshots(dir: &Path) -> Vec<SnapshotInfo> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<SnapshotInfo> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+        .filter_map(|e| {
+            let path = e.path();
+            let saved = e.metadata().and_then(|m| m.modified()).ok()?;
+            let layout = load(&path).ok().flatten()?;
+            let name = if layout.name.is_empty() {
+                path.file_stem()?.to_string_lossy().into_owned()
+            } else {
+                layout.name.clone()
+            };
+            Some(SnapshotInfo { name, panes: count_leaves(&layout.root), saved })
+        })
+        .collect();
+    out.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Remove a saved snapshot.
+pub fn delete_snapshot(dir: &Path, name: &str) -> Result<()> {
+    let path = snapshot_file(dir, name);
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+}
+
+fn count_leaves(node: &SavedNode) -> usize {
+    match node {
+        SavedNode::Leaf { .. } => 1,
+        SavedNode::Split { children, .. } => children.iter().map(|c| count_leaves(&c.node)).sum(),
+    }
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect()
 }
 
-/// Flatten a live tree into its saved form.
+/// Flatten a live tree into the automatic layout: the arrangement and each
+/// pane's key, but not where panes were or what ran in them.
 pub fn to_saved(tree: &Tree, session: &str, sidebar: sidebar::Prefs) -> SavedLayout {
+    flatten(tree, "", session, sidebar, false)
+}
+
+/// Flatten a live tree into a named snapshot, with each pane's directory and
+/// program as last captured.
+pub fn to_snapshot(tree: &Tree, name: &str, session: &str, sidebar: sidebar::Prefs) -> SavedLayout {
+    flatten(tree, name, session, sidebar, true)
+}
+
+fn flatten(
+    tree: &Tree,
+    name: &str,
+    session: &str,
+    sidebar: sidebar::Prefs,
+    programs: bool,
+) -> SavedLayout {
     let focused = tree.focused_leaf();
     SavedLayout {
         version: VERSION,
+        name: name.to_string(),
         session: session.to_string(),
         sidebar,
-        root: save_node(tree, tree.root, focused),
+        root: save_node(tree, tree.root, focused, programs),
     }
 }
 
-fn save_node(tree: &Tree, id: NodeId, focused: Option<NodeId>) -> SavedNode {
+fn save_node(tree: &Tree, id: NodeId, focused: Option<NodeId>, programs: bool) -> SavedNode {
     if let Some(leaf) = tree.leaf(id) {
         return SavedNode::Leaf {
             window: leaf.window.clone(),
             title: leaf.title.clone(),
             command: leaf.command.clone(),
             focused: Some(id) == focused,
-            cwd: leaf.cwd.clone(),
-            argv: leaf.argv.clone(),
+            cwd: leaf.cwd.clone().filter(|_| programs),
+            argv: leaf.argv.clone().filter(|_| programs),
             key: leaf.key.clone(),
         };
     }
@@ -123,7 +202,7 @@ fn save_node(tree: &Tree, id: NodeId, focused: Option<NodeId>) -> SavedNode {
         .zip(container.weights.iter())
         .map(|(child, weight)| SavedChild {
             weight: *weight,
-            node: save_node(tree, *child, focused),
+            node: save_node(tree, *child, focused, programs),
         })
         .collect();
     SavedNode::Split { layout: container.layout, children }
@@ -357,7 +436,7 @@ mod tests {
         leaf.argv = Some(vec!["claude".into(), "--continue".into()]);
         leaf.key = "0123456789abcdef".into();
         let tree = tree;
-        let saved = to_saved(&tree, "ttree-tile", sidebar::Prefs::default());
+        let saved = to_snapshot(&tree, "work", "ttree-tile", sidebar::Prefs::default());
         let text = toml::to_string_pretty(&saved).unwrap();
         let back: SavedLayout = toml::from_str(&text).unwrap();
         assert_eq!(back, saved);
@@ -389,6 +468,44 @@ mod tests {
         assert_eq!(b.cwd.as_deref(), Some("/home/u/project"));
         assert_eq!(b.argv.as_deref(), Some(&["claude".to_string(), "--continue".into()][..]));
         assert_eq!(b.key, "0123456789abcdef");
+    }
+
+    #[test]
+    fn the_automatic_layout_keeps_keys_but_not_programs_or_directories() {
+        let mut tree = sample_tree();
+        let middle = tree.leaves()[1];
+        let leaf = tree.leaf_mut(middle).unwrap();
+        leaf.cwd = Some("/home/u/project".into());
+        leaf.argv = Some(vec!["claude".into()]);
+        leaf.key = "0123456789abcdef".into();
+        let prefs = sidebar::Prefs::default();
+        let text = toml::to_string_pretty(&to_saved(&tree, "s", prefs)).unwrap();
+        assert!(!text.contains("claude") && !text.contains("/home/u/project"), "{text}");
+        assert!(text.contains("0123456789abcdef"), "{text}");
+        let snap = toml::to_string_pretty(&to_snapshot(&tree, "n", "s", prefs)).unwrap();
+        assert!(snap.contains("claude") && snap.contains("name = \"n\""), "{snap}");
+    }
+
+    #[test]
+    fn snapshots_are_listed_newest_first_by_name_and_can_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("ttree-snaps-{}", crate::restore::new_key()));
+        let prefs = sidebar::Prefs::default();
+        let tree = sample_tree();
+        save(&snapshot_file(&dir, "my work"), &to_snapshot(&tree, "my work", "s", prefs)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (single, _) = Tree::with_leaf(Leaf::new("@9", "%9"));
+        save(&snapshot_file(&dir, "later"), &to_snapshot(&single, "later", "s", prefs)).unwrap();
+        std::fs::write(dir.join("broken.toml"), "not a layout").unwrap();
+
+        let list = list_snapshots(&dir);
+        let names: Vec<(&str, usize)> = list.iter().map(|s| (s.name.as_str(), s.panes)).collect();
+        assert_eq!(names, vec![("later", 1), ("my work", 3)]);
+        assert!(snapshot_file(&dir, "my work").ends_with("my-work.toml"));
+
+        delete_snapshot(&dir, "my work").unwrap();
+        assert_eq!(list_snapshots(&dir).len(), 1);
+        assert!(list_snapshots(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

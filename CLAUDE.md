@@ -164,14 +164,21 @@ directly by tests.
   window, and the `%window-renamed` notification keeps the leaf title in step.
   A ttree-tile-only label would be overwritten the next time tmux auto-renamed
   the window. An empty name sets `automatic-rename on` again.
-- **Restoring runs rules, never the layout file.** Each leaf records its
-  directory (`#{pane_current_path}`), its foreground argv (from `/proc`, via
-  the pane pid's `tpgid`) and a stable key. `restore.rs` turns an argv into a
-  command only through a user rule in `tile.toml`, run as `sh -c` argv so the
-  user's shell syntax never matters; a layout file alone can start nothing.
-  Capture is event-driven (window rename, a due save, exit), never polled. The
-  layout file is written `0600` because command lines can carry secrets, and
+- **Reattaching is automatic, restoring is manual.** The layout file
+  (`tile-layout-*.toml`) is saved automatically and holds only the
+  arrangement and each pane's key, so quitting and starting again reattaches
+  to what is still running; a pane whose window is gone is dropped, never
+  respawned. A named snapshot (`snapshots/<name>.toml`, shared by every
+  workspace) is written only by `S` and read only when one is picked from the
+  `R` list: it adds each pane's directory (`#{pane_current_path}`) and
+  foreground argv (from `/proc`, via the pane pid's `tpgid`), captured at that
+  moment rather than polled. `restore.rs` turns an argv into a command only
+  through a user rule in `tile.toml`, run as `sh -c 'set -m; ...'` argv so the
+  user's shell syntax never matters. Both files are written `0600`, and
   `tile.toml` is refused if group- or world-writable.
+- **Window ids are not identities.** tmux numbers windows from `@0` again
+  after its server restarts, so each window carries its pane's key in the
+  `@ttree_tile_key` user option and a saved pane is matched on id and key.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.

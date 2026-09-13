@@ -265,6 +265,7 @@ impl Workspace for ClientWs {
 enum PromptFor {
     Import,
     Rename(NodeId),
+    Snapshot,
 }
 
 struct UiState {
@@ -294,6 +295,9 @@ struct UiState {
     server_fetched: Option<Instant>,
     /// The sessions view's cursor, kept by row id so a refresh cannot move it.
     browse: Option<String>,
+    /// The snapshots view's list, read from disk when it is opened.
+    snapshots: Vec<crate::persist::SnapshotInfo>,
+    snapshot_dir: Option<std::path::PathBuf>,
     collapsed: HashSet<String>,
     sidebar_offset: usize,
     dragging_divider: bool,
@@ -345,6 +349,8 @@ impl UiState {
             server_stale: true,
             server_fetched: None,
             browse: None,
+            snapshots: Vec::new(),
+            snapshot_dir: crate::persist::snapshot_dir(),
             collapsed: HashSet::new(),
             sidebar_offset: 0,
             dragging_divider: false,
@@ -366,6 +372,20 @@ impl UiState {
 
     fn sessions_view(&self) -> bool {
         self.sidebar.visible && self.sidebar.view == View::Sessions && self.areas.sidebar.is_some()
+    }
+
+    fn snapshots_view(&self) -> bool {
+        self.sidebar.visible && self.sidebar.view == View::Snapshots && self.areas.sidebar.is_some()
+    }
+
+    /// Read the saved snapshots again, keeping the cursor where it was if that
+    /// snapshot still exists and otherwise putting it on the newest.
+    fn reload_snapshots(&mut self) {
+        self.snapshots =
+            self.snapshot_dir.as_deref().map(crate::persist::list_snapshots).unwrap_or_default();
+        let rows = sidebar::snapshot_rows(&self.snapshots, std::time::SystemTime::now());
+        let kept = self.browse.as_deref().filter(|id| rows.iter().any(|r| r.id() == *id));
+        self.browse = kept.map(str::to_string).or_else(|| rows.first().map(|r| r.id()));
     }
 
     /// Whether the server tree should be fetched now.
@@ -391,6 +411,7 @@ fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
                 .collect();
             sidebar::session_rows(&ui.server, ws.session(), &tiled, &ui.collapsed)
         }
+        View::Snapshots => sidebar::snapshot_rows(&ui.snapshots, std::time::SystemTime::now()),
     }
 }
 
@@ -398,7 +419,7 @@ fn sidebar_rows(ws: &dyn Workspace, ui: &UiState) -> Vec<sidebar::Row> {
 fn sidebar_selected(ws: &dyn Workspace, ui: &UiState, rows: &[sidebar::Row]) -> Option<usize> {
     match ui.sidebar.view {
         View::Workspace => sidebar::workspace_selected(ws.tree(), rows),
-        View::Sessions => {
+        View::Sessions | View::Snapshots => {
             let id = ui.browse.as_deref()?;
             rows.iter().position(|r| r.id() == id)
         }
@@ -436,6 +457,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     ui.fx.closed(rect);
                 }
             }
+            if let Action::DeleteSnapshot(name) = &action {
+                // The list shows it gone now; the file goes when the request lands.
+                ui.snapshots.retain(|s| &s.name != name);
+                ui.browse = None;
+                let rows = sidebar::snapshot_rows(&ui.snapshots, std::time::SystemTime::now());
+                ui.browse = rows.first().map(|r| r.id());
+            }
             ws.request(action);
         }
         return;
@@ -457,6 +485,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     // An empty name is a real answer: it hands naming back
                     // to tmux.
                     PromptFor::Rename(node) => ws.request(Action::Rename { node, name: value }),
+                    // An empty name saves under the session's name.
+                    PromptFor::Snapshot => ws.request(Action::SaveSnapshot(value)),
                 }
             }
             KeyCode::Backspace => {
@@ -483,7 +513,18 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
 
     // The sessions view is for browsing, so in normal mode its movement keys
     // move its cursor rather than pane focus.
-    if ui.mode == Mode::Normal && ui.sessions_view() {
+    if ui.mode == Mode::Normal && ui.snapshots_view() && key.code == KeyCode::Char('x') {
+        let rows = sidebar_rows(ws, ui);
+        let selected = ui.browse.as_deref().and_then(|id| rows.iter().find(|r| r.id() == id));
+        if let Some(RowKind::Snapshot(name)) = selected.map(|r| r.kind.clone()) {
+            ui.confirm = Some((
+                format!("Delete snapshot {name}? Running panes are not touched."),
+                Action::DeleteSnapshot(name),
+            ));
+        }
+        return;
+    }
+    if ui.mode == Mode::Normal && (ui.sessions_view() || ui.snapshots_view()) {
         let rows = sidebar_rows(ws, ui);
         match crate::keymap::resolve_browse(&key) {
             crate::keymap::Browse::Other => {}
@@ -539,6 +580,20 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 Action::CloseNode(id),
             ));
         }
+        Command::PromptSnapshot => {
+            ui.prompt_for = PromptFor::Snapshot;
+            ui.prompt = Some(Prompt {
+                title: "Save snapshot".into(),
+                input: ws.session().to_string(),
+                hint: "name it; saving under an existing name replaces that snapshot".into(),
+            })
+        }
+        Command::BrowseSnapshots => {
+            ui.sidebar.visible = true;
+            ui.sidebar.view = View::Snapshots;
+            ui.browse = None;
+            ui.reload_snapshots();
+        }
         Command::EnterInteractive => {
             if ws.tree().focused_leaf().is_some() {
                 ui.mode = Mode::Interactive;
@@ -577,7 +632,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             ui.sidebar.visible = true;
             ui.sidebar.view = match ui.sidebar.view {
                 View::Workspace => View::Sessions,
-                View::Sessions => View::Workspace,
+                View::Sessions | View::Snapshots => View::Workspace,
             };
             if ui.sidebar.view == View::Sessions {
                 ui.server_stale = true;
@@ -597,6 +652,26 @@ fn on_browse(
 ) {
     use crate::keymap::Browse;
     let selected = ui.browse.as_deref().and_then(|id| rows.iter().find(|r| r.id() == id)).cloned();
+    if ui.sidebar.view == View::Snapshots {
+        match browse {
+            Browse::Down => ui.browse = sidebar::step(rows, ui.browse.as_deref(), 1),
+            Browse::Up => ui.browse = sidebar::step(rows, ui.browse.as_deref(), -1),
+            Browse::Import => {
+                if let Some(RowKind::Snapshot(name)) = selected.map(|r| r.kind) {
+                    ui.confirm = Some((
+                        format!(
+                            "Restore snapshot {name}? Panes that are gone come back, and your \
+                             restore rules may start programs in them."
+                        ),
+                        Action::RestoreSnapshot(name),
+                    ));
+                }
+            }
+            Browse::Back => ui.sidebar.view = View::Workspace,
+            _ => {}
+        }
+        return;
+    }
     match browse {
         Browse::Down => ui.browse = sidebar::step(rows, ui.browse.as_deref(), 1),
         Browse::Up => ui.browse = sidebar::step(rows, ui.browse.as_deref(), -1),
@@ -836,13 +911,13 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
                         ui.collapsed.insert(id.clone());
                     }
                 }
-                RowKind::Window { .. } => ui.browse = Some(row.id()),
+                RowKind::Window { .. } | RowKind::Snapshot(_) => ui.browse = Some(row.id()),
             }
         }
-        MouseEventKind::ScrollDown if ui.sidebar.view == View::Sessions => {
+        MouseEventKind::ScrollDown if ui.sidebar.view != View::Workspace => {
             ui.browse = sidebar::step(&rows, ui.browse.as_deref(), 1);
         }
-        MouseEventKind::ScrollUp if ui.sidebar.view == View::Sessions => {
+        MouseEventKind::ScrollUp if ui.sidebar.view != View::Workspace => {
             ui.browse = sidebar::step(&rows, ui.browse.as_deref(), -1);
         }
         _ => {}
@@ -1261,7 +1336,6 @@ async fn run_server(
             last_snapshot = Instant::now();
         }
 
-        ws.engine.capture_if_saving(Duration::from_millis(750)).await;
         ws.engine.save_layout_if_needed(Duration::from_millis(750));
         ui.fx.expire_frozen(Duration::from_secs(2));
 
@@ -1285,8 +1359,6 @@ async fn run_server(
     }
 
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
-    // One last look at what every pane is running, for the saved layout.
-    ws.engine.capture_all().await;
     ws.engine.shutdown();
     drop(guard);
     if let Some(why) = &ws.engine.ended {
@@ -2022,6 +2094,84 @@ mod tests {
                 Action::InputTo { node: b, bytes: b"\r".to_vec() },
             ]
         );
+    }
+
+    fn shift(ws: &mut TestWs, ui: &mut UiState, c: char) {
+        on_key(ws, ui, KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn capital_s_asks_for_a_name_and_saves_under_it() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        shift(&mut ws, &mut ui, 'S');
+        assert!(ws.asked.is_empty(), "nothing is saved before it has a name");
+        let prompt = ui.prompt.as_ref().expect("a name prompt");
+        assert_eq!(prompt.input, Workspace::session(&ws), "it starts from the session's name");
+        for _ in 0..prompt.input.len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        for c in "deep work".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::SaveSnapshot("deep work".into())]);
+    }
+
+    /// A snapshots directory of its own, with two saved snapshots.
+    fn with_snapshots(ui: &mut UiState, tree: &crate::tree::Tree) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ttree-app-snaps-{}", crate::restore::new_key()));
+        let prefs = sidebar::Prefs::default();
+        for name in ["older", "newer"] {
+            let snap = crate::persist::to_snapshot(tree, name, "s", prefs);
+            crate::persist::save(&crate::persist::snapshot_file(&dir, name), &snap).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        ui.snapshot_dir = Some(dir.clone());
+        dir
+    }
+
+    #[test]
+    fn capital_r_lists_snapshots_to_pick_one_and_restoring_asks() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        let dir = with_snapshots(&mut ui, &ws.tree);
+        shift(&mut ws, &mut ui, 'R');
+        assert_eq!(ui.sidebar.view, View::Snapshots);
+        let rows = sidebar_rows(&ws, &ui);
+        let names: Vec<&str> = rows.iter().map(|r| r.label.split("  ").next().unwrap()).collect();
+        assert_eq!(names, vec!["newer", "older"], "newest first");
+        assert_eq!(sidebar_selected(&ws, &ui, &rows), Some(0));
+
+        // j moves; Enter asks; only y restores, and nothing else happened on the way.
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert!(ws.asked.is_empty(), "restoring starts programs, so it has to ask first");
+        let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
+        assert!(question.contains("older"), "{question}");
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::RestoreSnapshot("older".into())]);
+
+        // Esc goes back to the workspace.
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert_eq!(ui.sidebar.view, View::Workspace);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn x_in_the_snapshots_view_deletes_a_snapshot_not_a_pane() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        let dir = with_snapshots(&mut ui, &ws.tree);
+        shift(&mut ws, &mut ui, 'R');
+        press(&mut ws, &mut ui, KeyCode::Char('x'));
+        let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
+        assert!(question.contains("newer") && question.contains("snapshot"), "{question}");
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        assert_eq!(ws.asked, vec![Action::DeleteSnapshot("newer".into())]);
+        // Gone from the list at once, with the cursor on what is left.
+        let rows = sidebar_rows(&ws, &ui);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(sidebar_selected(&ws, &ui, &rows), Some(0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1378,3 +1378,29 @@ fn shift_enter_reaches_a_pane_as_a_newline() {
     );
     tile.quit();
 }
+
+#[test]
+fn a_named_snapshot_is_saved_with_s_and_listed_with_r() {
+    let (_tmux, mut tile) = two_panes("snapshots");
+    tile.send(b"S");
+    assert!(tile.wait_for("Save snapshot", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(&[0x7f; 40]);
+    tile.send(b"e2e-snap\r");
+    assert!(
+        tile.wait_for("saved snapshot e2e-snap", Duration::from_secs(10)),
+        "{}",
+        tile.contents()
+    );
+
+    tile.send(b"R");
+    assert!(
+        tile.wait_until(Duration::from_secs(10), |s| s.contains(" Snapshots")
+            && s.contains("e2e-snap")),
+        "{}",
+        tile.contents()
+    );
+    assert!(tile.contents().contains("2 panes"), "{}", tile.contents());
+    tile.send(b"\x1b");
+    assert!(tile.wait_for(" Workspace", Duration::from_secs(10)), "{}", tile.contents());
+    tile.quit();
+}

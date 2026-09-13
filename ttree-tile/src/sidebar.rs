@@ -9,6 +9,8 @@
 //! - **Sessions**: every session and window on the tmux server, with the ones
 //!   already tiled marked. This view is for finding something to pull in, so it
 //!   has its own cursor and `Enter` imports the window under it.
+//! - **Snapshots**: the saved snapshots, newest first, opened with `R`. Its
+//!   cursor picks one, `Enter` restores it and `x` deletes it.
 //!
 //! Rows are built by pure functions from the tree and from one parsed tmux
 //! query, so everything here is unit tested without a terminal.
@@ -35,6 +37,7 @@ pub enum View {
     #[default]
     Workspace,
     Sessions,
+    Snapshots,
 }
 
 /// What persists about the sidebar, in the layout file beside the tree.
@@ -95,6 +98,7 @@ pub enum RowKind {
     Leaf(NodeId),
     Session(String),
     Window { id: String, tiled: bool },
+    Snapshot(String),
 }
 
 /// One line of the sidebar, ready to draw.
@@ -117,6 +121,7 @@ impl Row {
             RowKind::Container(n) | RowKind::Leaf(n) => format!("{n:?}"),
             RowKind::Session(id) => id.clone(),
             RowKind::Window { id, .. } => id.clone(),
+            RowKind::Snapshot(name) => format!("snapshot:{name}"),
         }
     }
 }
@@ -263,6 +268,38 @@ pub fn session_rows(
         }
     }
     rows
+}
+
+/// The snapshots view: one row per snapshot, newest first, with how many panes
+/// it holds and how long ago it was saved.
+pub fn snapshot_rows(
+    snapshots: &[crate::persist::SnapshotInfo],
+    now: std::time::SystemTime,
+) -> Vec<Row> {
+    snapshots
+        .iter()
+        .map(|s| {
+            let panes =
+                if s.panes == 1 { "1 pane".to_string() } else { format!("{} panes", s.panes) };
+            Row {
+                depth: 0,
+                label: format!("{}  {panes}, {}", s.name, ago(s.saved, now)),
+                kind: RowKind::Snapshot(s.name.clone()),
+                expanded: false,
+                dim: false,
+            }
+        })
+        .collect()
+}
+
+fn ago(then: std::time::SystemTime, now: std::time::SystemTime) -> String {
+    let secs = now.duration_since(then).map(|d| d.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
 }
 
 /// Move a cursor kept by id through a list of rows, clamped at both ends.
@@ -416,6 +453,27 @@ mod tests {
         // A selection whose row vanished lands somewhere real.
         assert_eq!(step(&rows, Some("@99"), 1).unwrap(), "$0");
         assert_eq!(step(&[], Some("@1"), 1), None);
+    }
+
+    #[test]
+    fn the_snapshots_view_lists_names_sizes_and_ages() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let snaps = vec![
+            crate::persist::SnapshotInfo { name: "work".into(), panes: 4, saved: now },
+            crate::persist::SnapshotInfo {
+                name: "old".into(),
+                panes: 1,
+                saved: now - Duration::from_secs(3 * 86_400),
+            },
+        ];
+        let rows = snapshot_rows(&snaps, now);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["work  4 panes, just now", "old  1 pane, 3d ago"]);
+        assert_eq!(rows[0].kind, RowKind::Snapshot("work".into()));
+        assert_eq!(step(&rows, Some(&rows[0].id()), 1).unwrap(), rows[1].id());
+        assert_eq!(ago(now - Duration::from_secs(120), now), "2m ago");
+        assert_eq!(ago(now - Duration::from_secs(7200), now), "2h ago");
     }
 
     #[test]

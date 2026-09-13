@@ -30,6 +30,24 @@ pub fn foreground_argv(pane_pid: u32) -> Option<Vec<String>> {
     }
 }
 
+/// Whether a pane's shell is sitting at its prompt: nothing else holds the
+/// terminal's foreground.
+pub fn is_idle(pane_pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        pane_pid != 0
+            && std::fs::read_to_string(format!("/proc/{pane_pid}/stat"))
+                .ok()
+                .and_then(|stat| tpgid(&stat))
+                == Some(pane_pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pane_pid;
+        false
+    }
+}
+
 /// The terminal's foreground process group, from a `/proc/<pid>/stat` line.
 ///
 /// The command name is in parentheses and may itself contain spaces or
@@ -78,5 +96,6 @@ mod tests {
     #[test]
     fn no_pane_process_means_nothing_to_report() {
         assert_eq!(foreground_argv(0), None);
+        assert!(!is_idle(0));
     }
 }

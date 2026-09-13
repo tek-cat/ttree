@@ -68,16 +68,22 @@ ttree-tile --import @4            # pull an existing window in, still running
   drag a pane by its frame (or with `Alt` held) to re-parent it, with a preview
   of where it will land. A plain drag inside a pane still belongs to the program
   running there.
-- The layout and the sidebar's state are saved to
-  `~/.config/ttree/tile-layout-<session>.toml` and reconciled on start: windows
-  still alive are adopted, missing ones respawned, and anything someone else
-  added to the session is picked up.
-- **Bringing panes back after tmux itself exits** (a reboot, say). The layout
-  records each pane's directory and foreground program, and a respawned pane
-  starts in its old directory. What it runs is up to rules you write in
-  `~/.config/ttree/tile.toml`; without a matching rule it is a shell, so
-  nothing from the layout file (a `git push`, an `rm`) ever runs again by
-  itself:
+- The arrangement and the sidebar's state are saved automatically to
+  `~/.config/ttree/tile-layout-<session>.toml`, so quitting and starting again
+  reattaches to every window still running, and anything someone else added
+  to the session is picked up. Nothing is started by it: a pane whose window is
+  gone is dropped.
+- **Snapshots bring panes back after tmux itself exits** (a reboot, say), and
+  only when you ask. `S` in normal mode asks for a name and saves a snapshot
+  under it: the arrangement plus each pane's directory and foreground program.
+  `R` lists your snapshots in the sidebar, newest first; `j`/`k` choose,
+  `Enter` restores the one under the cursor (after asking), `x` deletes it, and
+  `Esc` goes back. Restoring puts running windows back in their saved places
+  and starts panes whose windows are gone again in their old directories.
+  Snapshots live in `~/.config/ttree/snapshots/`, so one saved in any workspace
+  can be restored into another. What a restored pane runs is up to rules you write in
+  `~/.config/ttree/tile.toml`; without a matching rule it is a shell, so a
+  saved `git push` or `rm` never runs again by itself:
 
   ```toml
   [[restore]]
@@ -91,7 +97,7 @@ ttree-tile --import @4            # pull an existing window in, still running
 
   Every pane ttree-tile starts has `TTREE_TILE_PANE` set to a stable id, so a
   rule can pass it to a script that finds exactly which session to resume. The
-  rules file is ignored if other users can write to it, and the layout file is
+  rules file is ignored if other users can write to it, and snapshots are
   written readable by you only, since command lines can hold secrets.
 - Start it a second time in another terminal and it follows the first, rendering
   the same tree at its own size rather than fighting over window sizes.

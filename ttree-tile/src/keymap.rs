@@ -63,6 +63,10 @@ pub enum Command {
     PromptImport,
     /// Ask for a new name for the focused pane's tmux window.
     PromptRename,
+    /// Ask for a name and save a snapshot under it.
+    PromptSnapshot,
+    /// Show the saved snapshots in the sidebar to pick one to restore.
+    BrowseSnapshots,
     ToggleSidebar,
     NarrowSidebar,
     WidenSidebar,
@@ -172,6 +176,8 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('u') => Command::Do(Action::Unpack),
         KeyCode::Char('r') => Command::EnterResize,
         KeyCode::Char('i') => Command::PromptImport,
+        KeyCode::Char('S') => Command::PromptSnapshot,
+        KeyCode::Char('R') => Command::BrowseSnapshots,
         // tmux's own rename-window binding.
         KeyCode::Char(',') => Command::PromptRename,
         KeyCode::Char('t') => Command::ToggleSidebar,
@@ -258,6 +264,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("x", "close the pane (asks first)"),
     ("u", "unpack a window's tmux panes into tiles, keeping the layout"),
     ("i", "import a window from elsewhere on this tmux server"),
+    ("S / R", "save a named snapshot / list snapshots to restore one"),
     (",", "rename the pane (its tmux window; empty restores automatic naming)"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
     ("< / >", "narrow / widen the sidebar"),
@@ -271,6 +278,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("", ""),
     ("Sidebar, sessions view", ""),
     ("j/k  h/l  Enter", "move / collapse, expand / import the window"),
+    ("", ""),
+    ("Sidebar, snapshots view (R)", ""),
+    ("j/k  Enter  x  Esc", "move / restore it (asks) / delete it (asks) / back"),
     ("", ""),
     ("Mouse", ""),
     ("click", "focus a pane, pick a tab or a sidebar row"),
@@ -322,6 +332,10 @@ mod tests {
         assert_eq!(resolve(Mode::Normal, &plain('u')), Command::Do(Action::Unpack));
         assert_eq!(resolve(Mode::Normal, &plain('t')), Command::ToggleSidebar);
         assert_eq!(resolve(Mode::Normal, &plain('<')), Command::NarrowSidebar);
+        assert_eq!(resolve(Mode::Normal, &plain('S')), Command::PromptSnapshot);
+        assert_eq!(resolve(Mode::Normal, &plain('R')), Command::BrowseSnapshots);
+        // Lower case keeps its own meaning.
+        assert_eq!(resolve(Mode::Normal, &plain('r')), Command::EnterResize);
         assert_eq!(resolve(Mode::Normal, &plain('>')), Command::WidenSidebar);
         // Some terminals report these with Shift held; they still count.
         assert_eq!(resolve(Mode::Normal, &key('>', KeyModifiers::SHIFT)), Command::WidenSidebar);

@@ -72,6 +72,14 @@ pub enum Action {
     },
     /// Pull an existing window from elsewhere on the same tmux server in.
     Import(String),
+    /// Record the arrangement plus every pane's directory and program, under
+    /// this name (the session's name when empty).
+    SaveSnapshot(String),
+    /// Bring back the named snapshot: live windows return to their saved
+    /// places and panes that are gone are respawned, through restore rules.
+    RestoreSnapshot(String),
+    /// Remove a saved snapshot.
+    DeleteSnapshot(String),
     /// Name a pane by renaming its tmux window. An empty name hands naming
     /// back to tmux, which then follows the running command again.
     Rename {
@@ -173,6 +181,13 @@ pub struct Engine {
     pub ended: Option<String>,
     /// What respawned panes' programs come back as; see [`crate::restore`].
     rules: Vec<crate::restore::Rule>,
+    /// The window of the shell that exists only because the workspace had to
+    /// hold something: tmux's first window of a session created just now, or
+    /// the shell an empty workspace starts with. Restoring a snapshot replaces
+    /// it if nothing has been run in it.
+    starter: Option<String>,
+    /// Where named snapshots are kept.
+    snapshot_dir: Option<std::path::PathBuf>,
 }
 
 impl Engine {
@@ -192,23 +207,17 @@ impl Engine {
         forward_notifications(notes, notifications.clone());
 
         let layout_file = persist::layout_path(session_name, &socket.slug());
+        let snapshot_dir = persist::snapshot_dir();
         let saved = if restore {
             layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
         } else {
             None
         };
 
-        let listed = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
-        // tmux cannot create a session without a window, so a session it made
-        // just now holds a placeholder shell. With a saved layout to bring back,
-        // that shell is not part of it; it goes once the panes are respawned.
-        let placeholders: Vec<String> = if session.created && saved.is_some() {
-            listed.iter().map(|w| w.window.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let live: Vec<tmux_tile::WindowInfo> =
-            listed.into_iter().filter(|w| !placeholders.contains(&w.window)).collect();
+        let live = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
+        // tmux cannot create a session without a window, so a session made just
+        // now holds a shell nobody asked for yet.
+        let starter = if session.created { live.first().map(|w| w.window.clone()) } else { None };
         let mut tree = match &saved {
             Some(s) => persist::from_saved(s),
             None => Tree::new(Layout::SplitH),
@@ -242,34 +251,25 @@ impl Engine {
             closed: Vec::new(),
             ended: None,
             rules,
+            starter,
+            snapshot_dir,
         };
         if let Some(e) = rules_error {
             engine.note(format!("restore rules ignored: {e}"));
         }
 
-        // Adopt what is alive, then bring back what is not.
+        // Reattach to what is still running. A pane whose window is gone is not
+        // brought back by itself: starting programs happens only when the user
+        // restores a snapshot.
         for info in &live {
             if let Some(id) = engine.tree.leaf_by_window(&info.window) {
                 engine.adopt(id, info);
-                engine.capture(id, info);
+                engine.ensure_key(id, info);
             }
         }
+        let gone = plan.respawn.len();
         for id in plan.respawn {
-            if let Err(e) = engine.respawn(id).await {
-                engine.note(format!("could not respawn a pane: {e}"));
-            }
-        }
-        let respawned = engine
-            .tree
-            .leaves()
-            .iter()
-            .any(|id| engine.tree.leaf(*id).is_some_and(|l| !l.window.is_empty()));
-        if respawned {
-            if let Some(ctl) = engine.ctl.as_ref() {
-                for window in &placeholders {
-                    let _ = ctl.command(tmux_tile::kill_window_cmd(window)).await;
-                }
-            }
+            engine.tree.close(id);
         }
         // An empty workspace (no saved layout, nothing running) starts with one
         // shell, because a tiling manager with nothing in it cannot be used.
@@ -281,10 +281,15 @@ impl Engine {
                 engine.tree.focus(first);
             }
         }
-        if engine.session.created {
+        let snapshot =
+            engine.snapshot_dir.as_deref().is_some_and(|d| !persist::list_snapshots(d).is_empty());
+        if gone > 0 {
+            let hint = if snapshot { "; press R to pick a snapshot to restore" } else { "" };
+            engine.note(format!("{gone} panes from last time are gone{hint}"));
+        } else if engine.session.created {
             engine.note(format!("created tmux session {session_name}"));
         } else if saved.is_some() {
-            engine.note(format!("restored {} panes", engine.tree.leaves().len()));
+            engine.note(format!("reattached {} panes", engine.tree.leaves().len()));
         }
         Ok(engine)
     }
@@ -316,6 +321,7 @@ impl Engine {
         let key = crate::restore::new_key();
         let (window, pane) = self.new_window(&[], None, &key).await?;
         self.tag_window(&window, &key);
+        self.starter = Some(window.clone());
         let root = self.tree.root;
         let mut leaf = Leaf::new(window, pane.clone());
         leaf.key = key;
@@ -421,6 +427,16 @@ impl Engine {
                 }
             }
             Action::CloseNode(id) => self.close_node(id),
+            Action::SaveSnapshot(name) => self.save_snapshot(&name).await,
+            Action::RestoreSnapshot(name) => self.restore_snapshot(&name).await?,
+            Action::DeleteSnapshot(name) => {
+                if let Some(dir) = self.snapshot_dir.clone() {
+                    match persist::delete_snapshot(&dir, &name) {
+                        Ok(()) => self.note(format!("deleted snapshot {name}")),
+                        Err(e) => self.note(format!("could not delete snapshot {name}: {e}")),
+                    }
+                }
+            }
             Action::Resize { dir, step } => {
                 if let Some(focused) = self.tree.focused_leaf() {
                     self.tree.resize(focused, dir, step);
@@ -711,10 +727,6 @@ impl Engine {
                         leaf.title = name;
                     }
                     self.tree.mark_dirty(id);
-                    // Automatic renaming follows the foreground program, so a
-                    // rename is also when what a restore would bring back
-                    // changed. Look again.
-                    self.windows_stale = true;
                 }
             }
             Notification::WindowPaneChanged { window, pane } => {
@@ -807,7 +819,7 @@ impl Engine {
         for info in &live {
             match self.tree.leaf_by_window(&info.window) {
                 Some(id) => {
-                    self.capture(id, info);
+                    self.ensure_key(id, info);
                     let changed = self
                         .tree
                         .leaf(id)
@@ -825,7 +837,7 @@ impl Engine {
                     leaf.panes = info.panes;
                     let root = self.tree.root;
                     let id = self.tree.push_leaf(root, leaf);
-                    self.capture(id, info);
+                    self.ensure_key(id, info);
                     let content = content_rect(self.area);
                     self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
@@ -918,32 +930,31 @@ impl Engine {
         }
     }
 
-    /// Record where a pane is and what it is running, so a restore can bring
-    /// it back. Only a real change marks the layout unsaved; a program that is
-    /// momentarily unreadable keeps what was known.
-    fn capture(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
-        let cwd = (!info.path.is_empty()).then(|| info.path.clone());
-        let argv = crate::procinfo::foreground_argv(info.pid);
+    /// Give a pane its stable key if it has none, and make sure its window
+    /// carries it, so a later start can tell this window from a reused id.
+    fn ensure_key(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
         let Some(leaf) = self.tree.leaf_mut(id) else { return };
-        let mut changed = false;
         if leaf.key.is_empty() {
             leaf.key = crate::restore::new_key();
-            changed = true;
-        }
-        if cwd.is_some() && leaf.cwd != cwd {
-            leaf.cwd = cwd;
-            changed = true;
-        }
-        if argv.is_some() && leaf.argv != argv {
-            leaf.argv = argv;
-            changed = true;
+            self.layout_unsaved = Some(Instant::now());
         }
         let key = leaf.key.clone();
         if info.key != key {
             self.tag_window(&info.window, &key);
         }
-        if changed {
-            self.layout_unsaved = Some(Instant::now());
+    }
+
+    /// Record where a pane is and what it is running. A program that is
+    /// momentarily unreadable keeps what was known.
+    fn capture_programs(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
+        let cwd = (!info.path.is_empty()).then(|| info.path.clone());
+        let argv = crate::procinfo::foreground_argv(info.pid);
+        let Some(leaf) = self.tree.leaf_mut(id) else { return };
+        if cwd.is_some() {
+            leaf.cwd = cwd;
+        }
+        if argv.is_some() {
+            leaf.argv = argv;
         }
     }
 
@@ -957,18 +968,138 @@ impl Engine {
         }
     }
 
-    /// Look at every pane again right before a due save, so the file never
-    /// records a program that has since exited or a directory since left.
-    pub async fn capture_if_saving(&mut self, debounce: Duration) {
-        if self.layout_unsaved.is_some_and(|at| at.elapsed() >= debounce) {
-            self.capture_all().await;
+    /// Save a named snapshot: every pane's directory and program, read now.
+    /// Saving under an existing name replaces that snapshot.
+    pub async fn save_snapshot(&mut self, name: &str) {
+        let name = match name.trim() {
+            "" => self.session.name.clone(),
+            given => given.to_string(),
+        };
+        let Some(path) = self.snapshot_dir.as_deref().map(|d| persist::snapshot_file(d, &name))
+        else {
+            return;
+        };
+        let Some(ctl) = self.ctl.as_ref() else {
+            self.note("not connected to tmux, so nothing to snapshot".into());
+            return;
+        };
+        let live = match tmux_tile::list_windows(ctl, &self.session.id).await {
+            Ok(live) => live,
+            Err(e) => {
+                self.note(format!("could not read the panes: {e}"));
+                return;
+            }
+        };
+        for info in &live {
+            if let Some(id) = self.tree.leaf_by_window(&info.window) {
+                self.ensure_key(id, info);
+                self.capture_programs(id, info);
+            }
+        }
+        let snapshot = persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar);
+        match persist::save(&path, &snapshot) {
+            Ok(()) => {
+                let n = self.tree.leaves().len();
+                self.note(format!("saved snapshot {name} ({n} panes); R lists snapshots"));
+            }
+            Err(e) => self.note(format!("could not save the snapshot: {e}")),
         }
     }
 
-    /// Look at every pane again now: the exit path.
-    pub async fn capture_all(&mut self) {
-        self.windows_stale = true;
-        self.refresh_windows().await;
+    /// Restore the saved snapshot into this workspace.
+    ///
+    /// Windows that are still running go back to their saved places, panes
+    /// whose windows are gone are respawned (running what a restore rule says,
+    /// or a shell), and anything running that the snapshot never knew about is
+    /// kept. The only thing removed is the starter shell, and only while
+    /// nothing has been run in it.
+    pub async fn restore_snapshot(&mut self, name: &str) -> Result<()> {
+        let Some(path) = self.snapshot_dir.as_deref().map(|d| persist::snapshot_file(d, name))
+        else {
+            return Ok(());
+        };
+        let saved = match persist::load(&path) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => {
+                self.note(format!("there is no snapshot named {name}"));
+                return Ok(());
+            }
+            Err(e) => {
+                self.note(format!("could not read the snapshot: {e}"));
+                return Ok(());
+            }
+        };
+        let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+        let live = tmux_tile::list_windows(ctl, &self.session.id).await?;
+
+        let mut tree = persist::from_saved(&saved);
+        let plan = persist::reconcile(&mut tree, &live);
+        let mut discard = None;
+        if let Some(starter) = self.starter.clone() {
+            let idle = live
+                .iter()
+                .find(|w| w.window == starter)
+                .is_some_and(|w| crate::procinfo::is_idle(w.pid));
+            let extra = plan
+                .appended
+                .iter()
+                .copied()
+                .find(|id| tree.leaf(*id).is_some_and(|l| l.window == starter));
+            if let Some(id) = extra.filter(|_| idle && tree.leaves().len() > 1) {
+                tree.close(id);
+                discard = Some(starter);
+            }
+        }
+
+        let started = plan
+            .respawn
+            .iter()
+            .filter(|id| {
+                tree.leaf(**id).is_some_and(|l| {
+                    l.command.is_some()
+                        || l.argv
+                            .as_deref()
+                            .and_then(|argv| crate::restore::command_for(&self.rules, argv))
+                            .is_some()
+                })
+            })
+            .count();
+        let old = std::mem::replace(&mut self.tree, tree);
+        for info in &live {
+            if let Some(id) = self.tree.leaf_by_window(&info.window) {
+                self.adopt(id, info);
+                self.ensure_key(id, info);
+            }
+        }
+        let respawned = plan.respawn.len();
+        for id in plan.respawn {
+            if let Err(e) = self.respawn(id).await {
+                self.note(format!("could not respawn a pane: {e}"));
+            }
+        }
+        if let Some(window) = discard {
+            if let Some(pane) = old.leaf_by_window(&window).and_then(|id| old.leaf(id)) {
+                self.terms.remove(&pane.pane);
+            }
+            if let Some(ctl) = &self.ctl {
+                let _ = ctl.command(tmux_tile::kill_window_cmd(&window)).await;
+            }
+            self.starter = None;
+        }
+        // Every pane needs its size pushed again at its restored place.
+        for id in self.tree.leaves() {
+            if let Some(leaf) = self.tree.leaf_mut(id) {
+                leaf.rect = Rect::default();
+            }
+            self.tree.mark_dirty(id);
+        }
+        let root = self.tree.root;
+        self.tree.mark_dirty(root);
+        self.layout_unsaved = Some(Instant::now());
+        self.note(format!(
+            "restored {name}: {respawned} panes brought back, {started} running their programs"
+        ));
+        Ok(())
     }
 
     /// Save the layout if it changed and has settled. Debounced so a drag does

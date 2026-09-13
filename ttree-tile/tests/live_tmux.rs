@@ -668,15 +668,22 @@ async fn a_dropped_connection_with_the_session_alive_reattaches_to_the_same_pane
     assert!(live, "panes are not live after reattaching: {:?}", screen_of(&terms, &pane));
 }
 
-#[tokio::test]
-async fn when_tmux_itself_dies_the_saved_layout_brings_the_panes_back_next_time() {
-    let tmux = TestTmux::new("serverdeath");
-    let area = Rect::new(0, 0, 100, 30);
-    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
-    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
-    engine.relayout(area);
-    let shape = describe(&engine);
+/// Wait until the starter shell of a fresh workspace sits at its prompt, which
+/// is when restoring a snapshot may replace it.
+async fn wait_for_idle_starter(tmux: &TestTmux, engine: &Engine) {
+    let window = engine.tree.leaf(first_leaf(engine)).unwrap().window.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let pid = tmux.run(&["display-message", "-p", "-t", &window, "#{pane_pid}"]).await;
+        if ttree_tile::procinfo::is_idle(pid.trim().parse().unwrap_or(0)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
+/// Kill the private server and let the engine notice.
+async fn kill_tmux_under(tmux: &TestTmux, engine: &mut Engine) {
     tmux.run(&["kill-server"]).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while engine.ended.is_none() && Instant::now() < deadline {
@@ -684,6 +691,19 @@ async fn when_tmux_itself_dies_the_saved_layout_brings_the_panes_back_next_time(
         engine.tick_reconnect().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn after_tmux_dies_panes_come_back_only_when_a_snapshot_is_restored() {
+    let tmux = TestTmux::new("serverdeath");
+    let area = Rect::new(0, 0, 100, 30);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+    engine.relayout(area);
+    let shape = describe(&engine);
+    engine.apply(Action::SaveSnapshot("serverdeath".into())).await.unwrap();
+
+    kill_tmux_under(&tmux, &mut engine).await;
     assert_eq!(engine.ended.as_deref(), Some("tmux exited"));
     // Ending does not start a tmux server behind the user's back.
     assert!(
@@ -693,16 +713,22 @@ async fn when_tmux_itself_dies_the_saved_layout_brings_the_panes_back_next_time(
     engine.shutdown();
     drop(engine);
 
-    // Next start: the layout comes back with new processes in it.
+    // Next start: nothing comes back by itself, and it says how to get it back.
     let (mut again, terms) = start(&tmux, "tile", area, true).await;
-    assert_eq!(describe(&again), shape, "the layout should survive tmux dying");
+    assert_eq!(again.tree.leaves().len(), 1, "panes came back unasked: {}", describe(&again));
+    let note = again.current_message().unwrap_or_default().to_string();
+    assert!(note.contains("press R"), "{note}");
+
+    // Asked: the saved shape comes back, live, in place of the starter shell.
+    wait_for_idle_starter(&tmux, &again).await;
+    again.apply(Action::RestoreSnapshot("serverdeath".into())).await.unwrap();
     again.relayout(area);
+    assert_eq!(describe(&again), shape, "the snapshot's layout should come back");
     for id in again.tree.leaves() {
-        assert!(
-            !again.tree.leaf(id).unwrap().window.is_empty(),
-            "a pane came back without a window"
-        );
+        assert!(!again.tree.leaf(id).unwrap().window.is_empty(), "a pane came back windowless");
     }
+    let windows = tmux.windows_of("tile").await;
+    assert_eq!(windows.len(), again.tree.leaves().len(), "extra windows: {windows:?}");
     let leaf = again.tree.leaves()[1];
     let pane = again.tree.leaf(leaf).unwrap().pane.clone();
     again.send_input(leaf, b"printf 'RESPAWNED\\n'\n");
@@ -966,41 +992,40 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
     // Started by tmux in that directory, as if typed there.
     tmux.run(&["respawn-pane", "-k", "-c", &dir_str, "-t", &window, &format!("{probe_str} 600")])
         .await;
-    let seen = eventually(&mut engine, Duration::from_secs(10), |_| false).await || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            engine.capture_all().await;
-            let l = engine.tree.leaf(leaf).unwrap();
-            if l.argv.as_ref().is_some_and(|a| a.first() == Some(&probe_str)) {
-                break true;
-            }
-            if Instant::now() > deadline {
-                break false;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    // Saving a snapshot reads what is running now; keep saving until the probe
+    // has started.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        engine.drain_notifications();
+        engine.refresh_windows().await;
+        engine.apply(Action::SaveSnapshot("restorerule".into())).await.unwrap();
+        let l = engine.tree.leaf(leaf).unwrap();
+        if l.argv.as_ref().is_some_and(|a| a.first() == Some(&probe_str)) {
+            break;
         }
-    };
+        assert!(Instant::now() < deadline, "the probe was never seen running: {:?}", l.argv);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let l = engine.tree.leaf(leaf).unwrap().clone();
-    assert!(seen, "the probe was never seen running: {:?}", l.argv);
     assert_eq!(l.cwd.as_deref(), Some(dir_str.as_str()));
     assert_eq!(l.argv.as_deref(), Some(&[probe_str.clone(), "600".to_string()][..]));
     let key = l.key.clone();
     assert_eq!(key.len(), 16);
-    engine.save_layout_now();
 
-    // tmux dies; the next start brings the pane back through the rule.
-    tmux.run(&["kill-server"]).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while engine.ended.is_none() && Instant::now() < deadline {
-        engine.drain_notifications();
-        engine.tick_reconnect().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // tmux dies; restoring the snapshot brings the pane back through the rule.
+    kill_tmux_under(&tmux, &mut engine).await;
     engine.shutdown();
     drop(engine);
 
-    let (again, _terms) = start(&tmux, "tile", area, true).await;
-    let restored = again.tree.leaves()[0];
+    let (mut again, _terms) = start(&tmux, "tile", area, true).await;
+    wait_for_idle_starter(&tmux, &again).await;
+    again.apply(Action::RestoreSnapshot("restorerule".into())).await.unwrap();
+    let restored = again
+        .tree
+        .leaves()
+        .into_iter()
+        .find(|id| again.tree.leaf(*id).is_some_and(|l| l.key == key))
+        .expect("the snapshot's pane is in the workspace");
     let window = again.tree.leaf(restored).unwrap().window.clone();
     assert!(!window.is_empty(), "the pane was not respawned");
     let deadline = Instant::now() + Duration::from_secs(10);
