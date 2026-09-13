@@ -104,6 +104,28 @@ pub fn painted(reply: &Reply, rows: u16) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The widest screen a capture may be drawn on.
+const MAX_WIDTH: u16 = 1024;
+
+/// How wide a screen a capture needs so that none of its lines wraps.
+///
+/// tmux keeps each history line at the width it was written, so after a pane
+/// narrows its older lines are longer than it is wide, and vt100 has no way to
+/// turn wrapping off. A wrapped line spilled into the row below, leaving its
+/// tail after a shorter line, and on the last row scrolled the first one away.
+/// Drawn on a screen this wide, every line stays on its row and the pane clips
+/// it at its edge. Bytes rather than columns: colors and wide characters only
+/// make a line longer in bytes than on screen, so the width is never short.
+pub fn widest(reply: &Reply, rows: u16) -> u16 {
+    reply
+        .lines
+        .iter()
+        .take(usize::from(rows))
+        .map(|line| line.len().min(usize::from(MAX_WIDTH)) as u16)
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +209,16 @@ mod tests {
         let gone = Reply { lines: vec![b"can't find pane: %9".to_vec()], error: true };
         assert!(painted(&gone, 3).is_none());
         assert!(painted(&reply(&[]), 3).is_none(), "an empty capture draws nothing");
+
+        // Lines wider than the pane stay on their rows when drawn that wide.
+        let long = reply(&["x".repeat(50).as_str(), "short", "y".repeat(40).as_str()]);
+        let width = widest(&long, 3);
+        assert_eq!(width, 50);
+        let mut wide = vt100::Parser::new(3, 10u16.max(width), 0);
+        wide.process(&painted(&long, 3).unwrap());
+        let shown: Vec<String> = wide.screen().rows(0, 10).collect();
+        assert_eq!(shown, vec!["x".repeat(10), "short".to_string(), "y".repeat(10)]);
+        let huge = reply(&["z".repeat(5000).as_str()]);
+        assert_eq!(widest(&huge, 3), MAX_WIDTH);
     }
 }

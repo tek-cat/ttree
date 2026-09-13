@@ -607,7 +607,8 @@ impl Engine {
         let sent =
             ctl.command_then(&[crate::history::capture_cmd(&pane, offset, rows)], move |replies| {
                 let painted = replies.first().and_then(|r| crate::history::painted(r, rows));
-                terms.fill_history(&target, offset, rows, cols, painted.as_deref());
+                let width = replies.first().map(|r| crate::history::widest(r, rows)).unwrap_or(0);
+                terms.fill_history(&target, offset, rows, cols.max(width), painted.as_deref());
             });
         if sent.is_err() {
             // Nothing will come back, so the view must not wait for it.
