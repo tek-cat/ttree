@@ -516,18 +516,11 @@ fn capital_a_attaches_another_session_here_and_detaching_comes_back() {
     // Keys go to tmux, not to a reader ttree-tile left running: the prefix
     // detaches, and ttree-tile draws itself again on the same view.
     tile.send(PREFIX_D);
-    // Taking the terminal back clears it with `Terminal::clear`, which first
-    // asks where the cursor is. A real terminal answers; this one is only a
-    // parser, so the test answers for it, as it writes the mouse's bytes.
-    // Unanswered, the clear gives up after two seconds still holding the last
-    // frame, and only the cells that changed since then are drawn again.
-    let mut answered = false;
+    // Nothing answers terminal queries here, as some terminals never do, so a
+    // return that asked where the cursor was would stall and then draw only
+    // the cells that changed since its last frame.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if !answered && tile.wrote_after(b"[detached", b"\x1b[6n") {
-            tile.send(b"\x1b[1;1R");
-            answered = true;
-        }
         let screen = tile.contents();
         if screen.contains("NORMAL")
             && screen.starts_with(" Sessions")
@@ -541,6 +534,10 @@ fn capital_a_attaches_another_session_here_and_detaching_comes_back() {
         );
         std::thread::sleep(Duration::from_millis(40));
     }
+    assert!(
+        !tile.wrote_after(b"[detached", b"\x1b[6n"),
+        "taking the terminal back asked for the cursor position"
+    );
     // A clean detach is not a failure worth a note in the bar.
     assert!(!tile.contents().contains("attach-session"), "{}", tile.contents());
     let deadline = Instant::now() + Duration::from_secs(10);

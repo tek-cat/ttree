@@ -423,9 +423,16 @@ async fn show_session(
                     async move { cmd.status().await }
                 },
                 || {
+                    // This erases the screen too.
                     let _ = enter_terminal();
-                    // Every cell is tmux's now, not what ratatui last drew.
-                    let _ = terminal.clear();
+                    // Every cell is tmux's now, not what ratatui last drew, so
+                    // both of its buffers start blank and the next frame is
+                    // drawn whole. Not `Terminal::clear`: it asks the terminal
+                    // where its cursor is first, and on a terminal that never
+                    // answers it gave up two seconds later without resetting
+                    // anything, leaving tmux's screen under a partial frame.
+                    terminal.current_buffer_mut().reset();
+                    terminal.swap_buffers();
                 },
             )
             .await;
