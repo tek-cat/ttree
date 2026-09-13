@@ -124,7 +124,9 @@ ttree-tile --import @4            # pull an existing window in, still running
   rules file is ignored if other users can write to it, and snapshots are
   written readable by you only, since command lines can hold secrets.
 - Start it a second time in another terminal and it follows the first, rendering
-  the same tree at its own size rather than fighting over window sizes.
+  the same tree at its own size rather than fighting over window sizes. It opens
+  with the first one's sidebar (view, width, folds and cursor), and from then on
+  its sidebar is its own.
 - **Convert an existing session** with `ttree-tile --session <name> --unpack`.
   Every window is adopted in place, and any window you split into tmux panes is
   unpacked: each pane moves into a window of its own with `break-pane`, keeping

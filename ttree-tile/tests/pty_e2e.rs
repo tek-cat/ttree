@@ -456,6 +456,44 @@ fn tab_shows_the_server_and_enter_imports_a_window_from_it() {
 }
 
 #[test]
+fn a_second_instance_opens_with_the_first_ones_sidebar_and_then_keeps_its_own() {
+    let tmux = TestTmux::new("followside");
+    let mut first = TileProcess::spawn(&tmux, "shared", 110, 30, &["--fresh"]);
+    assert!(first.wait_for("NORMAL", Duration::from_secs(20)), "{}", first.contents());
+    first.send(TAB);
+    assert!(
+        first.wait_until(Duration::from_secs(10), |s| s.starts_with(" Sessions")),
+        "{}",
+        first.contents()
+    );
+
+    let mut second = TileProcess::spawn(&tmux, "shared", 100, 26, &[]);
+    assert!(second.wait_for("NORMAL", Duration::from_secs(20)), "{}", second.contents());
+    assert!(
+        second.wait_until(Duration::from_secs(15), |s| s.starts_with(" Sessions")),
+        "the follower did not open on the authority's view:\n{}",
+        second.contents()
+    );
+
+    // Swapping the follower's view is its own business.
+    second.send(TAB);
+    assert!(
+        second.wait_until(Duration::from_secs(10), |s| s.starts_with(" Workspace")),
+        "{}",
+        second.contents()
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        second.contents().starts_with(" Workspace"),
+        "a later snapshot put the authority's view back:\n{}",
+        second.contents()
+    );
+    assert!(first.contents().starts_with(" Sessions"), "{}", first.contents());
+    second.quit();
+    first.quit();
+}
+
+#[test]
 fn a_second_instance_follows_the_first_at_its_own_size() {
     let tmux = TestTmux::new("follow");
     let mut first = TileProcess::spawn(&tmux, "shared", 120, 34, &["--fresh"]);

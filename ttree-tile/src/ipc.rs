@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::engine::Action;
+use crate::sidebar;
 use crate::tree::Tree;
 
 /// Control messages from the server to a client.
@@ -54,6 +55,11 @@ pub enum ToClient {
         /// its parsers at these sizes and lets the content sit inside its own
         /// frame, which is the honest limit the spec describes.
         sizes: Vec<(String, PaneSize)>,
+        /// The authority's sidebar, so a follower that has just joined opens
+        /// the way the instance it follows looks. Only the first snapshot's
+        /// is used; after that each instance's sidebar is its own.
+        #[serde(default)]
+        sidebar: Option<sidebar::Prefs>,
     },
     /// A full repaint for one pane, used when a client fell far enough behind
     /// that dropping bytes would have corrupted its screen.
@@ -316,16 +322,32 @@ mod tests {
             session: "tile".into(),
             tree: Box::new(tree.clone()),
             sizes: vec![("%1".to_string(), PaneSize { rows: 10, cols: 80 })],
+            sidebar: Some(sidebar::Prefs {
+                view: sidebar::View::Sessions,
+                collapsed: ["$1".to_string()].into(),
+                browse: Some("@7".into()),
+                ..sidebar::Prefs::default()
+            }),
         };
         let mut buf = encode_json(&msg).unwrap();
         let Frame::Json(body) = decode(&mut buf).unwrap().unwrap() else { panic!() };
-        let ToClient::Snapshot { tree: back, session, sizes } =
+        let ToClient::Snapshot { tree: back, session, sizes, sidebar: prefs } =
             serde_json::from_slice(&body).unwrap()
         else {
             panic!("expected a snapshot")
         };
         assert_eq!(session, "tile");
         assert_eq!(sizes, vec![("%1".to_string(), PaneSize { rows: 10, cols: 80 })]);
+        let prefs = prefs.expect("the authority's sidebar came along");
+        assert_eq!(prefs.view, sidebar::View::Sessions);
+        assert_eq!(prefs.browse.as_deref(), Some("@7"));
+        assert!(prefs.collapsed.contains("$1"));
+        // A snapshot without one, from an authority that never sent it, is
+        // still a snapshot.
+        let bare = serde_json::json!({ "Snapshot": {
+            "session": "tile", "tree": serde_json::to_value(&back).unwrap(), "sizes": [] } });
+        let old: ToClient = serde_json::from_value(bare).unwrap();
+        assert!(matches!(old, ToClient::Snapshot { sidebar: None, .. }));
         // The client can lay the same tree out at a completely different size,
         // which is the whole point of sending weights rather than rects.
         let mine = back.layout(Rect::new(0, 0, 60, 20));

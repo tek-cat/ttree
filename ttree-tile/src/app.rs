@@ -300,6 +300,12 @@ struct ClientWs {
     session: String,
     pending: Vec<Action>,
     note: Option<(String, Instant)>,
+    /// The authority's sidebar from the first snapshot, waiting for the loop
+    /// to adopt it.
+    first_prefs: Option<sidebar::Prefs>,
+    /// Whether a snapshot has arrived yet. Later ones carry the authority's
+    /// sidebar too, and are ignored for it: this instance's is its own.
+    got_prefs: bool,
 }
 
 impl Workspace for ClientWs {
@@ -464,6 +470,20 @@ impl UiState {
 
     fn snapshots_view(&self) -> bool {
         self.sidebar.visible && self.sidebar.view == View::Snapshots && self.areas.sidebar.is_some()
+    }
+
+    /// Open the way another instance's sidebar looks.
+    ///
+    /// A follower has no layout file of its own to read the sidebar from, and
+    /// starting on defaults made a second window onto the same workspace look
+    /// like a different one. Taken once, when the follower joins.
+    fn adopt_sidebar(&mut self, prefs: sidebar::Prefs) {
+        self.browse = prefs.browse.clone();
+        if prefs.view == View::Sessions {
+            self.server_stale = true;
+        }
+        self.sidebar = prefs;
+        self.dirty = true;
     }
 
     /// Keep the sessions view's cursor in the saved prefs.
@@ -1758,6 +1778,7 @@ fn snapshot_of(engine: &Engine) -> crate::ipc::ToClient {
         session: engine.session.name.clone(),
         tree: Box::new(engine.tree.clone()),
         sizes,
+        sidebar: Some(engine.sidebar.clone()),
     }
 }
 
@@ -1910,6 +1931,8 @@ async fn run_client(
         session: cli.session.clone(),
         pending: Vec::new(),
         note: Some(("following another ttree-tile".to_string(), Instant::now())),
+        first_prefs: None,
+        got_prefs: false,
     };
     let mut input = spawn_input_thread(wake.clone());
     let mut farewell = false;
@@ -1925,6 +1948,9 @@ async fn run_client(
                 ui.quit = true;
                 farewell = true;
             }
+        }
+        if let Some(prefs) = ws.first_prefs.take() {
+            ui.adopt_sidebar(prefs);
         }
 
         for action in std::mem::take(&mut ws.pending) {
@@ -2001,9 +2027,13 @@ fn apply_frame(ws: &mut ClientWs, terms: &Arc<Terms>, frame: crate::ipc::Frame) 
         crate::ipc::Frame::Output { pane, data } => terms.output(&pane, &data),
         crate::ipc::Frame::Json(body) => {
             match serde_json::from_slice::<crate::ipc::ToClient>(&body) {
-                Ok(crate::ipc::ToClient::Snapshot { tree, session, sizes }) => {
+                Ok(crate::ipc::ToClient::Snapshot { tree, session, sizes, sidebar }) => {
                     ws.tree = *tree;
                     ws.session = session;
+                    if !ws.got_prefs {
+                        ws.got_prefs = true;
+                        ws.first_prefs = sidebar;
+                    }
                     // Parsers stay at the size the authority actually gave the
                     // pane: re-wrapping its bytes to this terminal's rect would
                     // scramble them.
@@ -3326,6 +3356,72 @@ mod tests {
         assert_eq!(ui.sidebar.view, View::Sessions);
         assert_eq!(ui.browse.as_deref(), Some("@1"), "back where it was");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- a follower's sidebar ----
+
+    fn snapshot_frame(prefs: sidebar::Prefs) -> crate::ipc::Frame {
+        let msg = crate::ipc::ToClient::Snapshot {
+            session: "tile".into(),
+            tree: Box::new(Tree::new(Layout::SplitH)),
+            sizes: Vec::new(),
+            sidebar: Some(prefs),
+        };
+        let mut buf = crate::ipc::encode_json(&msg).unwrap();
+        crate::ipc::decode(&mut buf).unwrap().unwrap()
+    }
+
+    fn authority_prefs() -> sidebar::Prefs {
+        sidebar::Prefs {
+            width: 40,
+            view: View::Sessions,
+            collapsed: ["$1".to_string()].into(),
+            browse: Some("@2".into()),
+            ..sidebar::Prefs::default()
+        }
+    }
+
+    #[test]
+    fn a_follower_takes_the_sidebar_from_its_first_snapshot_only() {
+        let terms = Terms::new();
+        let mut ws = ClientWs {
+            tree: Tree::new(Layout::SplitH),
+            terms: terms.clone(),
+            session: "tile".into(),
+            pending: Vec::new(),
+            note: None,
+            first_prefs: None,
+            got_prefs: false,
+        };
+        assert!(apply_frame(&mut ws, &terms, snapshot_frame(authority_prefs())));
+        assert_eq!(ws.first_prefs.take(), Some(authority_prefs()));
+
+        // The authority keeps sending its own, which must not undo what this
+        // follower has changed since.
+        let later = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        assert!(apply_frame(&mut ws, &terms, snapshot_frame(later)));
+        assert_eq!(ws.first_prefs, None);
+    }
+
+    #[test]
+    fn a_follower_opens_like_the_authority_and_then_its_sidebar_is_its_own() {
+        let (mut ws, mut ui, _a, _b) = with_sidebar(shown(View::Workspace));
+        with_server(&mut ui);
+        ui.server_stale = false;
+        ui.adopt_sidebar(authority_prefs());
+        assert_eq!(ui.sidebar, authority_prefs());
+        assert_eq!(ui.browse.as_deref(), Some("@2"), "on the authority's row");
+        assert!(ui.server_stale, "the sessions view it opened on needs the server's sessions");
+        ui.place(Rect::new(0, 0, 100, 30));
+        assert_eq!(row_ids(&ws, &ui), vec!["$0", "@1", "@2", "$1"]);
+
+        // Changed here, it stays changed here: nothing of it is asked of the
+        // authority.
+        press(&mut ws, &mut ui, KeyCode::Tab);
+        press(&mut ws, &mut ui, KeyCode::Char('>'));
+        assert_eq!(ui.sidebar.view, View::Workspace);
+        assert_eq!(ui.sidebar.width, 42);
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
     }
 
     #[test]
