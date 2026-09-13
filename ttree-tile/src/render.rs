@@ -64,6 +64,8 @@ pub struct RenderCtx<'a> {
     pub prefix_label: &'a str,
     /// A yes/no question in progress, such as confirming a close.
     pub confirm: Option<&'a str>,
+    /// Text selected in a pane, highlighted over its cells.
+    pub selection: Option<crate::copy::Selection>,
 }
 
 /// Where everything goes on screen.
@@ -329,6 +331,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     // cell inverts back, so the cursor you are typing at disappears.
     let cursor = tui_term::widget::Cursor::default().visibility(false);
     frame.render_widget(tui_term::widget::PseudoTerminal::new(screen).cursor(cursor), content);
+    // A press alone is not a selection yet, so it marks no cell.
+    if let Some(selection) = ctx.selection.filter(|s| s.id == id && !s.is_click()) {
+        highlight(frame, content, &selection);
+    }
 
     // And only where keys actually go: in normal mode they are commands, and
     // nothing is typed into history.
@@ -337,6 +343,21 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         let (row, col) = screen.cursor_position();
         if row < content.height && col < content.width {
             frame.set_cursor_position((content.x + col, content.y + row));
+        }
+    }
+}
+
+/// Show a selection by reversing the cells it covers over what the pane drew,
+/// as a terminal does: a cell already in reverse video reads normal inside it.
+fn highlight(frame: &mut Frame, content: Rect, selection: &crate::copy::Selection) {
+    let buffer = frame.buffer_mut();
+    for row in 0..content.height {
+        for col in 0..content.width {
+            if selection.contains(col, row) {
+                if let Some(cell) = buffer.cell_mut((content.x + col, content.y + row)) {
+                    cell.modifier ^= Modifier::REVERSED;
+                }
+            }
         }
     }
 }
@@ -720,6 +741,7 @@ mod tests {
     struct Harness {
         tree: Tree,
         terms: std::sync::Arc<Terms>,
+        selection: Option<crate::copy::Selection>,
     }
 
     fn harness() -> (Harness, NodeId, NodeId) {
@@ -728,7 +750,7 @@ mod tests {
         let terms = Terms::new();
         terms.ensure("%1", 22, 38);
         terms.ensure("%2", 22, 38);
-        (Harness { tree, terms }, a, b)
+        (Harness { tree, terms, selection: None }, a, b)
     }
 
     /// Draw with the sidebar hidden, which is what the pane-level tests want:
@@ -799,6 +821,7 @@ mod tests {
                     sidebar: SidebarCtx { prefs, rows, selected, offset: 0 },
                     prefix_label: "C-b",
                     confirm,
+                    selection: h.selection,
                 };
                 render(frame, &ctx, &mut fx);
             })
@@ -933,6 +956,32 @@ mod tests {
         h.terms.close_history("%1");
         let out = draw(&h, area, Mode::Normal, None, false);
         assert!(out.contains("live output") && !out.contains("left [history"), "{out}");
+    }
+
+    #[test]
+    fn a_selection_is_drawn_reversed_over_exactly_its_cells() {
+        let (mut h, a, b) = harness();
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"hello world\r\nnext");
+        let area = Rect::new(0, 0, 80, 24);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let rects = h.tree.layout(body_area(area, &hidden));
+        let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
+        h.selection = Some(crate::copy::Selection { id: a, anchor: (6, 0), head: (1, 1) });
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let reversed =
+            |x: u16, y: u16| t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED);
+        assert!(!reversed(left.x + 5, left.y), "before the start");
+        assert!((6..left.width).all(|c| reversed(left.x + c, left.y)), "the rest of the first row");
+        assert!(reversed(left.x, left.y + 1) && reversed(left.x + 1, left.y + 1));
+        assert!(!reversed(left.x + 2, left.y + 1), "after the end");
+        assert!(!reversed(right.x + 6, right.y), "only in the pane it belongs to");
+        // The text itself is still there under the highlight.
+        assert_eq!(t.backend().buffer()[(left.x + 6, left.y)].symbol(), "w");
+
+        // A press that has not moved marks nothing.
+        h.selection = Some(crate::copy::Selection::new(a, (6, 0)));
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        assert!(!t.backend().buffer()[(left.x + 6, left.y)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

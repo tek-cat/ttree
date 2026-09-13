@@ -13,6 +13,7 @@
 //! own terminal size (see [`ipc`]).
 
 pub mod app;
+pub mod copy;
 pub mod engine;
 pub mod fx;
 pub mod history;

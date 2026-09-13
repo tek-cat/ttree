@@ -181,6 +181,14 @@ impl Osc52Relay {
     }
 }
 
+/// The payload of an OSC 52 write that puts `text` on the clipboard, for
+/// [`Osc52Relay::emit`].
+pub fn osc52_payload(text: &str) -> Vec<u8> {
+    let mut payload = b"c;".to_vec();
+    payload.extend_from_slice(crate::base64::encode(text.as_bytes()).as_bytes());
+    payload
+}
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -565,6 +573,20 @@ mod tests {
     #[test]
     fn osc52_keeps_an_escape_that_is_not_a_terminator() {
         assert_eq!(relayed(&[b"\x1b]52;c;a\x1bb\x07"]), vec![b"c;a\x1bb".to_vec()]);
+    }
+
+    #[test]
+    fn a_copy_is_written_to_the_clipboard_selection_as_base64() {
+        // `c` is the clipboard selection, which is what terminals and tmux
+        // honor; the text is base64 so no byte of it can end the sequence.
+        assert_eq!(osc52_payload("hello"), b"c;aGVsbG8=".to_vec());
+        assert_eq!(osc52_payload("a\x07b\x1b\\"), b"c;YQdiG1w=".to_vec());
+        assert_eq!(osc52_payload(""), b"c;".to_vec());
+        // What the relay sees in a pane's output comes back out unchanged.
+        let mut wire = b"\x1b]52;".to_vec();
+        wire.extend(osc52_payload("line one\nline two"));
+        wire.push(0x07);
+        assert_eq!(relayed(&[&wire]), vec![osc52_payload("line one\nline two")]);
     }
 
     #[test]

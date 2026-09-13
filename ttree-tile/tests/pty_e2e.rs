@@ -1625,3 +1625,46 @@ fn the_wheel_over_a_shell_scrolls_its_tmux_history_and_the_chrome_says_so() {
     );
     tile.quit();
 }
+
+#[test]
+fn a_drag_inside_a_pane_copies_the_selection_to_the_terminals_clipboard() {
+    let tmux = TestTmux::new("copy");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'echo COPY-ME-PLEASE; exec cat'");
+    assert!(tile.wait_for("COPY-ME-PLEASE", Duration::from_secs(20)), "{}", tile.contents());
+
+    // Where it is drawn, in cells: the sidebar's glyphs are more than one
+    // byte, so a byte offset is not a column.
+    let contents = tile.contents();
+    let (row, col) = contents
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let at = line.find("COPY-ME-PLEASE")?;
+            Some((row as u16, line[..at].chars().count() as u16))
+        })
+        .expect("the text is on screen");
+
+    // A plain shell did not ask for the mouse, so dragging over `COPY-ME`
+    // selects it and letting go copies it, as OSC 52 at ttree-tile's own
+    // terminal: `c;` and the base64 of the seven cells.
+    tile.send(&press(col, row));
+    tile.send(&drag(col + 3, row));
+    tile.send(&drag(col + 6, row));
+    tile.send(&release(col + 6, row));
+    let wanted = b"\x1b]52;c;Q09QWS1NRQ==\x07";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !tile.wrote(wanted) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        tile.wrote(wanted),
+        "no clipboard write for the selection; wrote OSC 52: {}\n{}",
+        tile.wrote(b"\x1b]52;"),
+        tile.contents()
+    );
+    tile.quit();
+}

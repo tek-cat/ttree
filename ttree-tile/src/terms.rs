@@ -324,6 +324,12 @@ impl Terms {
         Arc::new(Terms { clipboard_out: out, ..Terms::default() })
     }
 
+    /// Write a clipboard payload where a pane's own copies go: the terminal
+    /// ttree-tile runs in, or a test's collector.
+    pub fn copy_to_clipboard(&self, payload: &[u8]) {
+        (self.clipboard_out)(payload);
+    }
+
     /// Wake this loop when output arrives.
     pub fn set_wake(&self, wake: Arc<Wake>) {
         if let Ok(mut slot) = self.wake.lock() {

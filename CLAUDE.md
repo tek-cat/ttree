@@ -76,6 +76,8 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`terms.rs`** - per-pane vt100 screens keyed by pane id, fed straight from
   the control client's reader task, plus the `Wake` the render loop waits on.
   Each can hold a history view drawn in its place.
+- **`copy.rs`** - the mouse selection inside a pane: which cells it covers and
+  the text they hold.
 - **`history.rs`** - the wheel over a pane: the forward-or-scroll decision,
   offset clamping, and the `capture-pane` commands and replies, as pure
   functions.
@@ -223,6 +225,19 @@ directly by tests.
   followers would mean a view per follower on the authority and a screen
   shipped back per step. A follower's wheel over such a pane leaves it on the
   live screen and says in the bar where scrolling works.
+- **A drag the program did not ask for selects.** A press inside a pane goes
+  to the program only if `should_forward_mouse` says so; when it does not, the
+  press starts a `copy::Selection` in `UiState` instead, and the drag and
+  release that follow reach it through the press's pointer ownership. The
+  selection is viewer-only: drawn by reversing its cells over the pane, never
+  sent to tmux or to other instances. On release its text comes from
+  `vt100::Screen::contents_between` on the screen the pane shows (the history
+  view when one is open), trailing blanks trimmed per row, and goes to the
+  clipboard as OSC 52 (`c;` plus base64, from `ttree_core::base64`, since the
+  workspace has no base64 crate) through `Terms`' clipboard sink, which is the
+  terminal ttree-tile runs in and a collector in tests. The next click or key
+  clears it. A frame drag and `Alt`+drag still re-parent, and a follower
+  selects and copies from its own copy of the screen.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

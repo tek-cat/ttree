@@ -4,6 +4,7 @@
 //! for why this crate exists.
 
 pub mod actions;
+pub mod base64;
 pub mod config;
 pub mod control_mode;
 pub mod input;
