@@ -287,6 +287,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("click", "focus a pane, pick a tab or a sidebar row"),
     ("drag a border", "resize; panes reflow when you let go"),
     ("drag a pane frame", "re-parent it: edges split, the middle joins as a tab"),
+    ("wheel over a pane", "scroll its tmux history; back down, Enter or a key returns"),
+    ("drag inside a pane", "select text, copied on release (the program's if it wants the mouse)"),
 ];
 
 #[cfg(test)]

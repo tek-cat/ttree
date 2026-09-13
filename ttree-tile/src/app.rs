@@ -263,6 +263,8 @@ trait Workspace {
     fn message(&self) -> Option<String>;
     /// Put a short line in this instance's bar.
     fn note(&mut self, text: String);
+    /// Scroll a pane through its tmux history, positive going back.
+    fn scroll_history(&mut self, node: NodeId, lines: i32);
 }
 
 struct ServerWs {
@@ -291,6 +293,9 @@ impl Workspace for ServerWs {
     }
     fn note(&mut self, text: String) {
         self.engine.note(text);
+    }
+    fn scroll_history(&mut self, node: NodeId, lines: i32) {
+        self.pending.push(Action::ScrollHistory { node, lines });
     }
 }
 
@@ -327,6 +332,14 @@ impl Workspace for ClientWs {
     fn note(&mut self, text: String) {
         self.note = Some((text, Instant::now()));
     }
+    /// History stays with the authority. Reading it takes `capture-pane`,
+    /// which only the one control connection may send, and the view is this
+    /// instance's own, so the authority would have to keep a view per follower
+    /// and ship each screen back. A follower stays on the live screen and says
+    /// where the wheel does work.
+    fn scroll_history(&mut self, _node: NodeId, _lines: i32) {
+        self.note("scrolling history works in the ttree-tile holding this workspace".into());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +364,9 @@ struct UiState {
     /// The pane a press inside it went to, which gets the drag and the release
     /// that follow wherever the pointer is by then.
     mouse_owner: Option<NodeId>,
+    /// Text being selected, or just copied, in a pane: drawn highlighted until
+    /// the next click or key. This instance's own; see [`crate::copy`].
+    selection: Option<crate::copy::Selection>,
     prompt: Option<Prompt>,
     /// A yes/no question and what a yes does.
     confirm: Option<(String, Action)>,
@@ -415,6 +431,7 @@ impl UiState {
             show_help: false,
             drag: None,
             mouse_owner: None,
+            selection: None,
             prompt: None,
             confirm: None,
             fx: if animate { Animations::new() } else { Animations::disabled() },
@@ -528,6 +545,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         return;
     }
     ui.dirty = true;
+    // The next key clears a selection, as the next click does.
+    ui.selection = None;
 
     // A confirmation owns the keyboard, and only an explicit yes goes ahead.
     if let Some((_, action)) = ui.confirm.take() {
@@ -867,6 +886,10 @@ fn container_selected(tree: &Tree) -> bool {
 /// that pane first, since it is the one the keys will reach.
 fn enter_pane(ws: &mut dyn Workspace, ui: &mut UiState) {
     let Some(leaf) = ws.tree().focused_leaf() else { return };
+    // Typing is about the live screen, so going in leaves the pane's history.
+    if let Some(pane) = ws.tree().leaf(leaf).map(|l| l.pane.clone()) {
+        ws.terms().close_history(&pane);
+    }
     if ws.tree().focused != leaf {
         ws.request(Action::FocusNode(leaf));
     }
@@ -881,6 +904,10 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
     // so nothing else can swallow the release.
     if matches!(m.kind, MouseEventKind::Down(_)) {
         ui.mouse_owner = None;
+        // The next click clears what was selected, wherever it lands.
+        if ui.selection.take().is_some() {
+            ui.dirty = true;
+        }
     } else if let (Some(owner), MouseEventKind::Drag(_) | MouseEventKind::Up(_)) =
         (ui.mouse_owner, m.kind)
     {
@@ -893,7 +920,11 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
                 m.column.saturating_sub(c.x).min(c.width - 1),
                 m.row.saturating_sub(c.y).min(c.height - 1),
             );
-            forward_mouse(ws, owner, local, m);
+            if ui.selection.is_some_and(|s| s.id == owner) {
+                select_to(ws, ui, local, m);
+            } else {
+                forward_mouse(ws, owner, local, m);
+            }
         }
         return;
     }
@@ -973,7 +1004,11 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
                         ui.drag = Some(Drag::Pane { id, over: None });
                     } else {
                         ui.mouse_owner = Some(id);
-                        forward_mouse(ws, id, local, m);
+                        // A press the program did not ask for selects text,
+                        // as tmux does with `mouse on`.
+                        if !forward_mouse(ws, id, local, m) {
+                            ui.selection = Some(crate::copy::Selection::new(id, local));
+                        }
                     }
                 }
                 Hit::None => {}
@@ -983,14 +1018,14 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         | MouseEventKind::ScrollDown
         | MouseEventKind::ScrollLeft
         | MouseEventKind::ScrollRight => match hit {
-            Hit::Leaf { id, local } => forward_mouse(ws, id, local, m),
+            Hit::Leaf { id, local } => wheel(ws, ui, id, local, m),
             // A header has nothing of its own to scroll, so the wheel there
             // scrolls the pane in use, as if over the middle of it.
             Hit::Tab { .. } | Hit::Chrome { .. } => {
                 if let Some(id) = ws.tree().focused_leaf() {
                     if let Some(content) = ui.rects.get(id).map(|r| content_rect(*r)) {
                         let local = (content.width / 2, content.height / 2);
-                        forward_mouse(ws, id, local, m);
+                        wheel(ws, ui, id, local, m);
                     }
                 }
             }
@@ -1096,27 +1131,76 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
     true
 }
 
-/// Hand a mouse event to the program in a pane, in that pane's own
-/// coordinates, but only if it asked for mouse events at all.
-fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: MouseEvent) {
-    let Some(pane) = ws.tree().leaf(id).map(|l| l.pane.clone()) else { return };
-    if pane.is_empty() {
-        return;
-    }
-    let mode = ws
-        .terms()
-        .get(&pane)
+/// The mouse mode the program in a pane asked for.
+fn mouse_mode(ws: &dyn Workspace, id: NodeId) -> vt100::MouseProtocolMode {
+    ws.tree()
+        .leaf(id)
+        .and_then(|l| ws.terms().get(&l.pane))
         .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_mode()))
-        .unwrap_or(vt100::MouseProtocolMode::None);
-    if !should_forward_mouse(&m.kind, mode) {
-        return;
+        .unwrap_or(vt100::MouseProtocolMode::None)
+}
+
+/// A wheel over a pane: the program's when it asked for the mouse, and
+/// otherwise a scroll through the pane's tmux history, which over a shell or a
+/// build log used to do nothing at all.
+fn wheel(ws: &mut dyn Workspace, ui: &mut UiState, id: NodeId, local: (u16, u16), m: MouseEvent) {
+    match crate::history::wheel(&m.kind, mouse_mode(ws, id)) {
+        crate::history::Wheel::Forward => {
+            forward_mouse(ws, id, local, m);
+        }
+        crate::history::Wheel::Scroll(lines) => {
+            ui.dirty = true;
+            ws.scroll_history(id, lines);
+        }
+        crate::history::Wheel::Ignore => {}
+    }
+}
+
+/// Hand a mouse event to the program in a pane, in that pane's own
+/// coordinates, but only if it asked for mouse events at all. Returns whether
+/// it did.
+fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: MouseEvent) -> bool {
+    let Some(pane) = ws.tree().leaf(id).map(|l| l.pane.clone()) else { return false };
+    if pane.is_empty() || !should_forward_mouse(&m.kind, mouse_mode(ws, id)) {
+        return false;
     }
     // `encode_mouse` subtracts the offsets it is given, so handing it the local
     // position with zero offsets sends exactly the pane-relative coordinates.
     let local_event = MouseEvent { column: local.0, row: local.1, ..m };
-    if let Some(bytes) = encode_mouse(&local_event, 0, 0) {
-        ws.request(Action::InputTo { node: id, bytes });
+    let Some(bytes) = encode_mouse(&local_event, 0, 0) else { return false };
+    ws.request(Action::InputTo { node: id, bytes });
+    true
+}
+
+/// Move a selection's end with the pointer, and copy it when the button comes
+/// up.
+///
+/// The text is read from the screen the pane shows, so a pane scrolled back
+/// copies its history, and it goes out as OSC 52 at ttree-tile's own terminal,
+/// the same way a copy made by a program in a pane is relayed.
+fn select_to(ws: &mut dyn Workspace, ui: &mut UiState, local: (u16, u16), m: MouseEvent) {
+    let Some(selection) = ui.selection.as_mut() else { return };
+    selection.head = local;
+    let selection = *selection;
+    ui.dirty = true;
+    if !matches!(m.kind, MouseEventKind::Up(_)) {
+        return;
     }
+    if selection.is_click() {
+        ui.selection = None;
+        return;
+    }
+    let text = ws
+        .tree()
+        .leaf(selection.id)
+        .and_then(|l| ws.terms().get(&l.pane))
+        .and_then(|t| t.lock().ok().map(|t| selection.text(t.shown())))
+        .unwrap_or_default();
+    if text.is_empty() {
+        return;
+    }
+    ws.terms().copy_to_clipboard(&ttree_core::input::osc52_payload(&text));
+    ws.note(format!("copied {} characters", text.chars().count()));
 }
 
 fn update_drag(ws: &mut dyn Workspace, ui: &mut UiState, drag: Drag, m: MouseEvent) {
@@ -1206,6 +1290,7 @@ fn draw<W: Workspace>(
         sidebar: prefs,
         sidebar_offset,
         prefix_label,
+        selection,
         ..
     } = ui;
 
@@ -1226,6 +1311,7 @@ fn draw<W: Workspace>(
             sidebar: SidebarCtx { prefs: *prefs, rows: &rows, selected, offset: *sidebar_offset },
             prefix_label,
             confirm: confirm.as_ref().map(|(q, _)| q.as_str()),
+            selection: *selection,
         };
         crate::render::render(frame, &ctx, fx);
     })?;
@@ -1615,9 +1701,10 @@ fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
     }
 }
 
-/// Whether an action changes the layout, as opposed to just feeding a pane.
+/// Whether an action changes the layout, as opposed to just feeding a pane or
+/// scrolling this instance's view of one.
 fn is_structural(action: &Action) -> bool {
-    !matches!(action, Action::InputTo { .. } | Action::Input(_))
+    !matches!(action, Action::InputTo { .. } | Action::Input(_) | Action::ScrollHistory { .. })
 }
 
 fn snapshot_of(engine: &Engine) -> crate::ipc::ToClient {
@@ -2078,6 +2165,9 @@ mod tests {
         fn note(&mut self, text: String) {
             self.notes.push(text);
         }
+        fn scroll_history(&mut self, node: NodeId, lines: i32) {
+            self.asked.push(Action::ScrollHistory { node, lines });
+        }
     }
 
     /// Two panes side by side in a 100x30 terminal with the sidebar hidden, so
@@ -2217,6 +2307,124 @@ mod tests {
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
         assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
+    }
+
+    #[test]
+    fn a_wheel_over_a_pane_that_did_not_ask_for_the_mouse_scrolls_its_history() {
+        // Over a shell or a build log the wheel used to do nothing at all.
+        let (mut ws, mut ui, a, b) = two_panes();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::ScrollHistory { node: a, lines: crate::history::STEP },
+                Action::ScrollHistory { node: a, lines: -crate::history::STEP },
+            ]
+        );
+        assert!(ui.dirty, "the view has to be drawn again");
+
+        // Over a header it is the focused pane's history, as a forwarded
+        // wheel would have been.
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
+        assert_eq!(ws.asked, vec![Action::ScrollHistory { node: b, lines: crate::history::STEP }]);
+
+        // Once the program asks for the mouse, the wheel is its own again.
+        wants_mouse(&ws, "%1");
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert!(matches!(ws.asked.as_slice(), [Action::InputTo { node, .. }] if *node == a));
+    }
+
+    #[test]
+    fn entering_a_scrolled_back_pane_goes_back_to_its_live_screen() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        ws.terms.aim_history("%2", 3, 100, 27, 48);
+        ws.terms.fill_history("%2", 3, 27, 48, Some(b"old"));
+        assert_eq!(ws.terms.history_offset("%2"), Some(3));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ui.mode, Mode::Interactive);
+        assert_eq!(ws.terms.history_offset("%2"), None, "typing is about the live screen");
+    }
+
+    /// Swap the workspace's screens for ones whose clipboard writes are
+    /// collected instead of written at the terminal running the tests.
+    fn collect_clipboard(ws: &mut TestWs) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let sink = copied.clone();
+        ws.terms = Terms::with_clipboard(Box::new(move |payload: &[u8]| {
+            sink.lock().unwrap().push(payload.to_vec());
+        }));
+        ws.terms.ensure("%1", 27, 48);
+        ws.terms.ensure("%2", 27, 48);
+        copied
+    }
+
+    #[test]
+    fn a_drag_inside_a_pane_that_did_not_ask_for_the_mouse_selects_and_copies_on_release() {
+        use crate::copy::Selection;
+        use ttree_core::input::osc52_payload;
+        let (mut ws, mut ui, a, _b) = two_panes();
+        let copied = collect_clipboard(&mut ws);
+        OutputSink::output(&*ws.terms, "%1", b"hello world\r\nsecond line");
+
+        // The left pane's content starts at column 1, row 1.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        assert_eq!(ui.selection, Some(Selection { id: a, anchor: (0, 0), head: (0, 0) }));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 5, 1));
+        assert_eq!(ui.selection.map(|s| s.head), Some((4, 0)));
+        assert!(copied.lock().unwrap().is_empty(), "nothing is copied before the button is up");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 5, 2));
+        assert_eq!(*copied.lock().unwrap(), vec![osc52_payload("hello world\nsecon")]);
+        assert_eq!(ws.asked, vec![Action::FocusNode(a)], "the program and tmux heard nothing");
+        assert!(ws.notes.last().is_some_and(|n| n.contains("copied")), "{:?}", ws.notes);
+        // What was copied stays highlighted until the next key.
+        assert!(ui.selection.is_some());
+        press(&mut ws, &mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.selection, None);
+
+        // Or the next click, and a click alone selects and copies nothing.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 3, 1));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 3, 1));
+        assert!(ui.selection.is_some());
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        // The press may start a selection of its own there, but nothing of the
+        // old one is left.
+        assert!(
+            !ui.selection.is_some_and(|s| s.id == a || !s.is_click()),
+            "a click elsewhere clears it: {:?}",
+            ui.selection
+        );
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 70, 10));
+        assert_eq!(ui.selection, None);
+        assert_eq!(copied.lock().unwrap().len(), 2, "the click copied something");
+
+        // A drag past the pane's edge still selects in the pane it began in.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 7, 1));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 80, 1));
+        assert_eq!(ui.selection.map(|s| (s.id, s.head)), Some((a, (47, 0))));
+    }
+
+    #[test]
+    fn a_drag_in_a_program_that_asked_for_the_mouse_is_its_own_not_a_selection() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        let copied = collect_clipboard(&mut ws);
+        OutputSink::output(&*ws.terms, "%2", b"text\x1b[?1002h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 52, 1));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 55, 1));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 55, 1));
+        assert_eq!(ui.selection, None);
+        assert!(copied.lock().unwrap().is_empty());
+        let sent =
+            ws.asked.iter().filter(|a| matches!(a, Action::InputTo { node, .. } if *node == b));
+        assert_eq!(
+            sent.count(),
+            3,
+            "press, drag and release all reach the program: {:?}",
+            ws.asked
+        );
     }
 
     #[test]

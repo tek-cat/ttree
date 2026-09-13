@@ -64,6 +64,8 @@ pub struct RenderCtx<'a> {
     pub prefix_label: &'a str,
     /// A yes/no question in progress, such as confirming a close.
     pub confirm: Option<&'a str>,
+    /// Text selected in a pane, highlighted over its cells.
+    pub selection: Option<crate::copy::Selection>,
 }
 
 /// Where everything goes on screen.
@@ -255,7 +257,13 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     };
 
     // The title carries the facts that change how the pane behaves: extra tmux
-    // panes inside the window, flow control kicking in.
+    // panes inside the window, flow control kicking in, and how far back into
+    // its history it is scrolled.
+    let (paused, history) = ctx
+        .terms
+        .get(&leaf.pane)
+        .and_then(|t| t.lock().ok().map(|t| (t.paused, t.history_offset())))
+        .unwrap_or((false, None));
     let mut title = String::new();
     title.push(' ');
     if leaf.title.is_empty() {
@@ -267,12 +275,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         // Only the active pane is drawn, so say so, and say how to fix it.
         title.push_str(&format!(" [{} tmux panes, u unpacks]", leaf.panes));
     }
-    if ctx
-        .terms
-        .get(&leaf.pane)
-        .map(|t| t.lock().map(|t| t.paused).unwrap_or(false))
-        .unwrap_or(false)
-    {
+    if let Some(offset) = history {
+        title.push_str(&format!(" [history -{offset}]"));
+    }
+    if paused {
         title.push_str(" [paused]");
     }
     title.push(' ');
@@ -308,7 +314,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         return;
     };
     let Ok(guard) = term.lock() else { return };
-    let screen = guard.parser.screen();
+    // A pane scrolled back shows its history view; its live screen keeps
+    // taking output underneath.
+    let screen = guard.shown();
+    let scrolled_back = guard.history_offset().is_some();
 
     // A screen whose size does not match the rect is a pane tmux has not been
     // told about yet (mid-drag, or one frame behind a resize). Clearing first
@@ -322,13 +331,33 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     // cell inverts back, so the cursor you are typing at disappears.
     let cursor = tui_term::widget::Cursor::default().visibility(false);
     frame.render_widget(tui_term::widget::PseudoTerminal::new(screen).cursor(cursor), content);
+    // A press alone is not a selection yet, so it marks no cell.
+    if let Some(selection) = ctx.selection.filter(|s| s.id == id && !s.is_click()) {
+        highlight(frame, content, &selection);
+    }
 
-    // And only where keys actually go: in normal mode they are commands.
+    // And only where keys actually go: in normal mode they are commands, and
+    // nothing is typed into history.
     let typing = matches!(ctx.mode, Mode::Interactive | Mode::Prefix);
-    if focused && typing && !screen.hide_cursor() {
+    if focused && typing && !scrolled_back && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
         if row < content.height && col < content.width {
             frame.set_cursor_position((content.x + col, content.y + row));
+        }
+    }
+}
+
+/// Show a selection by reversing the cells it covers over what the pane drew,
+/// as a terminal does: a cell already in reverse video reads normal inside it.
+fn highlight(frame: &mut Frame, content: Rect, selection: &crate::copy::Selection) {
+    let buffer = frame.buffer_mut();
+    for row in 0..content.height {
+        for col in 0..content.width {
+            if selection.contains(col, row) {
+                if let Some(cell) = buffer.cell_mut((content.x + col, content.y + row)) {
+                    cell.modifier ^= Modifier::REVERSED;
+                }
+            }
         }
     }
 }
@@ -712,6 +741,7 @@ mod tests {
     struct Harness {
         tree: Tree,
         terms: std::sync::Arc<Terms>,
+        selection: Option<crate::copy::Selection>,
     }
 
     fn harness() -> (Harness, NodeId, NodeId) {
@@ -720,7 +750,7 @@ mod tests {
         let terms = Terms::new();
         terms.ensure("%1", 22, 38);
         terms.ensure("%2", 22, 38);
-        (Harness { tree, terms }, a, b)
+        (Harness { tree, terms, selection: None }, a, b)
     }
 
     /// Draw with the sidebar hidden, which is what the pane-level tests want:
@@ -791,6 +821,7 @@ mod tests {
                     sidebar: SidebarCtx { prefs, rows, selected, offset: 0 },
                     prefix_label: "C-b",
                     confirm,
+                    selection: h.selection,
                 };
                 render(frame, &ctx, &mut fx);
             })
@@ -901,6 +932,56 @@ mod tests {
         ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"hello from tmux");
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
         assert!(out.contains("hello from tmux"), "{out}");
+    }
+
+    #[test]
+    fn a_scrolled_back_pane_draws_its_history_and_says_how_far_back() {
+        let (h, _a, _b) = harness();
+        let area = Rect::new(0, 0, 80, 24);
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"live output");
+        h.terms.aim_history("%1", 42, 100, 22, 38);
+        h.terms.fill_history("%1", 42, 22, 38, Some(b"\x1b[H\x1b[2JLINE-7"));
+        let out = draw(&h, area, Mode::Normal, None, false);
+        assert!(out.contains("LINE-7"), "{out}");
+        assert!(!out.contains("live output"), "the live screen shows through:\n{out}");
+        assert!(out.contains("left [history -42]"), "the chrome does not say so:\n{out}");
+
+        // History has no cursor to type at, even in the focused pane inside it.
+        h.terms.aim_history("%2", 3, 100, 22, 38);
+        h.terms.fill_history("%2", 3, 22, 38, Some(b"old"));
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let typing = render_to(&h, area, Mode::Interactive, None, false, hidden, &[], None, None);
+        assert!(!typing.backend().cursor_visible(), "a cursor was placed over history");
+
+        h.terms.close_history("%1");
+        let out = draw(&h, area, Mode::Normal, None, false);
+        assert!(out.contains("live output") && !out.contains("left [history"), "{out}");
+    }
+
+    #[test]
+    fn a_selection_is_drawn_reversed_over_exactly_its_cells() {
+        let (mut h, a, b) = harness();
+        ttree_core::control_mode::OutputSink::output(&*h.terms, "%1", b"hello world\r\nnext");
+        let area = Rect::new(0, 0, 80, 24);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let rects = h.tree.layout(body_area(area, &hidden));
+        let (left, right) = (content_rect(rects[a]), content_rect(rects[b]));
+        h.selection = Some(crate::copy::Selection { id: a, anchor: (6, 0), head: (1, 1) });
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let reversed =
+            |x: u16, y: u16| t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED);
+        assert!(!reversed(left.x + 5, left.y), "before the start");
+        assert!((6..left.width).all(|c| reversed(left.x + c, left.y)), "the rest of the first row");
+        assert!(reversed(left.x, left.y + 1) && reversed(left.x + 1, left.y + 1));
+        assert!(!reversed(left.x + 2, left.y + 1), "after the end");
+        assert!(!reversed(right.x + 6, right.y), "only in the pane it belongs to");
+        // The text itself is still there under the highlight.
+        assert_eq!(t.backend().buffer()[(left.x + 6, left.y)].symbol(), "w");
+
+        // A press that has not moved marks nothing.
+        h.selection = Some(crate::copy::Selection::new(a, (6, 0)));
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        assert!(!t.backend().buffer()[(left.x + 6, left.y)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
