@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use ttree_core::tmux_socket::{self, TmuxSocket};
 use crate::persist;
 use crate::sidebar;
 use crate::terms::{Terms, Wake};
-use crate::tmux_tile::{self, Session};
+use crate::tmux_tile::{self, Session, WindowInfo};
 use crate::tree::{content_rect, Direction, Layout, Leaf, NodeId, Tree};
 
 /// Every way the workspace can change.
@@ -121,6 +122,13 @@ pub enum Action {
         node: NodeId,
         lines: i32,
     },
+    /// Send a pane, or every pane in a selected container, to another
+    /// workspace, named or by its number in the workspaces list. Its tmux
+    /// windows move there with their processes and leave this layout.
+    SendToWorkspace {
+        node: NodeId,
+        target: String,
+    },
 }
 
 /// tmux notifications, queued for the render loop.
@@ -131,8 +139,20 @@ pub enum Action {
 /// shows up immediately.
 #[derive(Default)]
 pub struct Notifications {
-    queue: Mutex<VecDeque<Notification>>,
+    queue: Mutex<Queue>,
     wake: Mutex<Option<Arc<Wake>>>,
+    /// The last connection number handed out.
+    issued: AtomicU64,
+}
+
+/// Queued notifications, and the one connection they are taken from.
+#[derive(Default)]
+struct Queue {
+    /// A switch attaches to the new session before letting go of the old
+    /// connection, and the old one's `%exit` must not read as the new one
+    /// dropping, so only this connection's notifications are queued.
+    connection: u64,
+    notes: VecDeque<Notification>,
 }
 
 impl Notifications {
@@ -142,9 +162,26 @@ impl Notifications {
         }
     }
 
-    fn push(&self, note: Notification) {
+    /// A number for a new connection, whose notifications are dropped until
+    /// [`Notifications::make_current`] is called with it.
+    fn issue(&self) -> u64 {
+        self.issued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Take notifications from this connection only, from now on, dropping
+    /// whatever another one queued. Under the queue's lock, so no push can
+    /// check the old connection and land after the switch.
+    fn make_current(&self, connection: u64) {
         if let Ok(mut q) = self.queue.lock() {
-            q.push_back(note);
+            q.connection = connection;
+            q.notes.clear();
+        }
+    }
+
+    fn push(&self, connection: u64, note: Notification) {
+        match self.queue.lock() {
+            Ok(mut q) if q.connection == connection => q.notes.push_back(note),
+            _ => return,
         }
         if let Ok(wake) = self.wake.lock() {
             if let Some(wake) = wake.as_ref() {
@@ -154,8 +191,17 @@ impl Notifications {
     }
 
     fn drain(&self) -> Vec<Notification> {
-        self.queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+        self.queue.lock().map(|mut q| q.notes.drain(..).collect()).unwrap_or_default()
     }
+}
+
+/// What arriving in a workspace found, for the note that says so.
+struct Arrival {
+    /// The sidebar saved with the layout, if there was a layout.
+    sidebar: Option<sidebar::Prefs>,
+    restored: bool,
+    /// Saved panes whose windows are gone.
+    gone: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +219,10 @@ pub struct Engine {
     pub tree: Tree,
     pub terms: Arc<Terms>,
     pub session: Session,
+    /// The session to put back if ttree-tile crashes, shared with the panic
+    /// hook. Kept in step with `session`, so a crash after a switch restores
+    /// the session being tiled, not the one ttree-tile started on.
+    pub current_session: Arc<Mutex<Session>>,
     pub socket: TmuxSocket,
     /// Where pane output goes. Held so a reconnect re-attaches the same sink:
     /// for a lone instance this is just the terminal table, and for one with
@@ -228,25 +278,11 @@ impl Engine {
         let session = Session::ensure(&socket, session_name, content.width, content.height).await?;
         let (ctl, notes) = ControlClient::attach(&socket, &session.id, sink.clone()).await?;
         let notifications = Arc::new(Notifications::default());
-        forward_notifications(notes, notifications.clone());
-
-        let layout_file = persist::layout_path(session_name, &socket.slug());
-        let snapshot_dir = persist::snapshot_dir();
-        let saved = if restore {
-            layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
-        } else {
-            None
-        };
+        let connection = notifications.issue();
+        notifications.make_current(connection);
+        forward_notifications(notes, notifications.clone(), connection);
 
         let live = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
-        // tmux cannot create a session without a window, so a session made just
-        // now holds a shell nobody asked for yet.
-        let starter = if session.created { live.first().map(|w| w.window.clone()) } else { None };
-        let mut tree = match &saved {
-            Some(s) => persist::from_saved(s),
-            None => Tree::new(Layout::SplitH),
-        };
-        let plan = persist::reconcile(&mut tree, &live);
         let (rules, rules_error) = match crate::restore::config_path() {
             Some(path) => match crate::restore::load(&path) {
                 Ok(rules) => (rules, None),
@@ -256,8 +292,9 @@ impl Engine {
         };
 
         let mut engine = Engine {
-            tree,
+            tree: Tree::new(Layout::SplitH),
             terms,
+            current_session: Arc::new(Mutex::new(session.clone())),
             session,
             socket,
             sink,
@@ -266,8 +303,8 @@ impl Engine {
             rects: SecondaryMap::new(),
             area,
             status: Status::Live,
-            layout_file,
-            sidebar: saved.as_ref().map(|s| s.sidebar.clone()).unwrap_or_default(),
+            layout_file: None,
+            sidebar: sidebar::Prefs::default(),
             layout_unsaved: None,
             retry_at: None,
             message: None,
@@ -275,52 +312,289 @@ impl Engine {
             closed: Vec::new(),
             ended: None,
             rules,
-            starter,
-            snapshot_dir,
+            starter: None,
+            snapshot_dir: persist::snapshot_dir(),
             own_pane: None,
         };
         if let Some(e) = rules_error {
             engine.note(format!("restore rules ignored: {e}"));
         }
+        let arrival = engine.load_workspace(&live, restore).await?;
+        if let Some(prefs) = arrival.sidebar.clone() {
+            engine.sidebar = prefs;
+        }
+        engine.note_arrival(&arrival, false);
+        Ok(engine)
+    }
+
+    /// Build the tree for the session the engine has just attached to: its
+    /// layout file, reconciled against the windows it really has.
+    ///
+    /// Starting and switching both come through here, so a workspace switched
+    /// to comes back exactly as one started on does: what still runs is
+    /// reattached and seeded from tmux, saved panes whose windows are gone are
+    /// dropped, windows the layout never saw are appended, and an empty
+    /// workspace gets one shell.
+    async fn load_workspace(&mut self, live: &[WindowInfo], restore: bool) -> Result<Arrival> {
+        self.layout_file = persist::layout_path(&self.session.name, &self.socket.slug());
+        let saved = if restore {
+            self.layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
+        } else {
+            None
+        };
+        // tmux cannot create a session without a window, so a session made just
+        // now holds a shell nobody asked for yet.
+        self.starter =
+            if self.session.created { live.first().map(|w| w.window.clone()) } else { None };
+        let mut tree = match &saved {
+            Some(s) => persist::from_saved(s),
+            None => Tree::new(Layout::SplitH),
+        };
+        let plan = persist::reconcile(&mut tree, live);
+        self.tree = tree;
+        // Node ids only mean something in the tree they came from.
+        self.rects = SecondaryMap::new();
+        self.closed.clear();
 
         // Reattach to what is still running. A pane whose window is gone is not
         // brought back by itself: starting programs happens only when the user
         // restores a snapshot.
-        for info in &live {
-            if let Some(id) = engine.tree.leaf_by_window(&info.window) {
-                engine.adopt(id, info);
-                engine.ensure_key(id, info);
+        for info in live {
+            if let Some(id) = self.tree.leaf_by_window(&info.window) {
+                self.adopt(id, info);
+                self.ensure_key(id, info);
             }
         }
         let gone = plan.respawn.len();
         for id in plan.respawn {
-            engine.tree.close(id);
+            self.tree.close(id);
         }
         // An empty workspace (no saved layout, nothing running) starts with one
         // shell, because a tiling manager with nothing in it cannot be used.
-        if engine.tree.leaves().is_empty() {
-            engine.spawn_first_leaf().await?;
+        if self.tree.leaves().is_empty() {
+            self.spawn_first_leaf().await?;
         }
         // Start on a pane, never on a container: a fresh tree's focus is its
         // root, which would otherwise be a selected workspace.
-        if !engine.tree.is_leaf(engine.tree.focused) {
-            if let Some(first) =
-                engine.tree.focused_leaf().or(engine.tree.leaves().first().copied())
-            {
-                engine.tree.focus(first);
+        if !self.tree.is_leaf(self.tree.focused) {
+            if let Some(first) = self.tree.focused_leaf().or(self.tree.leaves().first().copied()) {
+                self.tree.focus(first);
             }
         }
-        let snapshot =
-            engine.snapshot_dir.as_deref().is_some_and(|d| !persist::list_snapshots(d).is_empty());
-        if gone > 0 {
+        let restored = saved.is_some();
+        Ok(Arrival { sidebar: saved.map(|s| s.sidebar), restored, gone })
+    }
+
+    /// Say what arriving in a workspace found.
+    fn note_arrival(&mut self, arrival: &Arrival, switched: bool) {
+        let name = self.session.name.clone();
+        if arrival.gone > 0 {
+            let snapshot = self
+                .snapshot_dir
+                .as_deref()
+                .is_some_and(|d| !persist::list_snapshots(d).is_empty());
             let hint = if snapshot { "; press R to pick a snapshot to restore" } else { "" };
-            engine.note(format!("{gone} panes from last time are gone{hint}"));
-        } else if engine.session.created {
-            engine.note(format!("created tmux session {session_name}"));
-        } else if saved.is_some() {
-            engine.note(format!("reattached {} panes", engine.tree.leaves().len()));
+            self.note(format!("{} panes from last time are gone{hint}", arrival.gone));
+        } else if self.session.created && switched {
+            self.note(format!("created workspace {name}"));
+        } else if self.session.created {
+            self.note(format!("created tmux session {name}"));
+        } else if switched {
+            self.note(format!("switched to {name}"));
+        } else if arrival.restored {
+            self.note(format!("reattached {} panes", self.tree.leaves().len()));
         }
-        Ok(engine)
+    }
+
+    /// Make `session` the one being tiled, and the one a crash puts back.
+    fn set_session(&mut self, session: Session) {
+        self.share_session(&session);
+        self.session = session;
+    }
+
+    /// Tell the panic hook which session to put back.
+    fn share_session(&self, session: &Session) {
+        let mut shared = self.current_session.lock().unwrap_or_else(|e| e.into_inner());
+        *shared = session.clone();
+    }
+
+    /// Move from the session being tiled to `name`, creating it if it does not
+    /// exist.
+    ///
+    /// The session left is handed back the way exiting hands it back (layout
+    /// saved, window sizes re-fitted, then its options restored) before the
+    /// next one is set up, so only one session is ever in ttree-tile's hands.
+    /// The old control connection stays attached until the new one has
+    /// answered a command, so when the new one fails the old session is simply
+    /// set up again and nothing it was showing stopped streaming. `Err` means
+    /// the engine is still on the workspace it was on.
+    ///
+    /// The coordination socket and followers are the caller's: see
+    /// `switch_workspace` in the app.
+    pub async fn switch_to(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("a workspace needs a name");
+        }
+        if name == self.session.name {
+            return Ok(());
+        }
+        self.save_layout_now();
+        // Resizes are sent without waiting for their replies, and one still
+        // queued when the session is handed back would set `window-size
+        // manual` again as it lands. A reply means tmux has run everything
+        // sent before it.
+        if let Some(ctl) = &self.ctl {
+            let _ = ctl.command("display-message -p settled").await;
+        }
+        self.session.restore_blocking(&self.socket);
+
+        let content = content_rect(self.area);
+        let target = match Session::ensure(&self.socket, name, content.width, content.height).await
+        {
+            Ok(target) => target,
+            Err(e) => {
+                self.stay().await;
+                return Err(anyhow::anyhow!("could not open workspace {name}: {e:#}"));
+            }
+        };
+        // From here a crash leaves the target in ttree-tile's hands, not the
+        // session handed back just now.
+        self.share_session(&target);
+
+        let connection = self.notifications.issue();
+        let attached = async {
+            let (ctl, notes) =
+                ControlClient::attach(&self.socket, &target.id, self.sink.clone()).await?;
+            forward_notifications(notes, self.notifications.clone(), connection);
+            // tmux acknowledging the attach does not mean the connection
+            // lasts: something can end the session the moment a client
+            // arrives. A reply over the new connection is what shows it works,
+            // and the window list is needed anyway.
+            let live = tmux_tile::list_windows(&ctl, &target.id).await?;
+            anyhow::Ok((ctl, live))
+        }
+        .await;
+        let (ctl, live) = match attached {
+            Ok(attached) => attached,
+            Err(e) => {
+                target.restore_blocking(&self.socket);
+                self.stay().await;
+                return Err(anyhow::anyhow!("could not open workspace {name}: {e:#}"));
+            }
+        };
+
+        self.notifications.make_current(connection);
+        // Dropping the old connection ends it, and its panes' screens go too:
+        // nothing arrives for them any more.
+        self.ctl = Some(ctl);
+        for id in self.tree.leaves() {
+            let pane = self.tree.leaf(id).map(|l| l.pane.clone()).unwrap_or_default();
+            if !pane.is_empty() {
+                self.terms.remove(&pane);
+            }
+        }
+        self.set_session(target);
+        self.status = Status::Live;
+        self.retry_at = None;
+        self.windows_stale = false;
+        self.layout_unsaved = None;
+        let arrival = self.load_workspace(&live, true).await?;
+        self.note_arrival(&arrival, true);
+        Ok(())
+    }
+
+    /// Carry on in the session a failed switch handed back: set it up again
+    /// and push every pane's size, since handing it back let tmux re-fit its
+    /// windows.
+    async fn stay(&mut self) {
+        let session = self.session.clone();
+        self.share_session(&session);
+        if let Err(e) = session.reclaim(&self.socket).await {
+            self.note(format!("could not set {} up again: {e:#}", session.name));
+        }
+        for id in self.tree.leaves() {
+            if let Some(leaf) = self.tree.leaf_mut(id) {
+                leaf.rect = Rect::default();
+            }
+        }
+    }
+
+    /// Send a pane, or every pane in a selected container, to another
+    /// workspace.
+    ///
+    /// `move-window` keeps each pane's id, process and scrollback, and the
+    /// window keeps its key, so the workspace it lands in adopts it as a new
+    /// window the next time it is shown, as it adopts any window its layout
+    /// has not seen. Sending every pane is refused: the session would end with
+    /// its last window, and this workspace with it.
+    async fn send_to_workspace(&mut self, node: NodeId, target: &str) -> Result<()> {
+        let list = crate::workspaces::list(&self.socket).await;
+        let dest = match crate::workspaces::resolve_target(target, &list) {
+            Ok(dest) => dest.clone(),
+            Err(why) => {
+                self.note(why);
+                return Ok(());
+            }
+        };
+        if dest.id == self.session.id {
+            self.note(format!("already in {}", dest.name));
+            return Ok(());
+        }
+        let moving: Vec<NodeId> = self
+            .tree
+            .subtree(node)
+            .into_iter()
+            .filter(|id| self.tree.leaf(*id).is_some_and(|l| !l.window.is_empty()))
+            .collect();
+        if moving.is_empty() {
+            return Ok(());
+        }
+        if moving.len() >= self.tree.leaves().len() {
+            self.note(format!(
+                "not sending every pane to {}: this workspace would end with nothing in it",
+                dest.name
+            ));
+            return Ok(());
+        }
+
+        let mut sent = 0;
+        let mut failure = None;
+        for id in moving {
+            let Some((window, pane)) =
+                self.tree.leaf(id).map(|l| (l.window.clone(), l.pane.clone()))
+            else {
+                continue;
+            };
+            let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+            // Re-fitted before it goes: in a workspace nobody is showing,
+            // nothing would ever size it again.
+            let _ = ctl.send(tmux_tile::refit_window_cmd(&window));
+            let failed = match ctl.command(tmux_tile::send_window_cmd(&window, &dest.id)).await {
+                Ok(reply) if reply.error => Some(reply.text()),
+                Ok(_) => None,
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(why) = failed {
+                failure = Some(format!("could not send {window} to {}: {why}", dest.name));
+                break;
+            }
+            // Out of the tree only: closing it the usual way kills its window,
+            // which is the one thing that must not happen to it.
+            self.tree.close(id);
+            self.terms.remove(&pane);
+            sent += 1;
+        }
+        if sent > 0 {
+            self.layout_unsaved = Some(Instant::now());
+        }
+        if let Some(why) = failure {
+            self.windows_stale = true;
+            anyhow::bail!(why);
+        }
+        let panes = if sent == 1 { "1 pane".to_string() } else { format!("{sent} panes") };
+        self.note(format!("sent {panes} to {}", dest.name));
+        Ok(())
     }
 
     fn adopt(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
@@ -635,6 +909,9 @@ impl Engine {
             }
             Action::InputTo { node, bytes } => self.send_input(node, &bytes),
             Action::ScrollHistory { node, lines } => self.scroll_history(node, lines).await?,
+            Action::SendToWorkspace { node, target } => {
+                self.send_to_workspace(node, &target).await?
+            }
         }
         Ok(())
     }
@@ -1041,13 +1318,17 @@ impl Engine {
                 // Same session, set up again: keep the values from before
                 // ttree-tile first touched it, not the ones it set itself, or
                 // exiting would "restore" them to ours.
-                self.session = Session {
-                    previous_window_size: self.session.previous_window_size.take(),
-                    previous_detach_on_destroy: self.session.previous_detach_on_destroy.take(),
+                let previous_window_size = self.session.previous_window_size.take();
+                let previous_detach_on_destroy = self.session.previous_detach_on_destroy.take();
+                self.set_session(Session {
+                    previous_window_size,
+                    previous_detach_on_destroy,
                     ..session
-                };
+                });
                 self.ctl = Some(ctl);
-                forward_notifications(notes, self.notifications.clone());
+                let connection = self.notifications.issue();
+                self.notifications.make_current(connection);
+                forward_notifications(notes, self.notifications.clone(), connection);
                 // Whatever the panes printed while disconnected never arrived,
                 // so each screen is read from tmux again, once.
                 for id in self.tree.leaves() {
@@ -1357,20 +1638,23 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         | Action::UnpackAll
         | Action::Input(_)
         | Action::InputTo { .. }
-        | Action::ScrollHistory { .. } => return None,
+        | Action::ScrollHistory { .. }
+        | Action::SendToWorkspace { .. } => return None,
     };
     Some(changed)
 }
 
-/// Pump one control connection's notifications into the shared queue.
+/// Pump one control connection's notifications into the shared queue, under
+/// the number [`Notifications::issue`] gave that connection.
 fn forward_notifications(
     mut notes: tokio::sync::mpsc::UnboundedReceiver<Notification>,
     into: Arc<Notifications>,
+    connection: u64,
 ) {
     tokio::spawn(async move {
         while let Some(note) = notes.recv().await {
             let last = matches!(note, Notification::Exit { .. });
-            into.push(note);
+            into.push(connection, note);
             if last {
                 break;
             }

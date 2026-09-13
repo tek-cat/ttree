@@ -29,3 +29,4 @@ pub mod terms;
 pub mod tmux_layout;
 pub mod tmux_tile;
 pub mod tree;
+pub mod workspaces;
