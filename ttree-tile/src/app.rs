@@ -464,7 +464,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             KeyCode::Backspace => {
                 prompt.input.pop();
             }
-            KeyCode::Char(c) => prompt.input.push(c),
+            // A chord is not a letter: C-w or M-b typed `w` or `b` into the
+            // name, as ttree's own rename prompt once did.
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.push(c)
+            }
             _ => {}
         }
         return;
@@ -497,7 +503,8 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
     }
 
     let command = crate::keymap::resolve(ui.mode, &key);
-    if ui.mode == Mode::Prefix {
+    let after_prefix = ui.mode == Mode::Prefix;
+    if after_prefix {
         // One command per prefix, then back to typing into the pane.
         ui.mode = Mode::Interactive;
     }
@@ -515,6 +522,13 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
         }
         Command::Forward => {
             let mut bytes = Vec::new();
+            // The prefix was swallowed waiting for a command. With none for
+            // this key it goes through first, as ttree's preview sends it, or
+            // a nested tmux sees `c` instead of `prefix c`. A doubled prefix is
+            // the one exception: it sends exactly one.
+            if after_prefix && !ui.prefix.matches(&key) {
+                bytes.push(ui.prefix.byte);
+            }
             encode_key(&key, &mut bytes);
             if !bytes.is_empty() {
                 if let Some(node) = ws.tree().focused_leaf() {
@@ -1613,7 +1627,9 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
         Event::Paste(text) => {
             ui.dirty = true;
             if let Some(prompt) = &mut ui.prompt {
-                prompt.input.push_str(&text);
+                // Prompts are single-line: a pasted line break would end up
+                // inside a window name, as ttree strips it from its own fields.
+                prompt.input.extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
             } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
                 // A paste is typing, so it follows the same rule keys do: it
                 // reaches a pane only in interactive mode.
@@ -2100,12 +2116,59 @@ mod tests {
     }
 
     #[test]
-    fn alt_commands_still_work_from_inside_a_pane() {
-        let (mut ws, mut ui, _a, _b) = two_panes();
+    fn alt_chords_inside_a_pane_are_typed_not_run() {
+        let (mut ws, mut ui, _a, b) = two_panes();
         ui.mode = Mode::Interactive;
-        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
-        assert_eq!(ws.asked, vec![Action::Retype(Layout::Tabbed)]);
+        // Alt+b is backward-word in the shell; Alt+q used to quit ttree-tile.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert!(!ui.quit);
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: b"\x1bb".to_vec() },
+                Action::InputTo { node: b, bytes: b"\x1bq".to_vec() },
+            ]
+        );
         assert_eq!(ui.mode, Mode::Interactive);
+    }
+
+    #[test]
+    fn the_prefix_before_a_key_with_no_command_reaches_the_pane_with_it() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        ui.mode = Mode::Interactive;
+        // A key the prefix has no command for goes through as prefix then key,
+        // as ttree's preview sends it, so a nested tmux still gets `prefix c`.
+        ctrl(&mut ws, &mut ui, 'b');
+        press(&mut ws, &mut ui, KeyCode::Char('z'));
+        ctrl(&mut ws, &mut ui, 'b');
+        ctrl(&mut ws, &mut ui, 'a');
+        assert_eq!(
+            ws.asked,
+            vec![
+                Action::InputTo { node: b, bytes: vec![0x02, b'z'] },
+                Action::InputTo { node: b, bytes: vec![0x02, 0x01] },
+            ]
+        );
+        assert_eq!(ui.mode, Mode::Interactive);
+    }
+
+    #[test]
+    fn prompts_take_plain_characters_and_single_line_pastes() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        press(&mut ws, &mut ui, KeyCode::Char('i'));
+        press(&mut ws, &mut ui, KeyCode::Char('@'));
+        // A chord is not a letter: C-w and M-b must not type `w` and `b`.
+        ctrl(&mut ws, &mut ui, 'w');
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        // A pasted line break would end up inside a window name.
+        handle_event(&mut ws, &mut ui, Event::Paste("1\r\n2\n".into()), &mut area);
+        assert_eq!(ui.prompt.as_ref().unwrap().input, "@12");
+        // Shifted characters are still just characters.
+        on_key(&mut ws, &mut ui, KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        assert_eq!(ui.prompt.as_ref().unwrap().input, "@12X");
+        assert!(ws.asked.is_empty());
     }
 
     #[test]

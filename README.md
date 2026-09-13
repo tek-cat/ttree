@@ -56,8 +56,9 @@ ttree-tile --import @4            # pull an existing window in, still running
 - **`Enter` goes into the focused pane**, where every key reaches the program
   running there. Your tmux prefix is reserved exactly as it is in ttree's
   preview: `prefix d` comes back out, `prefix <key>` runs a command, and
-  `prefix prefix` sends one prefix through. `Alt+<key>` also runs a command from
-  inside a pane, if your compositor lets `Alt` reach the terminal.
+  `prefix prefix` sends one prefix through. A key the prefix has no command for
+  reaches the pane as prefix then key, and every `Alt` chord goes to the pane,
+  so shell word motions like `Alt+b` keep working.
 - A **sidebar** on the left shows the workspace's container tree, and `Tab`
   swaps it for every session and window on the tmux server, where `Enter` pulls
   the selected window in with its process still running. `t` shows or hides it;

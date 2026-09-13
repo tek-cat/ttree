@@ -14,9 +14,10 @@
 //!   runs that key's tiling command, and `prefix prefix` sends one prefix
 //!   through for a nested tmux.
 //!
-//! `Alt` plus a key also runs its command in interactive mode. It is a
-//! convenience rather than the main path, because a compositor (niri, sway,
-//! i3) often claims `Alt` for itself before the terminal ever sees it.
+//! In interactive mode every `Alt` chord goes to the pane. They used to run
+//! commands there too, which turned the shell's `Alt+b` word motion into a
+//! split and `Alt+q` into quitting; in normal mode `Alt+key` still means the
+//! key.
 //!
 //! One command table serves every mode; the modes only decide whether a key
 //! needs a modifier to reach it. [`resolve`] is pure, so the whole keymap is
@@ -33,7 +34,7 @@ pub enum Mode {
     /// Plain keys are tiling commands. Where ttree-tile starts.
     #[default]
     Normal,
-    /// Keys go to the focused pane; `Alt` or the prefix reach commands.
+    /// Keys go to the focused pane; the prefix reaches commands.
     Interactive,
     /// i3's resize mode: directions resize until Escape or Enter, then the
     /// view returns to whichever mode it came from.
@@ -111,18 +112,9 @@ pub fn resolve(mode: Mode, key: &KeyEvent) -> Command {
             }
             command_for(key)
         }
-        Mode::Interactive => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                match command_for(key) {
-                    // An unbound Alt key is a word motion in every shell.
-                    // Claiming it silently would be worse than not binding it.
-                    Command::Ignore | Command::EnterInteractive => Command::Forward,
-                    cmd => cmd,
-                }
-            } else {
-                Command::Forward
-            }
-        }
+        // Alt chords included: `Alt+b` is a word motion in every shell, and
+        // running a command for it split the pane mid-sentence.
+        Mode::Interactive => Command::Forward,
         Mode::Resize => resolve_resize(key),
         Mode::Prefix => {
             // A control-modified key is never a command here: that is how a
@@ -267,7 +259,6 @@ pub const HELP: &[(&str, &str)] = &[
     ("prefix d", "back to normal mode (prefix follows tmux)"),
     ("prefix <key>", "any normal-mode command"),
     ("prefix prefix", "send one prefix through, for nested tmux"),
-    ("Alt+<key>", "any normal-mode command, if Alt reaches the terminal"),
     ("", ""),
     ("Sidebar, sessions view", ""),
     ("j/k  h/l  Enter", "move / collapse, expand / import the window"),
@@ -396,17 +387,26 @@ mod tests {
     }
 
     #[test]
-    fn alt_still_reaches_commands_from_inside_a_pane() {
+    fn every_alt_chord_inside_a_pane_goes_to_the_pane() {
+        // Alt+b and Alt+f are word motions in every shell and readline, and
+        // Alt+q is bound in plenty of editors: claiming them split the pane or
+        // quit ttree-tile mid-sentence. Commands stay reachable through the
+        // prefix.
+        for c in ['b', 'f', 'q', 'x', 'l', 'w', 'd', '.'] {
+            assert_eq!(resolve(Mode::Interactive, &alt(c)), Command::Forward, "Alt+{c}");
+        }
         assert_eq!(
-            resolve(Mode::Interactive, &alt('l')),
-            Command::Do(Action::FocusDir(Direction::Right))
+            resolve(Mode::Interactive, &KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            Command::Forward
         );
-        assert_eq!(resolve(Mode::Interactive, &alt('x')), Command::Close);
-        // An unbound Alt key is a shell word motion and still goes through.
-        assert_eq!(resolve(Mode::Interactive, &alt('f')), Command::Forward);
         assert_eq!(
             resolve(Mode::Interactive, &KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
             Command::Forward
+        );
+        // Normal mode still reads Alt+key as the key.
+        assert_eq!(
+            resolve(Mode::Normal, &alt('l')),
+            Command::Do(Action::FocusDir(Direction::Right))
         );
     }
 

@@ -143,7 +143,11 @@ directly by tests.
   and tmux hears one `resize-window` per pane on release. A frozen snapshot is
   discarded as soon as its pane writes, so it can never show stale output.
 - **Normal mode first, and no modifier required.** Compositors such as niri
-  claim `Alt` before the terminal sees it, so `Alt` bindings are only an alias.
+  claim `Alt` before the terminal sees it, so commands never need `Alt`. In
+  normal mode `Alt+key` means the key; in interactive mode every `Alt` chord
+  goes to the pane (it once ran commands there, so `Alt+b` split the pane
+  instead of moving back a word), and the prefix is the only way to a command.
+  After the prefix, a key with no command is sent as prefix then key.
   Because commands are plain letters, the destructive one (`x`, close) asks
   first, and the harmless one (`q`, quit) does not: quitting leaves every pane
   running in tmux.
