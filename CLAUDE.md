@@ -241,6 +241,9 @@ directly by tests.
   While typing, letters are the query; `Enter` stops typing and then does what
   `Enter` does in that view, and `Esc` clears the filter before it means
   anything else. The filter is not persisted, and a view change drops it.
+  The wheel over the sidebar moves its selection in every view, as ttree's
+  does; in the workspace view the highlight is `Tree::focused`, so a notch
+  asks for `FocusNode` on the next row, and nothing at either end.
 - **The sidebar's state lives in `sidebar::Prefs`.** Shown, width, view,
   folded sessions (`collapsed`, a `BTreeSet` of session ids so an unchanged
   sidebar writes the same file) and the sessions view's cursor (`browse`) are

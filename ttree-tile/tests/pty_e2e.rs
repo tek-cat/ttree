@@ -931,6 +931,27 @@ fn slash_narrows_the_sidebar_as_you_type_and_esc_brings_it_back() {
 }
 
 #[test]
+fn the_wheel_over_the_workspace_sidebar_moves_the_selection() {
+    let (_tmux, mut tile) = two_panes("wheelside");
+    // The new pane on the right is selected. Rows: title, the root container,
+    // then the two panes on rows 2 and 3. One notch up, over the tree, selects
+    // the left pane, as the wheel moves ttree's own sidebar selection.
+    tile.send(&sgr(64, 5, 3, true));
+    std::thread::sleep(Duration::from_millis(250));
+    tile.type_in_pane(b"printf 'VIA-THE-WHEEL\\n'");
+    assert!(tile.wait_for("VIA-THE-WHEEL", Duration::from_secs(20)), "{}", tile.contents());
+    let line = tile
+        .contents()
+        .lines()
+        .find(|l| l.contains("VIA-THE-WHEEL"))
+        .unwrap_or_default()
+        .to_string();
+    let column = line.find("VIA-THE-WHEEL").unwrap_or(999);
+    assert!((SIDEBAR as usize..64).contains(&column), "the wheel did not move left: {line:?}");
+    tile.quit();
+}
+
+#[test]
 fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
     let (tmux, mut tile) = two_panes("bdrag");
     let before = widths(&tmux, "e2e");

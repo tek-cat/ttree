@@ -1217,11 +1217,22 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
                 RowKind::Window { .. } | RowKind::Snapshot(_) => ui.browse = Some(row.id()),
             }
         }
-        MouseEventKind::ScrollDown if ui.sidebar.view != View::Workspace => {
-            ui.browse = sidebar::step(&rows, ui.browse.as_deref(), 1);
-        }
-        MouseEventKind::ScrollUp if ui.sidebar.view != View::Workspace => {
-            ui.browse = sidebar::step(&rows, ui.browse.as_deref(), -1);
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+            let delta = if m.kind == MouseEventKind::ScrollDown { 1 } else { -1 };
+            if ui.sidebar.view == View::Workspace {
+                // This view's highlight is the selection itself, so the wheel
+                // moves that, the way it moves ttree's own sidebar selection.
+                let current = sidebar_selected(ws, ui, &rows).map(|i| rows[i].id());
+                let next = sidebar::step(&rows, current.as_deref(), delta);
+                if next.is_some() && next != current {
+                    let target = rows.iter().find(|r| Some(r.id()) == next).map(|r| r.kind.clone());
+                    if let Some(RowKind::Leaf(id) | RowKind::Container(id)) = target {
+                        ws.request(Action::FocusNode(id));
+                    }
+                }
+            } else {
+                ui.browse = sidebar::step(&rows, ui.browse.as_deref(), delta);
+            }
         }
         _ => {}
     }
@@ -3298,6 +3309,29 @@ mod tests {
         let question = ui.confirm.as_ref().map(|(q, _)| q.clone()).unwrap_or_default();
         assert!(question.contains("older"), "{question}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_wheel_over_the_workspace_view_moves_the_selection() {
+        let (mut ws, mut ui, a, b) = with_sidebar(shown(View::Workspace));
+        // A program that wants the mouse must not get a wheel meant for the tree.
+        wants_mouse(&ws, "%1");
+        wants_mouse(&ws, "%2");
+        assert_eq!(ws.tree.focused, b);
+        // Rows: the root on screen row 1, `left` on 2, `right` on 3.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 5, 3));
+        assert_eq!(ws.asked, vec![Action::FocusNode(a)], "up one row, as ttree's sidebar moves");
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.focused, a);
+
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 5, 3));
+        assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
+        settle(&mut ws, &mut ui);
+
+        // Already on the last row: nothing to ask for.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollDown, 5, 3));
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+        assert_eq!(ws.tree.focused, b);
     }
 
     // ---- the sidebar's remembered state ----

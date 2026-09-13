@@ -290,6 +290,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("", ""),
     ("Mouse", ""),
     ("click", "focus a pane, pick a tab or a sidebar row"),
+    ("wheel over the sidebar", "move its selection, in every view"),
     ("drag a border", "resize; panes reflow when you let go"),
     ("drag a pane frame", "re-parent it: edges split, the middle joins as a tab"),
 ];
