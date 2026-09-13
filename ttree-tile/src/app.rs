@@ -11,17 +11,22 @@ use crossterm::{
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use slotmap::SecondaryMap;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::signal::unix::Signal;
 use tokio::sync::mpsc;
 
 use crate::engine::{Action, Engine, Status};
@@ -80,8 +85,14 @@ pub struct Cli {
 }
 
 /// Parse the command line and run, as either the authority or a follower.
-pub async fn run() -> Result<()> {
+///
+/// Returns how the process should exit: success after quitting, or 128 plus
+/// the signal's number when SIGTERM, SIGHUP or SIGINT ended it.
+pub async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    // Registered before anything else, so a signal that arrives during
+    // startup waits for the loop instead of killing the process half set up.
+    let mut signals = Signals::new();
     let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone())
         .resolve_ambient(std::env::var("TMUX").ok().as_deref());
 
@@ -92,14 +103,53 @@ pub async fn run() -> Result<()> {
     let sock_path = crate::ipc::socket_path(&cli.session, &socket.slug())
         .context("resolving ttree's config directory for the coordination socket")?;
 
-    match crate::ipc::claim_or_connect(&sock_path).await? {
+    let signal = match crate::ipc::claim_or_connect(&sock_path).await? {
         crate::ipc::Role::Server(listener) => {
-            let result = run_server(&cli, socket, listener).await;
+            let result = run_server(&cli, socket, listener, &mut signals).await;
             // The socket file is ours: leave nothing for the next run to reclaim.
             let _ = std::fs::remove_file(&sock_path);
-            result
+            result?
         }
-        crate::ipc::Role::Client(stream) => run_client(&cli, socket, stream).await,
+        crate::ipc::Role::Client(stream) => run_client(&cli, socket, stream, &mut signals).await?,
+    };
+    Ok(signal.map(ExitCode::from).unwrap_or(ExitCode::SUCCESS))
+}
+
+/// The signals that end ttree-tile the way `q` does.
+///
+/// Without them, closing the terminal window (SIGHUP) or a plain `kill` ended
+/// the process on the spot: the session stayed in `window-size manual`, the
+/// layout went unsaved, followers hung, and the shell was left in raw mode.
+/// ttree restores its own pins on the same three signals.
+struct Signals {
+    streams: Option<(Signal, Signal, Signal)>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let streams = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(term), Ok(hup), Ok(int)) => Some((term, hup, int)),
+            _ => None,
+        };
+        Signals { streams }
+    }
+
+    /// The next signal, as the exit code a shell reports for a process it
+    /// killed: 128 plus the signal's number.
+    async fn next(&mut self) -> u8 {
+        let Some((term, hup, int)) = &mut self.streams else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+            _ = int.recv() => 130,
+        }
     }
 }
 
@@ -120,6 +170,19 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+        // Nothing here uses focus reporting, but an outer tmux, mosh or the
+        // terminal itself can leave mode 1004 on. Over a slow link crossterm
+        // can then split `\e[I` / `\e[O` into Escape, `[` and `I` keypresses,
+        // which in interactive mode reach the pane. ttree turns it off too.
+        let _ = execute!(io::stdout(), DisableFocusChange);
+        // Blank the alternate screen before the first frame. ratatui diffs
+        // against a buffer it assumes is empty and writes only the cells it
+        // paints, and mosh and GNU screen do not clear the alternate screen on
+        // entry, so whatever was there (a login greeting) showed through.
+        // ttree clears it for the same reason. A plain erase rather than
+        // `Terminal::clear`, which first asks the terminal where its cursor is
+        // and fails on one that does not answer.
+        execute!(io::stdout(), Clear(ClearType::All))?;
         // Ask the terminal to report modified keys unambiguously, as ttree
         // does. Without it Shift+Enter arrives as a plain `\r`, and Claude Code
         // in a pane submits instead of starting a new line. A terminal that
@@ -1134,7 +1197,8 @@ async fn run_server(
     cli: &Cli,
     socket: TmuxSocket,
     listener: tokio::net::UnixListener,
-) -> Result<()> {
+    signals: &mut Signals,
+) -> Result<Option<u8>> {
     let theme = Theme::from_socket(&socket).await;
     let prefix =
         Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
@@ -1200,6 +1264,8 @@ async fn run_server(
     // told about.
     let mut authority: Option<u64> = None;
     let mut last_snapshot = Instant::now();
+    let mut signal = None;
+    let mut draw_failed = None;
 
     let _ = ws.engine.relayout(ui.areas.body);
 
@@ -1312,7 +1378,13 @@ async fn run_server(
         ws.engine.save_layout_if_needed(Duration::from_millis(750));
         ui.fx.expire_frozen(Duration::from_secs(2));
 
-        maybe_draw(&mut terminal, &mut ws, &mut ui)?;
+        if let Err(e) = maybe_draw(&mut terminal, &mut ws, &mut ui) {
+            // The terminal went away, as it does when its window closes just
+            // before the SIGHUP arrives. tmux still has to be put back, so
+            // this ends the loop instead of returning past the cleanup.
+            draw_failed = Some(e);
+            break;
+        }
         if ui.quit {
             break;
         }
@@ -1328,19 +1400,29 @@ async fn run_server(
             }
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
+            // Straight out, without drawing again: after a SIGHUP there is no
+            // terminal left to draw on.
+            code = signals.next() => {
+                signal = Some(code);
+                break;
+            }
         }
     }
 
+    // Quitting, a signal and a lost terminal all leave the same way.
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
     // One last look at what every pane is running, for the saved layout.
     ws.engine.capture_all().await;
     ws.engine.shutdown();
     drop(guard);
+    if let Some(e) = draw_failed {
+        return Err(e);
+    }
     if let Some(why) = &ws.engine.ended {
         // Said after the terminal is restored, so it stays on screen.
         println!("ttree-tile: {why}. The layout is saved; run ttree-tile to start again.");
     }
-    Ok(())
+    Ok(signal)
 }
 
 /// Send one follower a full repaint of every pane.
@@ -1483,7 +1565,12 @@ fn spawn_acceptor(
 // Follower: renders the shared tree at its own size
 // ---------------------------------------------------------------------------
 
-async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStream) -> Result<()> {
+async fn run_client(
+    cli: &Cli,
+    socket: TmuxSocket,
+    stream: tokio::net::UnixStream,
+    signals: &mut Signals,
+) -> Result<Option<u8>> {
     let theme = Theme::from_socket(&socket).await;
     let prefix =
         Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
@@ -1544,6 +1631,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
     };
     let mut input = spawn_input_thread(wake.clone());
     let mut farewell = false;
+    let mut signal = None;
 
     loop {
         while let Ok(frame) = frames_rx.try_recv() {
@@ -1580,6 +1668,12 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
             Some(ev) = input.recv() => handle_event(&mut ws, &mut ui, ev, &mut term_area),
             _ = wake.wait() => {}
             _ = sleep_until(deadline) => {}
+            // A follower holds no tmux state, but it still owes its terminal
+            // a restore and the authority a goodbye.
+            code = signals.next() => {
+                signal = Some(code);
+                break;
+            }
         }
         // A terminal resize, a sidebar toggle and a divider drag all change the
         // area this follower gives its panes; any of them is worth telling.
@@ -1606,7 +1700,7 @@ async fn run_client(cli: &Cli, socket: TmuxSocket, stream: tokio::net::UnixStrea
              the panes are still running in tmux."
         );
     }
-    Ok(())
+    Ok(signal)
 }
 
 /// Apply one frame from the authority. `false` means it said goodbye.

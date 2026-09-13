@@ -3,8 +3,9 @@
 //! and a real PTY.
 
 use anyhow::Result;
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     ttree_tile::app::run().await
 }

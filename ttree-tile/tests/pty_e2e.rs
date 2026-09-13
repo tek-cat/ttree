@@ -130,6 +130,25 @@ impl TileProcess {
         self.raw.lock().map(|r| r.windows(needle.len()).any(|w| w == needle)).unwrap_or(false)
     }
 
+    /// Whether `then` was written somewhere after the first `first`.
+    fn wrote_after(&self, first: &[u8], then: &[u8]) -> bool {
+        let Ok(raw) = self.raw.lock() else { return false };
+        let Some(at) = raw.windows(first.len()).position(|w| w == first) else { return false };
+        raw[at + first.len()..].windows(then.len()).any(|w| w == then)
+    }
+
+    /// Wait for the process to exit, with its exit code.
+    fn exit_code(&mut self, timeout: Duration) -> Option<u32> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status.exit_code());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        None
+    }
+
     fn contents(&self) -> String {
         self.screen.read().map(|s| s.screen().contents()).unwrap_or_default()
     }
@@ -205,6 +224,17 @@ impl Drop for TileProcess {
     }
 }
 
+/// What ttree does to the terminal before its first frame, checked while the
+/// process still runs, since exiting writes some of the same bytes again.
+fn assert_terminal_prepared(tile: &TileProcess) {
+    // An outer tmux or mosh can leave focus reporting on, and its `\e[I` /
+    // `\e[O` then arrive split into Escape, `[` and `I` keypresses.
+    assert!(tile.wrote(b"\x1b[?1004l"), "focus reporting was not turned off");
+    // mosh and GNU screen do not clear the alternate screen on entry, and
+    // ratatui only draws cells it thinks changed, so old output shows through.
+    assert!(tile.wrote_after(b"\x1b[?1049h", b"\x1b[2J"), "the alternate screen was not cleared");
+}
+
 /// How many pane frames are on screen: every leaf draws a full border box, so
 /// its top-left corner is one per pane.
 fn pane_count(contents: &str) -> usize {
@@ -227,6 +257,7 @@ fn it_starts_in_normal_mode_and_enter_types_into_the_pane() {
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
     // The sidebar is there from the start, on the workspace view.
     assert!(tile.contents().starts_with(" Workspace"), "{}", tile.contents());
+    assert_terminal_prepared(&tile);
 
     // In normal mode, typing does not reach the pane. Digits are unbound, so
     // they would show up in the shell if they leaked.
@@ -440,6 +471,7 @@ fn a_second_instance_follows_the_first_at_its_own_size() {
     // follower rather than starting its own control connection.
     let mut second = TileProcess::spawn(&tmux, "shared", 100, 24, &[]);
     assert!(second.wait_for("NORMAL", Duration::from_secs(20)), "{}", second.contents());
+    assert_terminal_prepared(&second);
     assert!(
         second.wait_until(Duration::from_secs(15), |s| pane_count(s) == 2),
         "the follower should render the same two panes:\n{}",
@@ -591,6 +623,34 @@ fn exiting_the_last_pane_quits_and_leaves_other_sessions_alone() {
     assert_eq!(sessions.trim(), "theirs", "no fresh workspace, and theirs untouched: {sessions}");
     let clients = tmux.tmux(&["list-clients", "-F", "#{client_session}"]);
     assert!(clients.trim().is_empty(), "nothing should be attached anywhere: {clients}");
+}
+
+#[test]
+fn a_terminate_signal_quits_the_way_q_does() {
+    // Closing the terminal or a plain `kill` skipped every restore, leaving the
+    // session stuck in `window-size manual` and the shell in raw mode.
+    let tmux = TestTmux::new("sigterm");
+    tmux.tmux(&["new-session", "-d", "-s", "e2e", "-x", "100", "-y", "30", "cat"]);
+    tmux.tmux(&["set-option", "-t", "e2e", "window-size", "largest"]);
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+    let option = |name: &str| tmux.tmux(&["show-options", "-t", "e2e", "-v", name]);
+    assert_eq!(option("window-size").trim(), "manual");
+
+    let pid = tile.child.process_id().expect("a pid for the child");
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("running kill");
+    assert!(sent.success());
+    assert_eq!(tile.exit_code(Duration::from_secs(15)), Some(143), "{}", tile.contents());
+
+    assert_eq!(option("window-size").trim(), "largest", "window-size was not put back");
+    assert_eq!(option("detach-on-destroy").trim(), "", "detach-on-destroy was not put back");
+    assert!(tile.wrote(b"\x1b[?1049l"), "the terminal was left on the alternate screen");
+    let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
+    assert_eq!(windows.lines().count(), 1, "the pane should outlive ttree-tile: {windows}");
 }
 
 /// CPU time a process has used, in clock ticks, or `None` if it cannot be read.

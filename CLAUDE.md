@@ -181,6 +181,13 @@ directly by tests.
   Capture is event-driven (window rename, a due save, exit), never polled. The
   layout file is written `0600` because command lines can carry secrets, and
   `tile.toml` is refused if group- or world-writable.
+- **Signals quit the way `q` does.** SIGTERM, SIGHUP (the terminal closed) and
+  SIGINT are `tokio::signal` streams in the same `select!` as input, so they
+  take the one exit path: last capture, save, `Bye` to followers,
+  `Engine::shutdown`, terminal restore, then exit 143/129/130. A draw that
+  fails because the terminal is gone also breaks to that path rather than
+  returning past it. At startup both roles turn focus reporting off and clear
+  the alternate screen before the first frame, as ttree does.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.
