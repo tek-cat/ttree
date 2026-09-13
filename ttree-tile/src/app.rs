@@ -23,7 +23,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::Signal;
@@ -232,37 +232,26 @@ fn install_panic_hook(cleanup: Arc<dyn Fn() + Send + Sync>) {
     }));
 }
 
-/// How long the input thread waits for a key before checking whether it has
-/// been asked to leave the terminal alone.
-const INPUT_POLL: Duration = Duration::from_millis(100);
-
 /// Read terminal events on a dedicated thread.
 ///
 /// The loop has to wait on tmux output and socket traffic at the same time,
-/// so input arrives as messages like everything else. The thread waits with
-/// `event::poll` rather than blocking in `event::read`, because a blocked read
-/// cannot be called off: while `tmux attach-session` had the terminal it would
-/// have taken every other keystroke meant for tmux. See [`InputGate`].
+/// so input arrives as messages like everything else. The thread blocks in
+/// `event::read`, so an idle workspace wakes nothing at all; when the terminal
+/// is handed to `tmux attach-session`, [`InputGate::pause`] gets it out of that
+/// read and parks it, so it cannot take keystrokes meant for tmux.
 fn spawn_input_thread(wake: Arc<Wake>, gate: Arc<InputGate>) -> mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("ttree-tile-input".into())
         .spawn(move || loop {
-            if gate.hold() {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            match event::poll(INPUT_POLL) {
-                Ok(false) => {}
-                Ok(true) => match event::read() {
-                    Ok(ev) => {
-                        if tx.send(ev).is_err() {
-                            break;
-                        }
-                        wake.notify();
+            gate.hold();
+            match event::read() {
+                Ok(ev) => {
+                    if tx.send(ev).is_err() {
+                        break;
                     }
-                    Err(_) => break,
-                },
+                    wake.notify();
+                }
                 Err(_) => break,
             }
         })
@@ -275,8 +264,10 @@ fn spawn_input_thread(wake: Arc<Wake>, gate: Arc<InputGate>) -> mpsc::UnboundedR
 #[derive(Default)]
 struct InputGate {
     /// The loop wants the terminal left alone.
-    paused: AtomicBool,
-    /// The reader has seen that and is not reading.
+    paused: Mutex<bool>,
+    /// Wakes a parked reader when the terminal comes back.
+    resumed: Condvar,
+    /// The reader has seen the pause and is not reading.
     parked: AtomicBool,
 }
 
@@ -288,7 +279,8 @@ impl InputGate {
     /// if it never parked, which only happens when the thread is gone and so
     /// is not reading either.
     fn pause(&self, timeout: Duration) -> bool {
-        self.paused.store(true, Ordering::SeqCst);
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake_reader();
         let deadline = Instant::now() + timeout;
         while !self.parked.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
@@ -300,7 +292,13 @@ impl InputGate {
     }
 
     fn resume(&self) {
-        self.paused.store(false, Ordering::SeqCst);
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.resumed.notify_all();
+    }
+
+    #[cfg(test)]
+    fn is_paused(&self) -> bool {
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The reader's side: whether to leave the terminal alone for now.
@@ -310,11 +308,41 @@ impl InputGate {
     /// before it went back to reading.
     fn hold(&self) -> bool {
         self.parked.store(false, Ordering::SeqCst);
-        if self.paused.load(Ordering::SeqCst) {
-            self.parked.store(true, Ordering::SeqCst);
-            return true;
+        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if !*paused {
+            return false;
         }
-        false
+        // Parked on the condition variable, not a sleep loop: nothing wakes
+        // for as long as tmux has the terminal.
+        self.parked.store(true, Ordering::SeqCst);
+        while *paused {
+            paused = self.resumed.wait(paused).unwrap_or_else(|e| e.into_inner());
+        }
+        self.parked.store(false, Ordering::SeqCst);
+        true
+    }
+}
+
+/// Get the input thread out of a blocked `event::read`.
+///
+/// crossterm's Unix event source waits for SIGWINCH on the same poll as the
+/// terminal, so raising it on this process returns that read with a resize,
+/// which costs one relayout. A signal is the only way in: the read offers no
+/// way to be called off.
+fn wake_reader() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn raise(sig: i32) -> i32;
+        }
+        // The same number on Linux, macOS and the BSDs.
+        const SIGWINCH: i32 = 28;
+        // Delivers the signal to this process only. crossterm handles it, and
+        // where no handler is installed (a test) its default action is to be
+        // ignored.
+        unsafe {
+            raise(SIGWINCH);
+        }
     }
 }
 
@@ -3995,7 +4023,7 @@ mod tests {
                 &gate,
                 || {
                     // Nothing may still be reading the keys tmux is about to get.
-                    assert!(gate.paused.load(Ordering::SeqCst), "released before input paused");
+                    assert!(gate.is_paused(), "released before input paused");
                     steps.borrow_mut().push("release");
                 },
                 || {
@@ -4007,7 +4035,7 @@ mod tests {
             .await;
             assert_eq!(out, tmux_result);
             assert_eq!(*steps.borrow(), vec!["release", "tmux", "reclaim"], "{tmux_result:?}");
-            assert!(!gate.paused.load(Ordering::SeqCst), "input resumes either way");
+            assert!(!gate.is_paused(), "input resumes either way");
         }
     }
 

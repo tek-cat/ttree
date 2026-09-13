@@ -305,10 +305,11 @@ directly by tests.
   `switch-client`, as ttree does, and touches nothing. Otherwise `hand_over`
   pauses input, restores the terminal, runs `tmux attach-session` with `TMUX`
   unset, then re-enters the terminal, clears ratatui's buffer and resumes input,
-  whether tmux attached or failed. The input thread waits with `event::poll`
-  (100 ms) instead of blocking in `event::read`, because a blocked read cannot
-  be called off and would take keystrokes meant for tmux; `InputGate::pause`
-  returns only once the reader has parked. The workspace's own session is
+  whether tmux attached or failed. The input thread blocks in `event::read`,
+  so idle it wakes for nothing; a blocked read cannot be called off, so
+  `InputGate::pause` raises SIGWINCH on the process (crossterm's Unix source
+  polls for it beside the terminal, so the read returns with a resize) and
+  returns only once the reader has parked on a condition variable. The workspace's own session is
   refused. tmux options are untouched by attaching, so nothing needs restoring
   on the way back.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
