@@ -930,3 +930,117 @@ async fn renaming_a_pane_renames_its_tmux_window_and_the_name_sticks() {
     assert!(followed, "the title should follow tmux's automatic name again");
     assert_ne!(tmux_name(&tmux, &window).await, tricky);
 }
+
+#[tokio::test]
+async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says() {
+    let tmux = TestTmux::new("restorerule");
+    let area = Rect::new(0, 0, 100, 30);
+
+    // A program with a name no other test uses: a copy of `sleep`.
+    let dir = std::env::temp_dir().join(format!("ttree-restore-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sleep = std::process::Command::new("sh").args(["-c", "command -v sleep"]).output().unwrap();
+    let probe = dir.join("ttree-probe");
+    std::fs::copy(String::from_utf8_lossy(&sleep.stdout).trim(), &probe).unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+    let probe_str = probe.to_string_lossy().to_string();
+
+    // The user's rule for it, in the test's own config directory, private.
+    let config = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap()).join("ttree");
+    std::fs::create_dir_all(&config).unwrap();
+    let rules = config.join("tile.toml");
+    std::fs::write(
+        &rules,
+        format!("[[restore]]\nprogram = \"ttree-probe\"\nrun = \"{probe_str} {{args}}\"\n"),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.relayout(area);
+    let leaf = first_leaf(&engine);
+    let window = engine.tree.leaf(leaf).unwrap().window.clone();
+    // Started by tmux in that directory, as if typed there.
+    tmux.run(&["respawn-pane", "-k", "-c", &dir_str, "-t", &window, &format!("{probe_str} 600")])
+        .await;
+    let seen = eventually(&mut engine, Duration::from_secs(10), |_| false).await || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            engine.capture_all().await;
+            let l = engine.tree.leaf(leaf).unwrap();
+            if l.argv.as_ref().is_some_and(|a| a.first() == Some(&probe_str)) {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let l = engine.tree.leaf(leaf).unwrap().clone();
+    assert!(seen, "the probe was never seen running: {:?}", l.argv);
+    assert_eq!(l.cwd.as_deref(), Some(dir_str.as_str()));
+    assert_eq!(l.argv.as_deref(), Some(&[probe_str.clone(), "600".to_string()][..]));
+    let key = l.key.clone();
+    assert_eq!(key.len(), 16);
+    engine.save_layout_now();
+
+    // tmux dies; the next start brings the pane back through the rule.
+    tmux.run(&["kill-server"]).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.ended.is_none() && Instant::now() < deadline {
+        engine.drain_notifications();
+        engine.tick_reconnect().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    engine.shutdown();
+    drop(engine);
+
+    let (again, _terms) = start(&tmux, "tile", area, true).await;
+    let restored = again.tree.leaves()[0];
+    let window = again.tree.leaf(restored).unwrap().window.clone();
+    assert!(!window.is_empty(), "the pane was not respawned");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut command, mut path, mut pid) = (String::new(), String::new(), String::new());
+    while Instant::now() < deadline {
+        let out = tmux
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &window,
+                "#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}",
+            ])
+            .await;
+        let mut parts = out.trim().split('\t');
+        command = parts.next().unwrap_or_default().to_string();
+        path = parts.next().unwrap_or_default().to_string();
+        pid = parts.next().unwrap_or_default().to_string();
+        if command == "ttree-probe" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(command, "ttree-probe", "the rule did not bring the program back");
+    assert_eq!(path, dir_str, "the pane did not come back in its directory");
+    // The same id, handed to the pane.
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    let wanted = format!("TTREE_TILE_PANE={key}");
+    assert!(
+        environ.split(|b| *b == 0).any(|v| v == wanted.as_bytes()),
+        "the pane was not given its id"
+    );
+
+    // Nothing else came back with it: the shell tmux had to create along with
+    // the new session is gone.
+    let windows = tmux.windows_of("tile").await;
+    assert_eq!(windows.len(), again.tree.leaves().len(), "extra windows: {windows:?}");
+
+    let _ = std::fs::remove_file(&rules);
+    drop(again);
+    drop(tmux);
+    let _ = std::fs::remove_dir_all(&dir);
+}

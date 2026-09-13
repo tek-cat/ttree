@@ -164,6 +164,14 @@ directly by tests.
   window, and the `%window-renamed` notification keeps the leaf title in step.
   A ttree-tile-only label would be overwritten the next time tmux auto-renamed
   the window. An empty name sets `automatic-rename on` again.
+- **Restoring runs rules, never the layout file.** Each leaf records its
+  directory (`#{pane_current_path}`), its foreground argv (from `/proc`, via
+  the pane pid's `tpgid`) and a stable key. `restore.rs` turns an argv into a
+  command only through a user rule in `tile.toml`, run as `sh -c` argv so the
+  user's shell syntax never matters; a layout file alone can start nothing.
+  Capture is event-driven (window rename, a due save, exit), never polled. The
+  layout file is written `0600` because command lines can carry secrets, and
+  `tile.toml` is refused if group- or world-writable.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.

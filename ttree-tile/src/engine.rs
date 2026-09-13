@@ -171,6 +171,8 @@ pub struct Engine {
     closed: Vec<NodeId>,
     /// Set when the workspace itself is gone, with why. The view exits.
     pub ended: Option<String>,
+    /// What respawned panes' programs come back as; see [`crate::restore`].
+    rules: Vec<crate::restore::Rule>,
 }
 
 impl Engine {
@@ -196,12 +198,29 @@ impl Engine {
             None
         };
 
-        let live = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
+        let listed = tmux_tile::list_windows(&ctl, &session.id).await.unwrap_or_default();
+        // tmux cannot create a session without a window, so a session it made
+        // just now holds a placeholder shell. With a saved layout to bring back,
+        // that shell is not part of it; it goes once the panes are respawned.
+        let placeholders: Vec<String> = if session.created && saved.is_some() {
+            listed.iter().map(|w| w.window.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let live: Vec<tmux_tile::WindowInfo> =
+            listed.into_iter().filter(|w| !placeholders.contains(&w.window)).collect();
         let mut tree = match &saved {
             Some(s) => persist::from_saved(s),
             None => Tree::new(Layout::SplitH),
         };
         let plan = persist::reconcile(&mut tree, &live);
+        let (rules, rules_error) = match crate::restore::config_path() {
+            Some(path) => match crate::restore::load(&path) {
+                Ok(rules) => (rules, None),
+                Err(e) => (Vec::new(), Some(e)),
+            },
+            None => (Vec::new(), None),
+        };
 
         let mut engine = Engine {
             tree,
@@ -222,17 +241,34 @@ impl Engine {
             windows_stale: false,
             closed: Vec::new(),
             ended: None,
+            rules,
         };
+        if let Some(e) = rules_error {
+            engine.note(format!("restore rules ignored: {e}"));
+        }
 
         // Adopt what is alive, then bring back what is not.
         for info in &live {
             if let Some(id) = engine.tree.leaf_by_window(&info.window) {
                 engine.adopt(id, info);
+                engine.capture(id, info);
             }
         }
         for id in plan.respawn {
             if let Err(e) = engine.respawn(id).await {
                 engine.note(format!("could not respawn a pane: {e}"));
+            }
+        }
+        let respawned = engine
+            .tree
+            .leaves()
+            .iter()
+            .any(|id| engine.tree.leaf(*id).is_some_and(|l| !l.window.is_empty()));
+        if respawned {
+            if let Some(ctl) = engine.ctl.as_ref() {
+                for window in &placeholders {
+                    let _ = ctl.command(tmux_tile::kill_window_cmd(window)).await;
+                }
             }
         }
         // An empty workspace (no saved layout, nothing running) starts with one
@@ -277,9 +313,12 @@ impl Engine {
     }
 
     async fn spawn_first_leaf(&mut self) -> Result<()> {
-        let (window, pane) = self.new_window(None).await?;
+        let key = crate::restore::new_key();
+        let (window, pane) = self.new_window(&[], None, &key).await?;
+        self.tag_window(&window, &key);
         let root = self.tree.root;
-        let leaf = Leaf::new(window, pane.clone());
+        let mut leaf = Leaf::new(window, pane.clone());
+        leaf.key = key;
         let id = self.tree.push_leaf(root, leaf);
         let content = content_rect(self.area);
         self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
@@ -288,17 +327,41 @@ impl Engine {
         Ok(())
     }
 
-    async fn new_window(&self, command: Option<&str>) -> Result<(String, String)> {
+    async fn new_window(
+        &self,
+        command: &[String],
+        cwd: Option<&str>,
+        key: &str,
+    ) -> Result<(String, String)> {
         let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
-        tmux_tile::new_window(ctl, &self.session.id, command).await
+        tmux_tile::new_window(ctl, &self.session.id, command, cwd, Some(key)).await
     }
 
     /// Give a leaf from a saved layout, whose window no longer exists, a new
-    /// window running its saved command. This is how a restored layout comes
-    /// back after tmux itself went away.
+    /// window. This is how a restored layout comes back after tmux itself went
+    /// away.
+    ///
+    /// A command ttree-tile itself started the pane with runs again. Otherwise
+    /// a restore rule may bring back the program that was running, and with no
+    /// rule the pane is a shell again. Either way it starts in the directory it
+    /// was left in, under the same `TTREE_TILE_PANE` id.
     pub async fn respawn(&mut self, id: NodeId) -> Result<()> {
-        let command = self.tree.leaf(id).and_then(|l| l.command.clone());
-        let (window, pane) = self.new_window(command.as_deref()).await?;
+        let Some(leaf) = self.tree.leaf_mut(id) else { return Ok(()) };
+        if leaf.key.is_empty() {
+            leaf.key = crate::restore::new_key();
+        }
+        let (explicit, argv, cwd, key) =
+            (leaf.command.clone(), leaf.argv.clone(), leaf.cwd.clone(), leaf.key.clone());
+        let command = match explicit {
+            Some(command) => vec![command],
+            None => argv
+                .as_deref()
+                .and_then(|argv| crate::restore::command_for(&self.rules, argv))
+                .unwrap_or_default(),
+        };
+        let cwd = cwd.filter(|dir| std::path::Path::new(dir).is_dir());
+        let (window, pane) = self.new_window(&command, cwd.as_deref(), &key).await?;
+        self.tag_window(&window, &key);
         let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
         if let Some(leaf) = self.tree.leaf_mut(id) {
             leaf.window = window;
@@ -330,9 +393,13 @@ impl Engine {
                 let Some(target) = self.tree.focused_leaf().or(Some(self.tree.root)) else {
                     return Ok(());
                 };
-                let (window, pane) = self.new_window(command.as_deref()).await?;
+                let key = crate::restore::new_key();
+                let spawn: Vec<String> = command.iter().cloned().collect();
+                let (window, pane) = self.new_window(&spawn, None, &key).await?;
+                self.tag_window(&window, &key);
                 let mut leaf = Leaf::new(window, pane.clone());
                 leaf.command = command;
+                leaf.key = key;
                 let content = content_rect(self.area);
                 self.terms.ensure(&pane, content.height.max(1), content.width.max(1));
                 if layout.is_group() {
@@ -644,6 +711,10 @@ impl Engine {
                         leaf.title = name;
                     }
                     self.tree.mark_dirty(id);
+                    // Automatic renaming follows the foreground program, so a
+                    // rename is also when what a restore would bring back
+                    // changed. Look again.
+                    self.windows_stale = true;
                 }
             }
             Notification::WindowPaneChanged { window, pane } => {
@@ -736,6 +807,7 @@ impl Engine {
         for info in &live {
             match self.tree.leaf_by_window(&info.window) {
                 Some(id) => {
+                    self.capture(id, info);
                     let changed = self
                         .tree
                         .leaf(id)
@@ -753,6 +825,7 @@ impl Engine {
                     leaf.panes = info.panes;
                     let root = self.tree.root;
                     let id = self.tree.push_leaf(root, leaf);
+                    self.capture(id, info);
                     let content = content_rect(self.area);
                     self.terms.ensure(&info.pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
@@ -843,6 +916,59 @@ impl Engine {
                 self.status = Status::Reconnecting { attempts: attempt, reason };
             }
         }
+    }
+
+    /// Record where a pane is and what it is running, so a restore can bring
+    /// it back. Only a real change marks the layout unsaved; a program that is
+    /// momentarily unreadable keeps what was known.
+    fn capture(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
+        let cwd = (!info.path.is_empty()).then(|| info.path.clone());
+        let argv = crate::procinfo::foreground_argv(info.pid);
+        let Some(leaf) = self.tree.leaf_mut(id) else { return };
+        let mut changed = false;
+        if leaf.key.is_empty() {
+            leaf.key = crate::restore::new_key();
+            changed = true;
+        }
+        if cwd.is_some() && leaf.cwd != cwd {
+            leaf.cwd = cwd;
+            changed = true;
+        }
+        if argv.is_some() && leaf.argv != argv {
+            leaf.argv = argv;
+            changed = true;
+        }
+        let key = leaf.key.clone();
+        if info.key != key {
+            self.tag_window(&info.window, &key);
+        }
+        if changed {
+            self.layout_unsaved = Some(Instant::now());
+        }
+    }
+
+    /// Put a pane's key on its window, where a later start can check it.
+    fn tag_window(&self, window: &str, key: &str) {
+        if window.is_empty() || key.is_empty() {
+            return;
+        }
+        if let Some(ctl) = &self.ctl {
+            let _ = ctl.send(tmux_tile::tag_window_cmd(window, key));
+        }
+    }
+
+    /// Look at every pane again right before a due save, so the file never
+    /// records a program that has since exited or a directory since left.
+    pub async fn capture_if_saving(&mut self, debounce: Duration) {
+        if self.layout_unsaved.is_some_and(|at| at.elapsed() >= debounce) {
+            self.capture_all().await;
+        }
+    }
+
+    /// Look at every pane again now: the exit path.
+    pub async fn capture_all(&mut self) {
+        self.windows_stale = true;
+        self.refresh_windows().await;
     }
 
     /// Save the layout if it changed and has settled. Debounced so a drag does

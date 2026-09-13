@@ -56,6 +56,16 @@ pub enum SavedNode {
         command: Option<String>,
         #[serde(default)]
         focused: bool,
+        /// Where the pane was and what its foreground program was when this
+        /// was saved. Only a restore rule in `tile.toml` ever runs anything
+        /// from these; see [`crate::restore`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv: Option<Vec<String>>,
+        /// The pane's stable id, exported to it as `TTREE_TILE_PANE`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        key: String,
     },
 }
 
@@ -101,6 +111,9 @@ fn save_node(tree: &Tree, id: NodeId, focused: Option<NodeId>) -> SavedNode {
             title: leaf.title.clone(),
             command: leaf.command.clone(),
             focused: Some(id) == focused,
+            cwd: leaf.cwd.clone(),
+            argv: leaf.argv.clone(),
+            key: leaf.key.clone(),
         };
     }
     let container = tree.container(id).expect("a node is a leaf or a container");
@@ -154,10 +167,13 @@ fn build_children(
 ) {
     for child in children {
         match &child.node {
-            SavedNode::Leaf { window, title, command, focused } => {
+            SavedNode::Leaf { window, title, command, focused, cwd, argv, key } => {
                 let mut leaf = Leaf::new(window.clone(), String::new());
                 leaf.title = title.clone();
                 leaf.command = command.clone();
+                leaf.cwd = cwd.clone();
+                leaf.argv = argv.clone();
+                leaf.key = key.clone();
                 let id = tree.push_leaf(parent, leaf);
                 if *focused {
                     *focus = Some(id);
@@ -195,8 +211,16 @@ pub fn reconcile(tree: &mut Tree, live: &[WindowInfo]) -> Reconciled {
     let mut claimed: Vec<&str> = Vec::new();
 
     for id in tree.leaves() {
-        let window = tree.leaf(id).map(|l| l.window.clone()).unwrap_or_default();
-        match live.iter().find(|w| !window.is_empty() && w.window == window) {
+        let (window, key) =
+            tree.leaf(id).map(|l| (l.window.clone(), l.key.clone())).unwrap_or_default();
+        // Window ids restart from @0 when the tmux server does, so an id alone
+        // can name a different window than the one saved. The key tmux keeps
+        // on each window says whether it really is the same one; a layout saved
+        // before keys existed still matches by id.
+        let same = |w: &&WindowInfo| {
+            !window.is_empty() && w.window == window && (key.is_empty() || w.key == key)
+        };
+        match live.iter().find(same) {
             Some(info) => {
                 if let Some(leaf) = tree.leaf_mut(id) {
                     leaf.pane = info.pane.clone();
@@ -246,9 +270,30 @@ pub fn save(path: &Path, layout: &SavedLayout) -> Result<()> {
     // Write-then-rename, so a crash mid-save cannot leave a half-written
     // layout that refuses to load next time.
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    write_private(&tmp, text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// Write a file only its owner can read: a layout records the command lines
+/// running in every pane, and command lines can carry secrets.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // A file left over from an older build keeps its old mode through `open`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
 }
 
 /// Read a layout. `Ok(None)` when there is no file yet or it is from a version
@@ -285,6 +330,9 @@ mod tests {
             panes: 1,
             width: 80,
             height: 24,
+            path: String::new(),
+            pid: 0,
+            key: String::new(),
         }
     }
 
@@ -301,7 +349,14 @@ mod tests {
 
     #[test]
     fn a_layout_round_trips_through_toml() {
-        let tree = sample_tree();
+        let mut tree = sample_tree();
+        // Where the middle pane was, what it ran, and its id travel too.
+        let middle = tree.leaves()[1];
+        let leaf = tree.leaf_mut(middle).unwrap();
+        leaf.cwd = Some("/home/u/project".into());
+        leaf.argv = Some(vec!["claude".into(), "--continue".into()]);
+        leaf.key = "0123456789abcdef".into();
+        let tree = tree;
         let saved = to_saved(&tree, "ttree-tile", sidebar::Prefs::default());
         let text = toml::to_string_pretty(&saved).unwrap();
         let back: SavedLayout = toml::from_str(&text).unwrap();
@@ -329,6 +384,49 @@ mod tests {
             Some("@2".to_string())
         );
         assert_eq!(rebuilt.leaf(leaves[2]).unwrap().command.as_deref(), Some("htop"));
+        // And where the middle pane was, what it ran, and its id.
+        let b = rebuilt.leaf(leaves[1]).unwrap();
+        assert_eq!(b.cwd.as_deref(), Some("/home/u/project"));
+        assert_eq!(b.argv.as_deref(), Some(&["claude".to_string(), "--continue".into()][..]));
+        assert_eq!(b.key, "0123456789abcdef");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_layout_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ttree-persist-{}", crate::restore::new_key()));
+        let path = dir.join("tile-layout-s.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Even over an older, world-readable file.
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&path, &to_saved(&sample_tree(), "s", sidebar::Prefs::default())).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode was {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reused_window_id_is_not_mistaken_for_the_saved_window() {
+        // Saved: one pane in @0 with a key. After tmux restarts, a brand new
+        // shell is @0 again, untagged: it must not stand in for the saved pane.
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@0", "%0"));
+        tree.leaf_mut(a).unwrap().key = "k1".into();
+        let plan = reconcile(&mut tree.clone(), &[info("@0", "%0", "zsh")]);
+        assert_eq!(plan.respawn.len(), 1, "an untagged @0 is a different window");
+
+        // The same window, still tagged: adopted.
+        let mut tagged = info("@0", "%0", "zsh");
+        tagged.key = "k1".into();
+        let plan = reconcile(&mut tree.clone(), &[tagged]);
+        assert_eq!(plan.adopted.len(), 1);
+        assert!(plan.respawn.is_empty());
+
+        // A layout saved before keys existed still matches by id.
+        let (mut old, _) = Tree::with_leaf(Leaf::new("@0", "%0"));
+        let plan = reconcile(&mut old, &[info("@0", "%0", "zsh")]);
+        assert_eq!(plan.adopted.len(), 1);
     }
 
     #[test]

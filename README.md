@@ -72,6 +72,27 @@ ttree-tile --import @4            # pull an existing window in, still running
   `~/.config/ttree/tile-layout-<session>.toml` and reconciled on start: windows
   still alive are adopted, missing ones respawned, and anything someone else
   added to the session is picked up.
+- **Bringing panes back after tmux itself exits** (a reboot, say). The layout
+  records each pane's directory and foreground program, and a respawned pane
+  starts in its old directory. What it runs is up to rules you write in
+  `~/.config/ttree/tile.toml`; without a matching rule it is a shell, so
+  nothing from the layout file (a `git push`, an `rm`) ever runs again by
+  itself:
+
+  ```toml
+  [[restore]]
+  program = "claude"          # matched against the saved program's name
+  run = "claude --continue"   # sh code; the pane drops to your shell after
+
+  [[restore]]
+  program = "nvim"
+  run = "nvim {args}"         # {args}: the saved arguments, shell-quoted
+  ```
+
+  Every pane ttree-tile starts has `TTREE_TILE_PANE` set to a stable id, so a
+  rule can pass it to a script that finds exactly which session to resume. The
+  rules file is ignored if other users can write to it, and the layout file is
+  written readable by you only, since command lines can hold secrets.
 - Start it a second time in another terminal and it follows the first, rendering
   the same tree at its own size rather than fighting over window sizes.
 - **Convert an existing session** with `ttree-tile --session <name> --unpack`.

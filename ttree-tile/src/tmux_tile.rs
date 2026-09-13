@@ -32,6 +32,12 @@ pub struct WindowInfo {
     /// whatever placeholder size the parser started at.
     pub width: u16,
     pub height: u16,
+    /// The pane's working directory.
+    pub path: String,
+    /// The pane's first process, whose terminal says what is in the foreground.
+    pub pid: u32,
+    /// The stable key ttree-tile tagged this window with, if any.
+    pub key: String,
 }
 
 /// Quote one argument for tmux's own command parser.
@@ -68,14 +74,30 @@ pub fn send_keys_cmd(pane: &str, bytes: &[u8]) -> String {
 
 /// A detached new window, printing the ids the engine needs to key the leaf on.
 /// Detached (`-d`) because a new leaf must never steal the terminal.
-pub fn new_window_cmd(session: &str, command: Option<&str>) -> String {
-    let mut cmd = format!(
-        "new-window -d -P -F '#{{window_id}} #{{pane_id}}' -t {}",
-        quote(&format!("{session}:"))
-    );
-    if let Some(c) = command {
+///
+/// `command` is tmux's argv for the pane: one element is run by the user's
+/// shell, several are executed directly. `cwd` starts it in that directory and
+/// `key` is exported as the pane's stable id.
+pub fn new_window_cmd(
+    session: &str,
+    command: &[String],
+    cwd: Option<&str>,
+    key: Option<&str>,
+) -> String {
+    let mut cmd = "new-window -d -P -F '#{window_id} #{pane_id}'".to_string();
+    if let Some(dir) = cwd {
+        cmd.push_str(" -c ");
+        cmd.push_str(&quote(dir));
+    }
+    if let Some(key) = key {
+        cmd.push_str(" -e ");
+        cmd.push_str(&quote(&format!("{}={key}", crate::restore::PANE_ENV)));
+    }
+    cmd.push_str(" -t ");
+    cmd.push_str(&quote(&format!("{session}:")));
+    for arg in command {
         cmd.push(' ');
-        cmd.push_str(&quote(c));
+        cmd.push_str(&quote(arg));
     }
     cmd
 }
@@ -87,6 +109,15 @@ pub fn new_window_cmd(session: &str, command: Option<&str>) -> String {
 /// pulled into the tiling view instead of being killed and restarted.
 pub fn move_window_cmd(src_window: &str, session: &str) -> String {
     format!("move-window -s {} -t {}", quote(src_window), quote(&format!("{session}:")))
+}
+
+/// Tag a window with its pane's stable key, as a tmux user option.
+///
+/// tmux numbers windows from `@0` again after its server restarts, so a saved
+/// window id alone can name a different window. The key says whether it
+/// really is the same one.
+pub fn tag_window_cmd(window: &str, key: &str) -> String {
+    format!("set-option -w -t {} @ttree_tile_key {}", quote(window), quote(key))
 }
 
 pub fn kill_window_cmd(window: &str) -> String {
@@ -104,7 +135,7 @@ const FIELD: char = '\u{001f}';
 /// `ttree-core`'s snapshot query already uses.
 pub fn list_windows_cmd(session: &str) -> String {
     format!(
-        "list-windows -t {} -F '#{{window_id}}{FIELD}#{{pane_id}}{FIELD}#{{window_name}}{FIELD}#{{pane_current_command}}{FIELD}#{{window_panes}}{FIELD}#{{window_width}}{FIELD}#{{window_height}}'",
+        "list-windows -t {} -F '#{{window_id}}{FIELD}#{{pane_id}}{FIELD}#{{window_name}}{FIELD}#{{pane_current_command}}{FIELD}#{{window_panes}}{FIELD}#{{window_width}}{FIELD}#{{window_height}}{FIELD}#{{pane_current_path}}{FIELD}#{{pane_pid}}{FIELD}#{{@ttree_tile_key}}'",
         quote(session)
     )
 }
@@ -126,6 +157,9 @@ pub fn parse_window_list(text: &str) -> Vec<WindowInfo> {
                 panes: parts[4].parse().unwrap_or(1),
                 width: parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
                 height: parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0),
+                path: parts.get(7).map(|v| v.to_string()).unwrap_or_default(),
+                pid: parts.get(8).and_then(|v| v.parse().ok()).unwrap_or(0),
+                key: parts.get(9).map(|v| v.to_string()).unwrap_or_default(),
             })
         })
         .collect()
@@ -311,9 +345,11 @@ pub async fn list_windows(ctl: &ControlClient, session: &str) -> Result<Vec<Wind
 pub async fn new_window(
     ctl: &ControlClient,
     session: &str,
-    command: Option<&str>,
+    command: &[String],
+    cwd: Option<&str>,
+    key: Option<&str>,
 ) -> Result<(String, String)> {
-    let reply = ctl.command(new_window_cmd(session, command)).await?;
+    let reply = ctl.command(new_window_cmd(session, command, cwd, key)).await?;
     if reply.error {
         anyhow::bail!("new-window failed: {}", reply.text());
     }
@@ -379,11 +415,30 @@ mod tests {
 
     #[test]
     fn new_window_is_detached_and_prints_both_ids() {
-        let cmd = new_window_cmd("ttree-tile", None);
+        let cmd = new_window_cmd("ttree-tile", &[], None, None);
         assert!(cmd.starts_with("new-window -d -P -F '#{window_id} #{pane_id}'"), "{cmd}");
         assert!(cmd.ends_with("-t ttree-tile:"), "{cmd}");
-        let cmd = new_window_cmd("ttree-tile", Some("htop -d 5"));
+        let cmd = new_window_cmd("ttree-tile", &["htop -d 5".into()], None, None);
         assert!(cmd.ends_with("-t ttree-tile: 'htop -d 5'"), "{cmd}");
+    }
+
+    #[test]
+    fn a_restored_window_gets_its_directory_its_id_and_a_direct_argv() {
+        let argv = vec!["sh".to_string(), "-c".into(), "claude --continue; exec x".into()];
+        let cmd = new_window_cmd("s", &argv, Some("/home/u/my project"), Some("0123abcd"));
+        assert!(cmd.contains(" -c '/home/u/my project'"), "{cmd}");
+        assert!(cmd.contains(" -e TTREE_TILE_PANE=0123abcd"), "{cmd}");
+        // Three words, so tmux executes them rather than handing one string to
+        // whatever shell the user has.
+        assert!(cmd.ends_with("-t s: sh -c 'claude --continue; exec x'"), "{cmd}");
+    }
+
+    #[test]
+    fn a_window_is_tagged_with_its_key_as_a_user_option() {
+        assert_eq!(
+            tag_window_cmd("@3", "0123abcd"),
+            "set-option -w -t @3 @ttree_tile_key 0123abcd"
+        );
     }
 
     #[test]
@@ -394,7 +449,8 @@ mod tests {
 
     #[test]
     fn the_window_list_parses_into_leaf_facts() {
-        let text = "@0\u{1f}%0\u{1f}zsh\u{1f}zsh\u{1f}1\u{1f}80\u{1f}24\n\
+        let text =
+            "@0\u{1f}%0\u{1f}zsh\u{1f}zsh\u{1f}1\u{1f}80\u{1f}24\u{1f}/home/u\u{1f}4242\u{1f}k0\n\
                     @3\u{1f}%7\u{1f}my win\u{1f}htop\u{1f}2\u{1f}40\u{1f}10";
         let got = parse_window_list(text);
         assert_eq!(
@@ -408,6 +464,9 @@ mod tests {
                     panes: 1,
                     width: 80,
                     height: 24,
+                    path: "/home/u".into(),
+                    pid: 4242,
+                    key: "k0".into(),
                 },
                 WindowInfo {
                     window: "@3".into(),
@@ -417,6 +476,9 @@ mod tests {
                     panes: 2,
                     width: 40,
                     height: 10,
+                    path: String::new(),
+                    pid: 0,
+                    key: String::new(),
                 },
             ]
         );

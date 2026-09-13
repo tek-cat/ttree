@@ -1261,6 +1261,7 @@ async fn run_server(
             last_snapshot = Instant::now();
         }
 
+        ws.engine.capture_if_saving(Duration::from_millis(750)).await;
         ws.engine.save_layout_if_needed(Duration::from_millis(750));
         ui.fx.expire_frozen(Duration::from_secs(2));
 
@@ -1284,6 +1285,8 @@ async fn run_server(
     }
 
     registry.broadcast_json(&crate::ipc::ToClient::Bye);
+    // One last look at what every pane is running, for the saved layout.
+    ws.engine.capture_all().await;
     ws.engine.shutdown();
     drop(guard);
     if let Some(why) = &ws.engine.ended {

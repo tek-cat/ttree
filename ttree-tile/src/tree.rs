@@ -146,6 +146,16 @@ pub struct Leaf {
     /// What to run when respawning this leaf from a saved layout. `None` means
     /// the user's shell.
     pub command: Option<String>,
+    /// The pane's working directory, when last looked at.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// The pane's foreground program as its full argv, when last looked at.
+    /// Only ever run again through a restore rule.
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    /// A stable id across restarts, exported to the pane as `TTREE_TILE_PANE`.
+    #[serde(default)]
+    pub key: String,
     /// How many panes the backing tmux window holds. More than one means
     /// someone split it with plain tmux; only the active pane is composited,
     /// and the chrome says so rather than silently showing part of a window.
