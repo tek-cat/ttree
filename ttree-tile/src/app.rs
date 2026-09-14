@@ -2,7 +2,6 @@
 //! both roles share.
 
 use anyhow::{Context, Result};
-use clap::Parser;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -42,19 +41,17 @@ use ttree_core::input::{encode_key, encode_mouse, encode_paste, should_forward_m
 use ttree_core::theme::Theme;
 use ttree_core::tmux_socket::{self, TmuxSocket};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "ttree-tile",
-    about = "Tile live tmux windows i3-style: nested splits, tabs and stacks over one tmux session.",
-    version
-)]
-pub struct Cli {
+/// The tiling mode's options. Parsed by the `ttree` binary, either at the top
+/// level (tiling is what a bare `ttree` does) or under `ttree tile`, so this
+/// crate never touches the command line itself.
+#[derive(clap::Args, Debug)]
+pub struct Options {
     /// The tmux session holding the tiled windows. Created if it does not exist.
     #[arg(long, default_value = "ttree-tile")]
     session: String,
 
     /// tmux socket name, like `tmux -L`. Defaults to the server your other
-    /// sessions are already on (the one ttree-tile is running inside, if any),
+    /// sessions are already on (the one ttree is running inside, if any),
     /// which is what makes importing them possible.
     #[arg(short = 'L', long = "socket-name")]
     socket_name: Option<String>,
@@ -84,35 +81,34 @@ pub struct Cli {
     unpack: bool,
 }
 
-/// Parse the command line and run, as either the authority or a follower.
+/// Run the tiling mode, as either the authority or a follower.
 ///
 /// Returns how the process should exit: success after quitting, or 128 plus
 /// the signal's number when SIGTERM, SIGHUP or SIGINT ended it.
-pub async fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+pub async fn run(opts: Options) -> Result<ExitCode> {
     // Registered before anything else, so a signal that arrives during
     // startup waits for the loop instead of killing the process half set up.
     let mut signals = Signals::new();
-    let socket = TmuxSocket::from_flags(cli.socket_name.clone(), cli.socket_path.clone())
+    let socket = TmuxSocket::from_flags(opts.socket_name.clone(), opts.socket_path.clone())
         .resolve_ambient(std::env::var("TMUX").ok().as_deref());
 
     if which_tmux().is_none() {
-        anyhow::bail!("tmux is not on PATH; ttree-tile needs it as the terminal engine");
+        anyhow::bail!("tmux is not on PATH; ttree needs it as the terminal engine");
     }
 
-    let mut sock_path = crate::ipc::socket_path(&cli.session, &socket.slug())
+    let mut sock_path = crate::ipc::socket_path(&opts.session, &socket.slug())
         .context("resolving ttree's config directory for the coordination socket")?;
 
     let signal = match crate::ipc::claim_or_connect(&sock_path).await? {
         crate::ipc::Role::Server(listener) => {
-            let result = run_server(&cli, socket, listener, &mut sock_path, &mut signals).await;
+            let result = run_server(&opts, socket, listener, &mut sock_path, &mut signals).await;
             // The socket file is ours: leave nothing for the next run to
             // reclaim. After a switch it is the last workspace's, since the
             // first one's may belong to another instance by now.
             let _ = std::fs::remove_file(&sock_path);
             result?
         }
-        crate::ipc::Role::Client(stream) => run_client(&cli, socket, stream, &mut signals).await?,
+        crate::ipc::Role::Client(stream) => run_client(&opts, socket, stream, &mut signals).await?,
     };
     Ok(signal.map(ExitCode::from).unwrap_or(ExitCode::SUCCESS))
 }
@@ -573,7 +569,7 @@ impl Workspace for ClientWs {
     /// and ship each screen back. A follower stays on the live screen and says
     /// where the wheel does work.
     fn scroll_history(&mut self, _node: NodeId, _lines: i32) {
-        self.note("scrolling history works in the ttree-tile holding this workspace".into());
+        self.note("scrolling history works in the instance holding this workspace".into());
     }
 }
 
@@ -2036,7 +2032,7 @@ impl OutputSink for Relay {
 }
 
 async fn run_server(
-    cli: &Cli,
+    opts: &Options,
     socket: TmuxSocket,
     listener: tokio::net::UnixListener,
     sock_path: &mut PathBuf,
@@ -2063,11 +2059,11 @@ async fn run_server(
 
     let mut engine = Engine::start(
         socket.clone(),
-        &cli.session,
+        &opts.session,
         // The saved sidebar width is not known until the layout file is read
         // inside `start`; the first real layout pass below corrects this.
         crate::render::body_area(term_area, &sidebar::Prefs::default()),
-        !cli.fresh,
+        !opts.fresh,
         terms.clone(),
         relay,
     )
@@ -2094,13 +2090,13 @@ async fn run_server(
 
     let saved_sidebar = engine.sidebar.clone();
     let mut ws = ServerWs { engine, pending: Vec::new() };
-    let mut ui = UiState::new(theme, prefix, !cli.no_animations, saved_sidebar);
+    let mut ui = UiState::new(theme, prefix, !opts.no_animations, saved_sidebar);
     ui.own_pane = own_pane;
     ui.place(term_area);
-    for window in &cli.imports {
+    for window in &opts.imports {
         ws.pending.push(Action::Import(window.clone()));
     }
-    if cli.unpack {
+    if opts.unpack {
         ws.pending.push(Action::UnpackAll);
     }
 
@@ -2168,8 +2164,7 @@ async fn run_server(
                     // what happens next. Repaint every pane so it shows the
                     // workspace as it already is, not as it becomes.
                     repaint_for(&registry, &terms, &ws.engine.tree, id);
-                    ws.engine
-                        .note(format!("another ttree-tile joined ({} watching)", registry.count()));
+                    ws.engine.note(format!("another ttree joined ({} watching)", registry.count()));
                 }
                 crate::ipc::ClientRequest::Resized { id, area } => {
                     registry.set_area(id, area);
@@ -2294,7 +2289,7 @@ async fn run_server(
     }
     if let Some(why) = &ws.engine.ended {
         // Said after the terminal is restored, so it stays on screen.
-        println!("ttree-tile: {why}. The layout is saved; run ttree-tile to start again.");
+        println!("ttree: {why}. The layout is saved; run ttree to start again.");
     }
     Ok(signal)
 }
@@ -2585,7 +2580,7 @@ fn spawn_acceptor(
 // ---------------------------------------------------------------------------
 
 async fn run_client(
-    cli: &Cli,
+    opts: &Options,
     socket: TmuxSocket,
     stream: tokio::net::UnixStream,
     signals: &mut Signals,
@@ -2600,7 +2595,7 @@ async fn run_client(
     let size = terminal.size()?;
     let mut term_area = Rect::new(0, 0, size.width, size.height);
 
-    let mut ui = UiState::new(theme, prefix, !cli.no_animations, sidebar::Prefs::default());
+    let mut ui = UiState::new(theme, prefix, !opts.no_animations, sidebar::Prefs::default());
     ui.own_pane = crate::tmux_tile::own_pane(&socket).await;
     ui.place(term_area);
 
@@ -2645,9 +2640,9 @@ async fn run_client(
     let mut ws = ClientWs {
         tree: Tree::new(Layout::SplitH),
         terms: terms.clone(),
-        session: cli.session.clone(),
+        session: opts.session.clone(),
         pending: Vec::new(),
-        note: Some(("following another ttree-tile".to_string(), Instant::now())),
+        note: Some(("following another ttree".to_string(), Instant::now())),
         first_prefs: None,
         got_prefs: false,
     };

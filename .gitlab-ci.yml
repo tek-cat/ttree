@@ -246,7 +246,7 @@ release:
   release:
     tag_name: '$CI_COMMIT_TAG'
     name: 'ttree $CI_COMMIT_TAG'
-    description: 'Automated release of ttree $CI_COMMIT_TAG. Prebuilt binaries are attached below.'
+    description: 'Automated release of ttree $CI_COMMIT_TAG. One binary, two modes: `ttree` tiles live tmux windows i3-style, `ttree browse` is the session tree with its live preview. Prebuilt binaries are attached below.'
     assets:
       links:
         - name: 'ttree-x86_64-linux-gnu (glibc)'

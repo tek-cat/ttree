@@ -470,7 +470,7 @@ pub fn same_server(tmux_env: Option<&str>, socket_path: &str) -> bool {
 }
 
 /// What a refused import says, in the bar and in the error.
-pub const OWN_WINDOW_REFUSAL: &str = "ttree-tile is running in it";
+pub const OWN_WINDOW_REFUSAL: &str = "ttree is running in it";
 
 /// The pane ttree-tile is running in, when that pane is on this server.
 ///

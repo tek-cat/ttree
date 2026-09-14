@@ -13,10 +13,6 @@ categories = ["command-line-utilities"]
 name = "ttree_tile"
 path = "src/lib.rs"
 
-[[bin]]
-name = "ttree-tile"
-path = "src/main.rs"
-
 [dependencies]
 ratatui        = { workspace = true }
 crossterm      = { workspace = true }
@@ -32,8 +28,3 @@ vt100          = { workspace = true }
 slotmap        = { workspace = true }
 tachyonfx      = { workspace = true }
 ttree-core     = { workspace = true }
-
-[dev-dependencies]
-# The compositor can only really be checked by driving a real PTY, which is
-# the same limitation ttree's preview has (see CLAUDE.md).
-portable-pty = { workspace = true }

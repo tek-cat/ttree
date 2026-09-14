@@ -1958,6 +1958,7 @@ dependencies = [
  "tokio",
  "toml",
  "ttree-core",
+ "ttree-tile",
  "tui-term",
  "vt100",
 ]
@@ -1982,7 +1983,6 @@ dependencies = [
  "clap",
  "crossterm 0.28.1",
  "fuzzy-matcher",
- "portable-pty",
  "ratatui",
  "serde",
  "serde_json",

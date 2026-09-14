@@ -628,7 +628,7 @@ async fn the_window_ttree_tile_runs_in_is_never_imported() {
     for target in [window.clone(), "outer:home".to_string()] {
         let refused = engine.apply(Action::Import(target.clone())).await;
         let err = refused.expect_err("importing ttree-tile's own window should be refused");
-        assert!(err.to_string().contains("ttree-tile is running in it"), "{err}");
+        assert!(err.to_string().contains("ttree is running in it"), "{err}");
     }
     let still = tmux.run(&["list-windows", "-t", "outer", "-F", "#{window_id}"]).await;
     assert!(still.lines().any(|l| l == window), "the window moved anyway: {still}");

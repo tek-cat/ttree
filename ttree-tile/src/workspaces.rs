@@ -103,7 +103,10 @@ pub fn switch_refusal(
     // Tiling it would tile the window ttree-tile is drawn in, which importing
     // refuses for the same reason.
     if own_session == Some(target) {
-        return Some(format!("not switching to {target}: ttree-tile is running in it"));
+        return Some(format!(
+            "not switching to {target}: {}",
+            crate::tmux_tile::OWN_WINDOW_REFUSAL
+        ));
     }
     // A follower renders what the authority holds and cannot follow it
     // elsewhere, so switching would strand it on a workspace nobody holds.
@@ -189,7 +192,7 @@ mod tests {
         let watched = switch_refusal("work", "alpha", 2, None).unwrap();
         assert!(watched.contains("another instance is watching this workspace"), "{watched}");
         let own = switch_refusal("work", "main", 0, Some("main")).unwrap();
-        assert!(own.contains("main") && own.contains("ttree-tile is running in it"), "{own}");
+        assert!(own.contains("main") && own.contains("ttree is running in it"), "{own}");
         assert_eq!(held_elsewhere("alpha"), "alpha is open in another terminal");
     }
 }

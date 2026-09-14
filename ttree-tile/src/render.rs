@@ -719,7 +719,7 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" ttree-tile ")
+        .title(" ttree ")
         .border_style(Style::default().fg(theme.active));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);

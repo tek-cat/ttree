@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo build                  # debug build
 cargo build --release        # release build
-cargo install --path .       # install ~/.cargo/bin/ttree (do this after every code change)
-cargo install --path ttree-tile   # install ~/.cargo/bin/ttree-tile (same rule)
+cargo install --path .       # install ~/.cargo/bin/ttree, the only binary
+                             # (do this after every code change)
 cargo check                  # fast type-check without linking
 cargo test --workspace        # unit tests
 cargo fmt --check             # what CI runs (formatting gate)
@@ -32,10 +32,13 @@ fake workspace, so clicks and keys are tested without a terminal).
 **Live-tmux tests** in `ttree-tile/tests/live_tmux.rs`, which drive the engine
 against a real tmux server.
 
-**PTY tests** in `ttree-tile/tests/pty_e2e.rs`, which run the real binary inside
-a `portable-pty` pair and read its screen back through a vt100 parser. This is
+**PTY tests** in `tests/pty_e2e.rs`, which run the real binary inside a
+`portable-pty` pair and read its screen back through a vt100 parser. This is
 the only way to check the compositor, the mouse, and multi-instance following;
-ttree's own preview has the same limitation.
+ttree's own preview has the same limitation. They live in the root package,
+not in `ttree-tile`, because `CARGO_BIN_EXE_ttree` only exists for the package
+that owns the binary, and they spawn `ttree` with no subcommand, which is the
+tiling mode.
 
 > **Never test against the user's tmux server.** Every tmux-touching test
 > creates its own private socket (`tmux -L ttree-tile-test-…`), kills that
@@ -54,9 +57,12 @@ ttree is a Cargo workspace with three crates, all on ratatui + tokio:
   tmux-status-bar theme, config-directory resolution, and the terminal
   input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
   scanner, key encoding, the tmux-prefix matcher).
-- **`ttree`** (`src/`): the tree browser with its live embedded-PTY preview.
-- **`ttree-tile`**: an i3-style tiling manager for live tmux windows, built to
-  `docs/superpowers/specs/2026-09-12-i3-tiling-design.md`.
+- **`ttree`** (`src/`): the only binary, and the tree browser with its live
+  embedded-PTY preview. `src/main.rs` parses the command line for both modes
+  and dispatches: no subcommand or `tile` runs `ttree_tile::app::run`,
+  `browse` runs the browser in the rest of that file.
+- **`ttree-tile`** (lib): an i3-style tiling manager for live tmux windows,
+  built to `docs/superpowers/specs/2026-09-12-i3-tiling-design.md`.
 
 ### ttree-tile
 
@@ -104,8 +110,10 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`fx.rs`** - tachyonfx transitions and the frozen frames that keep a drag
   from resizing live PTYs per frame.
 
-`ttree-tile` is a library plus a thin binary so the engine can be driven
-directly by tests.
+`ttree-tile` is a library only: `app::run` takes an already-parsed
+`app::Options` (a `clap::Args` struct, flattened into `ttree`'s top level so a
+bare `ttree` takes the tiling flags), and the engine can be driven directly by
+tests without going through a command line at all.
 
 ### Data flow (the tree browser)
 
@@ -125,6 +133,15 @@ directly by tests.
 
 ### Key design decisions (ttree-tile)
 
+- **One binary, two modes, tiling by default.** Tiling is what a bare `ttree`
+  runs, so its flags sit at `ttree`'s top level as well as under `ttree tile`;
+  the browser is `ttree browse` and takes none of them, which clap enforces
+  with `args_conflicts_with_subcommands` rather than ignoring a flag that
+  cannot mean anything there. One binary means one `cargo install`, and the
+  tiling mode now ships in the release builds, which only ever packaged
+  `ttree`. The two modes share nothing but `ttree-core` and the process:
+  each sets up its own terminal and its own panic hook, so only the mode that
+  ran has anything to restore.
 - **One authority.** Only the first instance for a session holds a tmux control
   connection, so only one process ever calls `resize-window` or `send-keys`. A
   tmux window has exactly one size at a time, so two instances computing layouts

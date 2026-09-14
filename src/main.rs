@@ -1,4 +1,5 @@
 use anyhow::Result;
+use clap::{Parser, Subcommand};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -12,6 +13,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     io,
+    process::ExitCode,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -269,8 +271,51 @@ async fn sync_state(state: &mut AppState) -> Result<bool> {
     Ok(changed)
 }
 
+/// One binary, two modes. Tiling is what a bare `ttree` does, so its options
+/// sit at the top level as well as under `ttree tile`; `ttree browse` is the
+/// session tree with its live preview, which is what every `ttree` before
+/// 0.3 did with no arguments at all.
+#[derive(Parser, Debug)]
+#[command(
+    name = "ttree",
+    version,
+    about = "Tile live tmux windows i3-style, or browse the session tree with `ttree browse`.",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    mode: Option<Mode>,
+
+    /// Options for the default tiling mode.
+    #[command(flatten)]
+    tile: ttree_tile::app::Options,
+}
+
+#[derive(Subcommand, Debug)]
+enum Mode {
+    /// Tile live tmux windows i3-style: nested splits, tabs and stacks over
+    /// one tmux session. This is what a bare `ttree` runs.
+    Tile(ttree_tile::app::Options),
+
+    /// Browse the tmux session tree with a live pane preview.
+    Browse,
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    match cli.mode {
+        Some(Mode::Browse) => browse().await,
+        Some(Mode::Tile(tile)) => ttree_tile::app::run(tile).await,
+        None => ttree_tile::app::run(cli.tile).await,
+    }
+}
+
+/// The tree browser: everything else in this file, and every earlier `ttree`.
+///
+/// It never returns: quitting the browser exits the process from inside the
+/// loop, and a failed run is reported and started again.
+async fn browse() -> Result<ExitCode> {
     setup_panic_hook();
 
     let mut state = AppState::load_from_disk();
@@ -1703,4 +1748,47 @@ async fn run_app(state: &mut AppState) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{Cli, Mode};
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        // clap's own audit: duplicate flags between the flattened tiling args
+        // and the subcommands would otherwise only show up at runtime.
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_bare_ttree_tiles() {
+        assert!(Cli::parse_from(["ttree"]).mode.is_none());
+    }
+
+    #[test]
+    fn tiling_options_work_at_the_top_level() {
+        // `ttree --fresh` has to mean what `ttree tile --fresh` means, since
+        // the flags people type are the tiling ones.
+        let cli = Cli::parse_from(["ttree", "--session", "work", "--fresh"]);
+        assert!(cli.mode.is_none());
+        assert!(format!("{:?}", cli.tile).contains("fresh: true"));
+    }
+
+    #[test]
+    fn both_modes_are_reachable_by_name() {
+        assert!(matches!(Cli::parse_from(["ttree", "browse"]).mode, Some(Mode::Browse)));
+        assert!(matches!(
+            Cli::parse_from(["ttree", "tile", "--no-animations"]).mode,
+            Some(Mode::Tile(_))
+        ));
+    }
+
+    #[test]
+    fn browsing_takes_no_tiling_options() {
+        // Mixing them would read as though `--fresh` did something to the
+        // browser, so clap refuses rather than quietly ignoring it.
+        assert!(Cli::try_parse_from(["ttree", "--fresh", "browse"]).is_err());
+    }
 }

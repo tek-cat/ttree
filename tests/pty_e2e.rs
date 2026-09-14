@@ -1,5 +1,10 @@
 //! End-to-end tests: the real binary, in a real PTY, against a real tmux.
 //!
+//! The binary is `ttree`, spawned with no subcommand, which is what makes
+//! these the tests of the tiling mode: tiling is what a bare `ttree` runs.
+//! They live in this package rather than `ttree-tile` because only the package
+//! that owns a `[[bin]]` gets a `CARGO_BIN_EXE_*` path to it.
+//!
 //! Everything below runs on a **private tmux socket** and with
 //! `XDG_CONFIG_HOME` pointed at a temporary directory, so the person running
 //! the suite keeps their own sessions, layouts and coordination sockets
@@ -109,7 +114,7 @@ impl TileProcess {
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .expect("opening a pty");
 
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_ttree-tile"));
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_ttree"));
         cmd.args(["-L", &tmux.name, "--session", session, "--no-animations"]);
         for arg in extra {
             cmd.arg(arg);
@@ -119,7 +124,7 @@ impl TileProcess {
         // Not inside any tmux, whatever the suite was launched from.
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
-        let child = pair.slave.spawn_command(cmd).expect("spawning ttree-tile");
+        let child = pair.slave.spawn_command(cmd).expect("spawning ttree");
         drop(pair.slave);
 
         let screen = Arc::new(RwLock::new(vt100::Parser::new(rows, cols, 0)));

@@ -25,6 +25,7 @@ tui-term       = "0.3.4"
 vt100          = "0.16.2"
 portable-pty   = "0.9.0"
 ttree-core     = { path = "ttree-core" }
+ttree-tile     = { path = "ttree-tile" }
 
 [package]
 name = "ttree"
@@ -54,3 +55,4 @@ tui-term       = { workspace = true }
 vt100          = { workspace = true }
 portable-pty   = { workspace = true }
 ttree-core     = { workspace = true }
+ttree-tile     = { workspace = true }
