@@ -240,6 +240,20 @@ directly by tests without going through a command line at all.
   and release that follow, clamped into its content, before the sidebar or
   hit testing see them; otherwise a selection dragged past the pane's edge
   never ends, because its release is dropped elsewhere.
+- **A wheel burst is one event.** Touch scrolling on a phone sends notches
+  faster than the loop draws, so by the time one is handled the next few are
+  already queued. `handle_input` takes the run of identical notches (same
+  direction, same place, same modifiers) waiting behind the first and hands
+  the count on, so the work happens once for the distance covered: one write
+  holding a report per notch, one history step of `STEP * notches`, one move
+  of the sidebar's selection. The program reads exactly the stream it read
+  before, since the reports are the same bytes in the same order; what it
+  cannot get any more is half a report while the rest of the burst is still
+  arriving, which is what put `65;46;5M` in a pane's prompt. The history case
+  is the one that was visibly broken: only one capture is out at a time and a
+  step meanwhile is dropped, so a flick used to scroll about as far as a
+  single notch. The event that ends a run cannot be put back on the channel,
+  so it is handled in the same pass, in order.
 - **History is captured, not copy mode.** A wheel over a pane whose program
   did not ask for the mouse scrolls the pane's tmux history. tmux's copy mode
   cannot show it here: a control client gets only a program's bytes in

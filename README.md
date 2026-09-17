@@ -106,7 +106,10 @@ ttree --fresh          # ignore the saved layout and start from one pane
   scrolled back.
 - **The wheel scrolls a pane's tmux history** when the program in it did not ask
   for the mouse (a shell, a build log), and still goes to the program when it
-  did. ttree reads the rows the pane shows at each step with `capture-pane`
+  did. A burst of notches (a touch scroll on a phone sends them faster than
+  any of this can be drawn) is taken as one: one step of the history covering
+  the whole flick, and one write to a program that wants the wheel itself,
+  holding a report per notch. ttree reads the rows the pane shows at each step with `capture-pane`
   and draws them in place of the live screen, with `[history -N]` in the pane's
   title; output keeps arriving underneath. Scrolling back to the bottom,
   `Enter`, or a key sent to the pane returns to the live screen. A second

@@ -1487,6 +1487,17 @@ fn enter_pane(ws: &mut dyn Workspace, ui: &mut UiState) {
 }
 
 fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
+    on_mouse_n(ws, ui, m, 1)
+}
+
+/// One mouse event, or a run of identical wheel notches handled as one.
+///
+/// A touch scroll on a phone sends notches faster than anything downstream
+/// reads them, and each one was its own mouse report, its own `send-keys` and
+/// its own history capture. `notches` is how many the run held, so the work
+/// happens once for the distance it covered: one write to the program, one
+/// step of the history, one move of the sidebar.
+fn on_mouse_n(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent, notches: u16) {
     // A press inside a pane owns the pointer until its button comes up, as
     // ttree's preview keeps a drag clamped into its grid. Before this, a
     // selection dragged past the pane's edge never ended: the release landed
@@ -1529,7 +1540,7 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
             return;
         }
     }
-    if on_sidebar_mouse(ws, ui, m) {
+    if on_sidebar_mouse(ws, ui, m, notches) {
         return;
     }
 
@@ -1608,14 +1619,14 @@ fn on_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) {
         | MouseEventKind::ScrollDown
         | MouseEventKind::ScrollLeft
         | MouseEventKind::ScrollRight => match hit {
-            Hit::Leaf { id, local } => wheel(ws, ui, id, local, m),
+            Hit::Leaf { id, local } => wheel(ws, ui, id, local, m, notches),
             // A header has nothing of its own to scroll, so the wheel there
             // scrolls the pane in use, as if over the middle of it.
             Hit::Tab { .. } | Hit::Chrome { .. } => {
                 if let Some(id) = ws.tree().focused_leaf() {
                     if let Some(content) = ui.rects.get(id).map(|r| content_rect(*r)) {
                         let local = (content.width / 2, content.height / 2);
-                        wheel(ws, ui, id, local, m);
+                        wheel(ws, ui, id, local, m, notches);
                     }
                 }
             }
@@ -1648,7 +1659,7 @@ fn toggle_mode(ws: &mut dyn Workspace, ui: &mut UiState) {
 /// The sidebar's share of the mouse: its divider first, then its rows.
 /// Returns whether it took the event, which mirrors ttree's own priority of
 /// separator drag, then sidebar, then the panes.
-fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> bool {
+fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent, notches: u16) -> bool {
     if ui.dragging_divider {
         match m.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1714,11 +1725,21 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
         }
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
             let delta = if m.kind == MouseEventKind::ScrollDown { 1 } else { -1 };
+            // A run of notches moves that many rows and asks once, for the row
+            // it ends on: `step` clamps at either end, so a long flick stops at
+            // the list's edge rather than wrapping or overshooting.
+            let steps = |rows: &[sidebar::Row], from: Option<String>| {
+                let mut at = from;
+                for _ in 0..notches.max(1) {
+                    at = sidebar::step(rows, at.as_deref(), delta);
+                }
+                at
+            };
             if ui.sidebar.view == View::Workspace {
                 // This view's highlight is the selection itself, so the wheel
                 // moves that, the way it moves ttree's own sidebar selection.
                 let current = sidebar_selected(ws, ui, &rows).map(|i| rows[i].id());
-                let next = sidebar::step(&rows, current.as_deref(), delta);
+                let next = steps(&rows, current.clone());
                 if next.is_some() && next != current {
                     let target = rows.iter().find(|r| Some(r.id()) == next).map(|r| r.kind.clone());
                     if let Some(RowKind::Leaf(id) | RowKind::Container(id)) = target {
@@ -1726,7 +1747,7 @@ fn on_sidebar_mouse(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent) -> 
                     }
                 }
             } else {
-                ui.browse = sidebar::step(&rows, ui.browse.as_deref(), delta);
+                ui.browse = steps(&rows, ui.browse.clone());
             }
         }
         _ => {}
@@ -1757,14 +1778,25 @@ fn mouse_encoding(ws: &dyn Workspace, id: NodeId) -> vt100::MouseProtocolEncodin
 /// A wheel over a pane: the program's when it asked for the mouse, and
 /// otherwise a scroll through the pane's tmux history, which over a shell or a
 /// build log used to do nothing at all.
-fn wheel(ws: &mut dyn Workspace, ui: &mut UiState, id: NodeId, local: (u16, u16), m: MouseEvent) {
+fn wheel(
+    ws: &mut dyn Workspace,
+    ui: &mut UiState,
+    id: NodeId,
+    local: (u16, u16),
+    m: MouseEvent,
+    notches: u16,
+) {
+    let notches = notches.max(1);
     match crate::history::wheel(&m.kind, mouse_mode(ws, id)) {
         crate::history::Wheel::Forward => {
-            forward_mouse(ws, id, local, m);
+            forward_wheel(ws, id, local, m, notches);
         }
         crate::history::Wheel::Scroll(lines) => {
             ui.dirty = true;
-            ws.scroll_history(id, lines);
+            // One capture for the run: only one is out at a time and a step
+            // meanwhile is dropped, so a burst of notches used to scroll about
+            // as far as a single one.
+            ws.scroll_history(id, lines.saturating_mul(i32::from(notches)));
         }
         crate::history::Wheel::Ignore => {}
     }
@@ -1783,6 +1815,37 @@ fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: Mouse
     let local_event = MouseEvent { column: local.0, row: local.1, ..m };
     let encoding = mouse_encoding(ws, id);
     let Some(bytes) = encode_mouse(&local_event, 0, 0, encoding) else { return false };
+    ws.request(Action::InputTo { node: id, bytes });
+    true
+}
+
+/// Hand a run of wheel notches to the program in a pane as one write.
+///
+/// The program sees exactly what it saw before, one report per notch: what
+/// changes is that they arrive together rather than as a report per event, so
+/// a burst cannot be torn across reads or interleaved with anything else, and
+/// it costs one `send-keys` instead of one per notch.
+fn forward_wheel(
+    ws: &mut dyn Workspace,
+    id: NodeId,
+    local: (u16, u16),
+    m: MouseEvent,
+    notches: u16,
+) -> bool {
+    if notches <= 1 {
+        return forward_mouse(ws, id, local, m);
+    }
+    let Some(pane) = ws.tree().leaf(id).map(|l| l.pane.clone()) else { return false };
+    if pane.is_empty() || !should_forward_mouse(&m.kind, mouse_mode(ws, id)) {
+        return false;
+    }
+    let local_event = MouseEvent { column: local.0, row: local.1, ..m };
+    let encoding = mouse_encoding(ws, id);
+    let Some(one) = encode_mouse(&local_event, 0, 0, encoding) else { return false };
+    let mut bytes = Vec::with_capacity(one.len() * usize::from(notches));
+    for _ in 0..notches {
+        bytes.extend_from_slice(&one);
+    }
     ws.request(Action::InputTo { node: id, bytes });
     true
 }
@@ -2282,7 +2345,7 @@ async fn run_server(
         let deadline = next_deadline(&ui, ws.terms(), ws.message_expires());
         tokio::select! {
             Some(ev) = input.recv() => {
-                handle_event(&mut ws, &mut ui, ev, &mut term_area);
+                handle_input(&mut ws, &mut ui, ev, &mut input, &mut term_area);
                 // Local input takes the size authority back.
                 authority = None;
                 if let Some(target) = ui.attach.take() {
@@ -2734,7 +2797,7 @@ async fn run_client(
         let deadline = next_deadline(&ui, ws.terms(), ws.message_expires());
         tokio::select! {
             Some(ev) = input.recv() => {
-                handle_event(&mut ws, &mut ui, ev, &mut term_area);
+                handle_input(&mut ws, &mut ui, ev, &mut input, &mut term_area);
                 // Switching moves the tmux connection and the socket, which
                 // are the authority's, and the authority will not switch while
                 // this follower watches it.
@@ -2840,6 +2903,63 @@ fn apply_frame(ws: &mut ClientWs, terms: &Arc<Terms>, frame: crate::ipc::Frame) 
 /// The frame cap. Output can arrive tens of thousands of times a second; the
 /// screen only has to change sixty.
 const FRAME: Duration = Duration::from_millis(16);
+
+/// Whether two events are the same wheel notch: the same direction, at the
+/// same place, with the same modifiers, so merging them changes nothing but
+/// how many times the work is done.
+fn same_notch(a: &Event, b: &Event) -> bool {
+    let (Event::Mouse(a), Event::Mouse(b)) = (a, b) else { return false };
+    is_notch(a)
+        && a.kind == b.kind
+        && a.column == b.column
+        && a.row == b.row
+        && a.modifiers == b.modifiers
+}
+
+fn is_notch(m: &MouseEvent) -> bool {
+    matches!(
+        m.kind,
+        MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+    )
+}
+
+/// Handle an event, and with it any run of identical wheel notches already
+/// queued behind it.
+///
+/// Touch scrolling arrives faster than the loop can draw, so by the time one
+/// notch is handled the next few are already waiting. Taking the run in one
+/// go is what keeps a flick on a phone from turning into a queue of tmux round
+/// trips that outlives the gesture. The event that ends a run is not put back
+/// (nothing can be), it is handled next, in order.
+fn handle_input(
+    ws: &mut dyn Workspace,
+    ui: &mut UiState,
+    first: Event,
+    input: &mut mpsc::UnboundedReceiver<Event>,
+    term_area: &mut Rect,
+) {
+    let mut pending = Some(first);
+    while let Some(event) = pending.take() {
+        let mut notches: u16 = 1;
+        if matches!(&event, Event::Mouse(m) if is_notch(m)) {
+            while let Ok(next) = input.try_recv() {
+                if same_notch(&event, &next) {
+                    notches = notches.saturating_add(1);
+                } else {
+                    pending = Some(next);
+                    break;
+                }
+            }
+        }
+        match event {
+            Event::Mouse(m) => on_mouse_n(ws, ui, m, notches),
+            other => handle_event(ws, ui, other, term_area),
+        }
+    }
+}
 
 fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_area: &mut Rect) {
     match event {
@@ -3172,6 +3292,84 @@ mod tests {
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
         assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
+    }
+
+    #[test]
+    fn a_run_of_notches_reaches_the_program_as_one_write() {
+        // A touch scroll sends notches faster than they can be handled one at
+        // a time: each was its own report and its own `send-keys`, and the
+        // tail of a flick arrived long after the finger had stopped.
+        let (mut ws, mut ui, _a, b) = two_panes();
+        wants_mouse(&ws, "%2");
+        on_mouse_n(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 70, 10), 3);
+
+        // Three reports, byte for byte what three separate notches sent, in
+        // one write: the program reads the same stream, and cannot be handed
+        // half a report while the next one is on its way.
+        let one = b"\x1b[<64;20;10M";
+        let mut expected = Vec::new();
+        for _ in 0..3 {
+            expected.extend_from_slice(one);
+        }
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: expected }]);
+    }
+
+    #[test]
+    fn a_run_of_notches_over_a_plain_pane_is_one_step_of_its_history() {
+        // One capture is out at a time and a step meanwhile is dropped, so a
+        // burst of notches used to scroll about as far as a single one.
+        let (mut ws, mut ui, a, _b) = two_panes();
+        on_mouse_n(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 5), 4);
+        assert_eq!(
+            ws.asked,
+            vec![Action::ScrollHistory { node: a, lines: 4 * crate::history::STEP }]
+        );
+        assert!(ui.dirty, "the view has to be drawn again");
+    }
+
+    #[test]
+    fn a_burst_is_taken_whole_and_what_follows_it_still_lands() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        wants_mouse(&ws, "%2");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for _ in 0..4 {
+            tx.send(Event::Mouse(mouse(MouseEventKind::ScrollUp, 70, 10))).unwrap();
+        }
+        // The event that ends the run: it cannot be put back, so it has to be
+        // handled here, in order, rather than dropped.
+        tx.send(Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))).unwrap();
+        let first = rx.try_recv().expect("the first notch");
+
+        let mut area = Rect::new(0, 0, 100, 30);
+        handle_input(&mut ws, &mut ui, first, &mut rx, &mut area);
+
+        match ws.asked.as_slice() {
+            [Action::InputTo { node, bytes }] => {
+                assert_eq!(*node, b);
+                assert_eq!(bytes.len(), b"\x1b[<64;20;10M".len() * 4, "four notches, one write");
+            }
+            other => panic!("expected one write for the burst, got {other:?}"),
+        }
+        assert!(ui.quit, "the key after the burst was dropped");
+    }
+
+    #[test]
+    fn only_the_same_notch_merges() {
+        let up = |col, row| Event::Mouse(mouse(MouseEventKind::ScrollUp, col, row));
+        assert!(same_notch(&up(10, 5), &up(10, 5)));
+        // A different pane, the other direction, or anything that is not a
+        // wheel: each is its own event, with its own place to land.
+        assert!(!same_notch(&up(10, 5), &up(70, 5)));
+        assert!(!same_notch(&up(10, 5), &up(10, 6)));
+        assert!(!same_notch(&up(10, 5), &Event::Mouse(mouse(MouseEventKind::ScrollDown, 10, 5))));
+        assert!(!same_notch(
+            &up(10, 5),
+            &Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 5))
+        ));
+        assert!(!same_notch(
+            &up(10, 5),
+            &Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+        ));
     }
 
     #[test]
