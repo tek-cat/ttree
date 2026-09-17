@@ -1352,6 +1352,29 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
     tile.quit();
 }
 
+#[test]
+fn a_program_drawing_the_old_way_shows_lines_not_letters() {
+    let tmux = TestTmux::new("linedraw");
+    let mut tile = TileProcess::spawn(&tmux, "e2e", 100, 30, &["--fresh"]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
+
+    // What ncurses, `dialog` and whiptail emit: designate the DEC graphics
+    // set, draw the box, designate ASCII again. vt100 implements no character
+    // sets, so this used to reach the screen as the letters `lqqqk`.
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "sh -c 'printf \"\\033(0lqqqk\\033(Bx\\n\"; sleep 60'");
+    assert!(
+        tile.wait_until(Duration::from_secs(15), |s| s
+            .contains("\u{250c}\u{2500}\u{2500}\u{2500}\u{2510}")),
+        "the box never came out as lines:\n{}",
+        tile.contents()
+    );
+    // And the `x` after ASCII was designated again is a letter, not a bar.
+    assert!(tile.contents().contains("\u{2510}x"), "{}", tile.contents());
+    tile.quit();
+}
+
 /// A session laid out with plain tmux: one window split into `cat` beside
 /// `cat`. Returns each pane's id and process id.
 fn split_session(tmux: &TestTmux, name: &str) -> Vec<String> {

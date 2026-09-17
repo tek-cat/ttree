@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use ttree_core::charset::Charsets;
 use ttree_core::control_mode::OutputSink;
 use ttree_core::input::Osc52Relay;
 
@@ -76,6 +77,11 @@ pub struct LeafTerm {
     /// output land inside a copy split across chunks, and a bell there ended
     /// the copy early with the wrong text.
     clipboard: Osc52Relay,
+    /// DEC line drawing, translated on the way in. vt100 implements no
+    /// character sets, so an ncurses program's box came out as the letters
+    /// `lqqk` / `mqqj` / `x` spilling over the pane's own frame. See
+    /// [`ttree_core::charset`].
+    charsets: Charsets,
     /// The pane scrolled back into its tmux history, drawn instead of the live
     /// screen while it is open. See [`crate::history`].
     history: Option<History>,
@@ -167,6 +173,7 @@ impl LeafTerm {
             held: Vec::new(),
             held_since: None,
             clipboard: Osc52Relay::default(),
+            charsets: Charsets::default(),
             history: None,
         }
     }
@@ -180,6 +187,10 @@ impl LeafTerm {
     /// Holding the bytes rather than a copy of the screen keeps this as cheap
     /// as the output itself.
     fn feed(&mut self, data: &[u8]) {
+        // Line drawing first, so everything below - the synchronized-update
+        // scan and the parser - sees the characters the program meant.
+        let translated = self.charsets.translate(data);
+        let data: &[u8] = &translated;
         let mut start = 0;
         for (i, &b) in data.iter().enumerate() {
             match self.sync.step(b) {
@@ -275,8 +286,10 @@ impl LeafTerm {
         // that was out went with the old connection: keeping the view would
         // leave the pane waiting for a reply that never comes.
         self.history = None;
-        // Held bytes and an open update belonged to the screen just replaced.
+        // Held bytes and an open update belonged to the screen just replaced,
+        // and the capture is UTF-8 rather than whatever set the pane was in.
         self.sync = SyncScan::default();
+        self.charsets.reset();
         self.held.clear();
         self.held_since = None;
         self.generation += 1;

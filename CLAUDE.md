@@ -54,9 +54,10 @@ ttree is a Cargo workspace with three crates, all on ratatui + tokio:
 
 - **`ttree-core`** (lib): the tmux client, a tmux **control-mode** client
   (`control_mode.rs`), socket selection (`tmux_socket.rs`), the
-  tmux-status-bar theme, config-directory resolution, and the terminal
+  tmux-status-bar theme, config-directory resolution, the terminal
   input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
-  scanner, key encoding, the tmux-prefix matcher).
+  scanner, key encoding, the tmux-prefix matcher), and the DEC line-drawing
+  translation every pane's output passes through (`charset.rs`).
 - **`ttree`** (`src/`): the only binary, and the tree browser with its live
   embedded-PTY preview. `src/main.rs` parses the command line for both modes
   and dispatches: no subcommand or `tile` runs `ttree_tile::app::run`,
@@ -375,6 +376,19 @@ tests without going through a command line at all.
   target adopts the windows as new ones when next shown. Sending to the current
   workspace does nothing, and sending every pane is refused because the session
   would end with its last window.
+- **Line drawing is translated before the parser.** vt100 implements no
+  character sets at all: `ESC ( 0` reaches its `unhandled_escape` and `SO`/`SI`
+  are ignored outright, so an ncurses program, `dialog` or anything else
+  drawing with DEC Special Graphics painted `lqqk` / `mqqj` / `x` as those
+  letters, spilling over the frame around it. `ttree_core::charset` sits in
+  front of every pane's bytes (and of the browser's embedded client) and turns
+  the designated set's graphic bytes into the Unicode the parser can hold. It
+  tracks the escape-sequence state to do it, because `m` and `q` are also CSI
+  final bytes (`\e[0m` is a reset, not `\e[0└`) and an OSC title can hold any
+  letter; it borrows the chunk unless a byte actually changed, so the common
+  case costs one pass and no allocation. The designations are passed through
+  rather than dropped, since vt100 ignores them and the OSC 52 and
+  synchronized-update scanners downstream see exactly what tmux sent.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

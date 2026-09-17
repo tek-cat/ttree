@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod base64;
+pub mod charset;
 pub mod config;
 pub mod control_mode;
 pub mod input;

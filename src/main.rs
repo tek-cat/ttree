@@ -23,6 +23,7 @@ mod ui;
 
 use crate::state::{AppState, EmbeddedTerminal, Panel};
 use ttree_core::actions::Actions;
+use ttree_core::charset::Charsets;
 use ttree_core::input::{encode_key, encode_mouse, should_forward_mouse, Osc52Relay, Prefix};
 use ttree_core::tmux_client::Tmux;
 
@@ -1113,14 +1114,20 @@ async fn run_app(state: &mut AppState) -> Result<()> {
                             let reader_task = tokio::task::spawn_blocking(move || {
                                 let mut buf = [0u8; 4096];
                                 let mut clipboard = Osc52Relay::default();
+                                let mut charsets = Charsets::default();
                                 loop {
                                     match std::io::Read::read(&mut reader, &mut buf) {
                                         Ok(n) if n > 0 => {
                                             // vt100 drops OSC 52, so scan for it
                                             // before handing the bytes over.
                                             clipboard.feed(&buf[..n]);
+                                            // And it implements no character
+                                            // sets, so a program drawing its
+                                            // boxes with DEC line drawing shows
+                                            // `lqqk` until these are translated.
+                                            let bytes = charsets.translate(&buf[..n]);
                                             if let Ok(mut p) = parser_clone.write() {
-                                                p.process(&buf[..n]);
+                                                p.process(&bytes);
                                             }
                                         }
                                         // EOF: the embedded client exited for good.
