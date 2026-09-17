@@ -1289,12 +1289,23 @@ async fn run_app(state: &mut AppState) -> Result<()> {
                 // passes events down to whichever app asked for them.
                 if let Some(term) = &active_terminal {
                     if mouse.column >= state.sidebar_cols {
-                        let (vt_rows, vt_cols, mouse_mode) = if let Ok(p) = term.parser.read() {
-                            let (r, c) = p.screen().size();
-                            (r, c, p.screen().mouse_protocol_mode())
-                        } else {
-                            (0u16, 0u16, vt100::MouseProtocolMode::None)
-                        };
+                        let (vt_rows, vt_cols, mouse_mode, mouse_encoding) =
+                            if let Ok(p) = term.parser.read() {
+                                let (r, c) = p.screen().size();
+                                (
+                                    r,
+                                    c,
+                                    p.screen().mouse_protocol_mode(),
+                                    p.screen().mouse_protocol_encoding(),
+                                )
+                            } else {
+                                (
+                                    0u16,
+                                    0u16,
+                                    vt100::MouseProtocolMode::None,
+                                    vt100::MouseProtocolEncoding::Default,
+                                )
+                            };
 
                         if vt_rows > 0
                             && vt_cols > 0
@@ -1305,7 +1316,12 @@ async fn run_app(state: &mut AppState) -> Result<()> {
                             let mut m = mouse;
                             m.row = m.row.min(vt_rows - 1);
                             m.column = m.column.min(state.sidebar_cols + vt_cols - 1);
-                            if let Some(bytes) = encode_mouse(&m, state.sidebar_cols, 0) {
+                            // In the form the client asked for: sending SGR to
+                            // one that never enabled it leaks the report into
+                            // the pane as literal text.
+                            if let Some(bytes) =
+                                encode_mouse(&m, state.sidebar_cols, 0, mouse_encoding)
+                            {
                                 let _ = term.pty_writer.send(bytes);
                             }
                         }

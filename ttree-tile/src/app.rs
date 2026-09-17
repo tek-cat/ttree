@@ -1718,6 +1718,16 @@ fn mouse_mode(ws: &dyn Workspace, id: NodeId) -> vt100::MouseProtocolMode {
         .unwrap_or(vt100::MouseProtocolMode::None)
 }
 
+/// The form that program wants its reports in: SGR when it enabled `?1006h`,
+/// and otherwise the original one, whose numbers are single characters.
+fn mouse_encoding(ws: &dyn Workspace, id: NodeId) -> vt100::MouseProtocolEncoding {
+    ws.tree()
+        .leaf(id)
+        .and_then(|l| ws.terms().get(&l.pane))
+        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().mouse_protocol_encoding()))
+        .unwrap_or(vt100::MouseProtocolEncoding::Default)
+}
+
 /// A wheel over a pane: the program's when it asked for the mouse, and
 /// otherwise a scroll through the pane's tmux history, which over a shell or a
 /// build log used to do nothing at all.
@@ -1745,7 +1755,8 @@ fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: Mouse
     // `encode_mouse` subtracts the offsets it is given, so handing it the local
     // position with zero offsets sends exactly the pane-relative coordinates.
     let local_event = MouseEvent { column: local.0, row: local.1, ..m };
-    let Some(bytes) = encode_mouse(&local_event, 0, 0) else { return false };
+    let encoding = mouse_encoding(ws, id);
+    let Some(bytes) = encode_mouse(&local_event, 0, 0, encoding) else { return false };
     ws.request(Action::InputTo { node: id, bytes });
     true
 }
@@ -3014,8 +3025,10 @@ mod tests {
 
     /// Tell a pane's parser that the program in it turned mouse reporting on,
     /// which is what tmux forwards when an application asks.
+    /// A program turning the mouse on the way one written this decade does:
+    /// tracking plus SGR, so its reports can name any column.
     fn wants_mouse(ws: &TestWs, pane: &str) {
-        OutputSink::output(&*ws.terms, pane, b"\x1b[?1000h");
+        OutputSink::output(&*ws.terms, pane, b"\x1b[?1000h\x1b[?1006h");
     }
 
     #[test]
@@ -3051,12 +3064,28 @@ mod tests {
     }
 
     #[test]
+    fn a_program_without_sgr_is_sent_the_form_it_can_read() {
+        let (mut ws, mut ui, _a, b) = two_panes();
+        // Tracking on, SGR never asked for. Sending `\e[<0;20;10M` to this
+        // pane is what put mouse reports in the program's prompt as text.
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1000h");
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
+        // `\e[M`, then button, column and row as single characters: 32, 32+20,
+        // 32+10.
+        let expected = b"\x1b[M\x20\x34\x2a".to_vec();
+        assert_eq!(
+            ws.asked,
+            vec![Action::FocusNode(b), Action::InputTo { node: b, bytes: expected }]
+        );
+    }
+
+    #[test]
     fn a_drag_and_release_outside_the_pane_still_reach_the_pane_that_got_the_press() {
         // A selection dragged past a pane's edge never ended: the release
         // landed on another pane, the bar or the sidebar and was dropped, so
         // the program in the pane kept selecting.
         let (mut ws, mut ui, _a, b) = two_panes();
-        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h\x1b[?1006h");
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 10));
         ws.asked.clear();
         // Into the left pane, then released over the bar. The right pane's
@@ -3073,7 +3102,7 @@ mod tests {
 
         // Released over the sidebar, it is still the pane's, not a row click.
         let (mut ws, mut ui, _a, b) = with_sidebar(shown(View::Workspace));
-        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h");
+        OutputSink::output(&*ws.terms, "%2", b"\x1b[?1002h\x1b[?1006h");
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 80, 10));
         ws.asked.clear();
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 5, 2));
@@ -3221,7 +3250,7 @@ mod tests {
     fn a_drag_in_a_program_that_asked_for_the_mouse_is_its_own_not_a_selection() {
         let (mut ws, mut ui, _a, b) = two_panes();
         let copied = collect_clipboard(&mut ws);
-        OutputSink::output(&*ws.terms, "%2", b"text\x1b[?1002h");
+        OutputSink::output(&*ws.terms, "%2", b"text\x1b[?1002h\x1b[?1006h");
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 52, 1));
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Drag(MouseButton::Left), 55, 1));
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Up(MouseButton::Left), 55, 1));

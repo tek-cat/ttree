@@ -389,6 +389,14 @@ tests without going through a command line at all.
   case costs one pass and no allocation. The designations are passed through
   rather than dropped, since vt100 ignores them and the OSC 52 and
   synchronized-update scanners downstream see exactly what tmux sent.
+- **A mouse report goes out in the form the program asked for.** The gate was
+  only ever about the mouse *mode*, so every report was encoded as SGR; a
+  program that enabled tracking without `?1006h` cannot read `\e[<0;20;10M`
+  and types it out, which is the same leak `should_forward_mouse` exists to
+  prevent. `encode_mouse` now takes the pane's `MouseProtocolEncoding` and
+  writes the old `\e[M` form (or its UTF-8 variant) when that is what was
+  asked for, and sends nothing when a coordinate is past what that form can
+  name rather than sending a wrong one.
 - **One cursor, the terminal's own.** tui-term's cursor overlay is turned off:
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.

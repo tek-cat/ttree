@@ -6,10 +6,20 @@
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use std::io;
 
+/// Encode a mouse event for the program in a pane, in the form that program
+/// asked for.
+///
+/// The encoding matters as much as the mode does: a program that enabled
+/// tracking (`?1000h`) without SGR (`?1006h`) cannot read `\e[<0;1;1M`, and
+/// what its input parser makes of it is the report typed out as literal text,
+/// which is the same leak [`should_forward_mouse`] exists to prevent. The old
+/// form carries coordinates as single bytes, so a click past column 223 has
+/// nothing to send and sends nothing.
 pub fn encode_mouse(
     mouse: &crossterm::event::MouseEvent,
     x_offset: u16,
     y_offset: u16,
+    encoding: vt100::MouseProtocolEncoding,
 ) -> Option<Vec<u8>> {
     let col = mouse.column.saturating_sub(x_offset) + 1;
     let row = mouse.row.saturating_sub(y_offset) + 1;
@@ -56,8 +66,34 @@ pub fn encode_mouse(
         button += 16;
     }
 
-    let suffix = if release { 'm' } else { 'M' };
-    Some(format!("\x1b[<{};{};{}{}", button, col, row, suffix).into_bytes())
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            // The one form that says which button came up, and the only one
+            // without a limit on where the pointer can be.
+            let suffix = if release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{};{};{}{}", button, col, row, suffix).into_bytes())
+        }
+        // X10 and its UTF-8 variant differ only in how the three numbers are
+        // written, and neither can name the button that was released: 3 is
+        // "some button came up", which is all the program ever learns.
+        encoding => {
+            let button = if release { (button & !3) | 3 } else { button };
+            let utf8 = encoding == vt100::MouseProtocolEncoding::Utf8;
+            let mut out = b"\x1b[M".to_vec();
+            for value in [button, u32::from(col), u32::from(row)] {
+                let value = value.checked_add(32)?;
+                if utf8 {
+                    // 2047 is where the two-byte forms end; xterm stops there.
+                    let c = char::from_u32(value).filter(|_| value <= 2047)?;
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                } else {
+                    out.push(u8::try_from(value).ok()?);
+                }
+            }
+            Some(out)
+        }
+    }
 }
 
 /// Whether to hand a mouse event to the embedded tmux client, given the tracking
@@ -466,7 +502,17 @@ mod tests {
 
     fn encoded(kind: MouseEventKind, column: u16, row: u16, x_offset: u16) -> String {
         let ev = mouse(kind, column, row, KeyModifiers::NONE);
-        String::from_utf8(encode_mouse(&ev, x_offset, 0).expect("encodable")).unwrap()
+        let bytes = encode_mouse(&ev, x_offset, 0, vt100::MouseProtocolEncoding::Sgr);
+        String::from_utf8(bytes.expect("encodable")).unwrap()
+    }
+
+    fn encoded_as(
+        kind: MouseEventKind,
+        column: u16,
+        row: u16,
+        encoding: vt100::MouseProtocolEncoding,
+    ) -> Option<Vec<u8>> {
+        encode_mouse(&mouse(kind, column, row, KeyModifiers::NONE), 0, 0, encoding)
     }
 
     #[test]
@@ -492,8 +538,38 @@ mod tests {
     fn mouse_modifiers_add_their_bits() {
         let shift_alt_ctrl = KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL;
         let ev = mouse(MouseEventKind::Down(MouseButton::Left), 14, 0, shift_alt_ctrl);
-        let out = String::from_utf8(encode_mouse(&ev, 14, 0).unwrap()).unwrap();
+        let bytes = encode_mouse(&ev, 14, 0, vt100::MouseProtocolEncoding::Sgr).unwrap();
+        let out = String::from_utf8(bytes).unwrap();
         assert_eq!(out, "\x1b[<28;1;1M"); // 0 + 4 + 8 + 16
+    }
+
+    #[test]
+    fn a_client_without_sgr_gets_the_old_form() {
+        use vt100::MouseProtocolEncoding as E;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        // `\e[M` then button, column and row, each offset by 32. A program
+        // that never asked for SGR cannot parse `\e[<0;1;1M` and types it out.
+        assert_eq!(encoded_as(down, 0, 0, E::Default).unwrap(), b"\x1b[M\x20\x21\x21");
+        assert_eq!(
+            encoded_as(MouseEventKind::ScrollDown, 1, 2, E::Default).unwrap(),
+            b"\x1b[M\x61\x22\x23"
+        );
+        // Which button came up is not in this form; 3 is "one of them did".
+        let up = MouseEventKind::Up(MouseButton::Right);
+        assert_eq!(encoded_as(up, 0, 0, E::Default).unwrap(), b"\x1b[M\x23\x21\x21");
+    }
+
+    #[test]
+    fn the_old_form_stops_where_its_coordinates_do() {
+        use vt100::MouseProtocolEncoding as E;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        // One byte per coordinate, so column 223 is the last one it can name.
+        assert!(encoded_as(down, 222, 0, E::Default).is_some());
+        assert!(encoded_as(down, 223, 0, E::Default).is_none());
+        // The UTF-8 variant writes the same numbers as characters, so it
+        // reaches across a wide terminal.
+        let utf8 = encoded_as(down, 223, 0, E::Utf8).expect("encodable");
+        assert_eq!(String::from_utf8(utf8).unwrap(), "\x1b[M\u{20}\u{100}\u{21}");
     }
 
     #[test]

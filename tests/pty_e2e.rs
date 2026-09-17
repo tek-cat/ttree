@@ -1321,6 +1321,12 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
     // The pane's content starts one cell inside its frame, just right of the
     // sidebar: a click at column SIDEBAR+3, row 3 is local column 3, row 3.
     //
+    // This program asked for tracking (`?1000h`) and never for SGR (`?1006h`),
+    // so it must be told in the old form: `\e[M`, then button, column and row
+    // each offset by 32, which `cat -v` shows as `^[[M ##`. Sent SGR, it
+    // cannot parse the report and types it out instead, which is the leak
+    // that put `65;46;5M` in a pane's prompt.
+    //
     // Clicked repeatedly rather than once, because a click that arrives before
     // the program's own mouse request has come back through tmux is correctly
     // dropped, and there is no way from out here to know when that happened.
@@ -1329,11 +1335,16 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
     while Instant::now() < deadline {
         tile.send(&press(SIDEBAR + 3, 3));
         tile.send(&release(SIDEBAR + 3, 3));
-        if tile.wait_until(Duration::from_millis(400), |s| s.contains("[<0;3;3M")) {
+        if tile.wait_until(Duration::from_millis(400), |s| s.contains("^[[M ##")) {
             got = true;
             break;
         }
     }
+    assert!(
+        !tile.contents().contains("[<0;3;3M"),
+        "a program without SGR was sent an SGR report:\n{}",
+        tile.contents()
+    );
     // What tmux itself thinks, so a failure says which side dropped the click.
     let pane = tmux.tmux(&[
         "display-message",
