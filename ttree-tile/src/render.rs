@@ -218,7 +218,7 @@ fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
 /// drawn inside it. Only box-drawing cells on its edge change, so titles and
 /// content stay as they were and the panes inside still read as unfocused.
 fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
-    let header = hit::header_height(ctx.tree, id, rect);
+    let header = ctx.tree.header_height(id, rect);
     let body = Rect::new(rect.x, rect.y + header, rect.width, rect.height.saturating_sub(header));
     if body.width == 0 || body.height == 0 {
         return;

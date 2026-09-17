@@ -108,21 +108,6 @@ fn contains(rect: Rect, x: u16, y: u16) -> bool {
         && y < rect.y.saturating_add(rect.height)
 }
 
-/// The header rows a container reserves at the top of its rect: one row of tabs
-/// for `Tabbed`, one row per child for `Stacked`, nothing for a split.
-pub fn header_height(tree: &Tree, id: NodeId, rect: Rect) -> u16 {
-    tree.header_height(id, rect)
-}
-
-pub fn stack_rows(count: usize, rect: Rect) -> Vec<Rect> {
-    let rows = header_height_for(count, rect);
-    (0..rows.min(count as u16)).map(|i| Rect::new(rect.x, rect.y + i, rect.width, 1)).collect()
-}
-
-fn header_height_for(count: usize, rect: Rect) -> u16 {
-    (count as u16).min(rect.height.saturating_sub(1))
-}
-
 /// Classify a point. Boundaries win over content, matching the priority
 /// ttree's sidebar separator already has: a drag that silently selects
 /// something instead of resizing is the worse surprise.

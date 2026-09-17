@@ -341,11 +341,15 @@ directly by tests without going through a command line at all.
 - **The header closes with a rule.** `Band::Rule` is the last row of a
   non-hoisted group's header, a faint `─` across its width, so the chrome
   reads as one block against the pane under it now that no row is filled.
-  It is a row like any other, so `header_row_count` counts it (see
-  `header_rows_with_rule`): what the layout reserves and what the renderer
-  draws are two walks over one shape, and a test holds them equal, because
-  when they last drifted the reserved rows nobody drew showed up as a blank
-  band that no drawing test could see.
+- **What is reserved and what is drawn are one walk.** `walk_header` emits
+  the rows; `header_lines` collects them for the renderer and the hit test,
+  `header_rows` counts them for the layout. Counting a second way drifted
+  twice: first when the rule was added, and again when the walk learned to
+  stop (a group with fewer columns than its indent draws nothing), which at
+  phone widths reserved rows nobody drew and left a blank band above the
+  pane. A drawing test cannot see a row that is not drawn, so the guard test
+  compares the two directly, at ten sizes including 1 and 2 columns wide and
+  1 and 2 rows tall.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

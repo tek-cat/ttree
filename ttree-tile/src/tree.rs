@@ -566,18 +566,41 @@ impl Tree {
     /// as the selection moves along it, which resizes the pane below.
     pub fn header_lines(&self, id: NodeId, rect: Rect) -> Vec<HeaderLine> {
         let mut out = Vec::new();
+        self.walk_header(id, rect, &mut |line| out.push(line));
+        out
+    }
+
+    /// How many rows that comes to, without building the list: the layout pass
+    /// asks this for every group on every frame.
+    ///
+    /// The same walk as [`Tree::header_lines`], counted instead of collected,
+    /// because it has to be the same answer. Counting the rows a second way
+    /// drifted from what was drawn as soon as the walk learned to stop (a
+    /// group too narrow for its indent draws nothing), and the rows reserved
+    /// but never drawn showed up as a blank band above the pane that no
+    /// drawing test could see.
+    fn header_rows(&self, id: NodeId, rect: Rect) -> usize {
+        let mut rows = 0usize;
+        self.walk_header(id, rect, &mut |_| rows += 1);
+        rows
+    }
+
+    fn walk_header(&self, id: NodeId, rect: Rect, out: &mut dyn FnMut(HeaderLine)) {
         let mut y = rect.y;
-        self.push_header_lines(id, rect.x, rect.width, Guide::None, &mut y, &mut out);
+        let mut any = false;
+        self.push_header_lines(id, rect.x, rect.width, Guide::None, &mut y, &mut |line| {
+            any = true;
+            out(line);
+        });
         // The header closes with a rule, so the chrome reads as one block
         // against the pane under it without spending a blank row on it.
-        if !out.is_empty() {
-            out.push(HeaderLine {
+        if any {
+            out(HeaderLine {
                 band: Band::Rule,
                 guide: Guide::None,
                 rect: Rect::new(rect.x, y, rect.width, 1),
             });
         }
-        out
     }
 
     fn push_header_lines(
@@ -587,7 +610,7 @@ impl Tree {
         width: u16,
         guide: Guide,
         y: &mut u16,
-        out: &mut Vec<HeaderLine>,
+        out: &mut dyn FnMut(HeaderLine),
     ) {
         let Some(c) = self.container(id) else { return };
         if width == 0 {
@@ -596,7 +619,7 @@ impl Tree {
         match c.layout {
             Layout::Tabbed => {
                 let line = Rect::new(x, *y, width, 1);
-                out.push(HeaderLine { band: Band::Tabs { group: id }, guide, rect: line });
+                out(HeaderLine { band: Band::Tabs { group: id }, guide, rect: line });
                 *y = y.saturating_add(1);
                 let Some(visible) = self.visible_child(id) else { return };
                 let Some(index) = c.children.iter().position(|child| *child == visible) else {
@@ -610,7 +633,7 @@ impl Tree {
                     span.width.saturating_sub(HEADER_INDENT),
                     Guide::Last,
                     y,
-                    out,
+                    &mut *out,
                 );
             }
             Layout::Stacked => {
@@ -624,7 +647,7 @@ impl Tree {
                         _ if index == last => Guide::Last,
                         _ => Guide::Branch,
                     };
-                    out.push(HeaderLine {
+                    out(HeaderLine {
                         band: Band::Title { group: id, index },
                         guide,
                         rect: Rect::new(x, *y, width, 1),
@@ -639,33 +662,12 @@ impl Tree {
                             width.saturating_sub(HEADER_INDENT),
                             Guide::Last,
                             y,
-                            out,
+                            &mut *out,
                         );
                     }
                 }
             }
             _ => {}
-        }
-    }
-
-    /// How many rows that comes to, without building the list: the layout pass
-    /// asks this for every group on every frame. Kept in step with
-    /// [`Tree::header_lines`], which is what actually gets drawn.
-    fn header_row_count(&self, id: NodeId) -> usize {
-        let Some(c) = self.container(id) else { return 0 };
-        let own = match c.layout {
-            Layout::Tabbed => 1,
-            Layout::Stacked => c.children.len(),
-            _ => return 0,
-        };
-        own + self.visible_child(id).map_or(0, |v| self.header_row_count(v))
-    }
-
-    /// The rows the header takes, the closing rule included.
-    fn header_rows_with_rule(&self, id: NodeId) -> usize {
-        match self.header_row_count(id) {
-            0 => 0,
-            rows => rows + 1,
         }
     }
 
@@ -686,7 +688,7 @@ impl Tree {
         if self.header_hoisted(id) {
             return 0;
         }
-        let rows = u16::try_from(self.header_rows_with_rule(id)).unwrap_or(u16::MAX);
+        let rows = u16::try_from(self.header_rows(id, rect)).unwrap_or(u16::MAX);
         rows.min(rect.height.saturating_sub(1))
     }
 
@@ -2345,11 +2347,34 @@ mod tests {
         let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
         t.retype(c, Layout::Tabbed);
         t.retype(a, Layout::Stacked);
-        let area = Rect::new(0, 0, 80, 24);
-        for focus in [a, b, c] {
-            t.focus(focus);
-            let drawn = u16::try_from(t.header_lines(t.root, area).len()).unwrap();
-            assert_eq!(drawn, t.header_height(t.root, area), "focused {focus:?}");
+        // Every size worth doubting, not just a comfortable one: a terminal
+        // narrower than a nested group's indent makes the walk stop early, and
+        // one shorter than the header makes the reservation clamp. A header
+        // taller than its rect is allowed to lose its tail (there is nowhere
+        // to put it), so the two are compared through the same cap the
+        // renderer and the hit test apply.
+        for area in [
+            Rect::new(0, 0, 80, 24),
+            Rect::new(0, 0, 40, 24),
+            Rect::new(0, 0, 6, 24),
+            Rect::new(0, 0, 3, 24),
+            Rect::new(0, 0, 2, 24),
+            Rect::new(0, 0, 1, 24),
+            Rect::new(0, 0, 80, 6),
+            Rect::new(0, 0, 80, 4),
+            Rect::new(0, 0, 80, 2),
+            Rect::new(0, 0, 80, 1),
+        ] {
+            for focus in [a, b, c] {
+                t.focus(focus);
+                let reserved = t.header_height(t.root, area);
+                let drawn = t.header_lines(t.root, area).len().min(usize::from(reserved));
+                assert_eq!(
+                    u16::try_from(drawn).unwrap(),
+                    reserved,
+                    "{area:?} focused {focus:?}: reserved rows that nothing draws"
+                );
+            }
         }
     }
 
