@@ -21,6 +21,7 @@ tachyonfx      = "0.25.2"
 fuzzy-matcher  = "0.3"
 directories    = "5"
 tui-term       = "0.3.4"
+unicode-width  = "0.2"
 vt100          = "0.16.2"
 portable-pty   = "0.9.0"
 ttree-core     = { path = "ttree-core" }

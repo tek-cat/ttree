@@ -332,7 +332,12 @@ directly by tests without going through a command line at all.
   exactly enough to keep the open tab whole, so the one in use is never the
   one cut off, and a tab scrolled off keeps no columns rather than a sliver.
   The separator belongs to neither tab, which is why a click on it picks
-  nothing.
+  nothing. Two things follow from the width being the name's own. It is
+  measured in columns (`unicode_width`), not chars, or a CJK window name draws
+  wider than the span it was given and a click lands on its neighbour. And a
+  tab clipped on the left keeps its *tail* columns, so `draw_tab_row` draws
+  its tail there: its head in those columns read as a whole tab that was not
+  the one being pointed at.
 - **A nested row hangs off a guide.** `└─` or `├─` is drawn in the two columns
   in front of a nested row (`tree::HEADER_INDENT`), so the nesting is drawn
   rather than counted out in blank columns. `Guide` is decided where the rows

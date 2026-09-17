@@ -156,8 +156,14 @@ pub const HEADER_INDENT: u16 = 2;
 pub const TAB_SEPARATOR: u16 = 3;
 
 /// A tab is its marker, a space and its name.
+///
+/// Measured in columns, not chars: a CJK window name is two columns per char,
+/// and this width is what the strip is packed with *and* what a click is
+/// tested against, so counting chars drew a tab wider than its own span and
+/// put the columns of one tab in the next tab's hit box.
 fn tab_width(label: &str) -> u16 {
-    u16::try_from(label.chars().count().saturating_add(2)).unwrap_or(u16::MAX)
+    let columns = unicode_width::UnicodeWidthStr::width(label);
+    u16::try_from(columns.saturating_add(2)).unwrap_or(u16::MAX)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -501,9 +507,19 @@ impl Tree {
     /// just far enough to keep the open tab whole, so the one that matters is
     /// never the one that is cut off.
     pub fn tab_spans(&self, group: NodeId, line: Rect) -> Vec<Rect> {
+        self.tab_layout(group, line).into_iter().map(|(span, _)| span).collect()
+    }
+
+    /// The same strip, with each tab's label beside its span.
+    ///
+    /// The renderer needs both and the labels are what the widths are measured
+    /// from, so asking for them together is one pass over the children instead
+    /// of the three it took to build the spans, build them again and then
+    /// build every label a second time to draw.
+    pub fn tab_layout(&self, group: NodeId, line: Rect) -> Vec<(Rect, String)> {
         let Some(c) = self.container(group) else { return Vec::new() };
-        let widths: Vec<u16> =
-            c.children.iter().map(|child| tab_width(&self.node_label(*child))).collect();
+        let labels: Vec<String> = c.children.iter().map(|child| self.node_label(*child)).collect();
+        let widths: Vec<u16> = labels.iter().map(|label| tab_width(label)).collect();
         let mut starts = Vec::with_capacity(widths.len());
         let mut at = 0u16;
         for width in &widths {
@@ -528,7 +544,8 @@ impl Tree {
         starts
             .iter()
             .zip(&widths)
-            .map(|(start, width)| {
+            .zip(labels)
+            .map(|((start, width), label)| {
                 // Clipped at both ends: a tab scrolled off the left keeps no
                 // columns of its own, and one running off the right keeps
                 // whatever fits, so its name is truncated rather than lost.
@@ -536,14 +553,15 @@ impl Tree {
                 let first = start.max(0);
                 let last = (start + i32::from(*width)).min(i32::from(line.width));
                 if last <= first {
-                    return Rect::new(line.x, line.y, 0, 1);
+                    return (Rect::new(line.x, line.y, 0, 1), label);
                 }
-                Rect::new(
+                let span = Rect::new(
                     line.x.saturating_add(u16::try_from(first).unwrap_or(0)),
                     line.y,
                     u16::try_from(last - first).unwrap_or(0),
                     1,
-                )
+                );
+                (span, label)
             })
             .collect()
     }

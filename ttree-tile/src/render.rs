@@ -446,27 +446,31 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
     let Some(container) = ctx.tree.container(group) else { return };
     let visible = ctx.tree.visible_child(group);
     let focused_group = on_focus_path(ctx.tree, group);
-    let spans = ctx.tree.tab_spans(group, line);
-    for (index, span) in spans.iter().enumerate() {
+    let tabs = ctx.tree.tab_layout(group, line);
+    for (index, (span, name)) in tabs.iter().enumerate() {
         let Some(child) = container.children.get(index).copied() else { continue };
         if span.width == 0 {
             continue;
         }
         let shown = Some(child) == visible;
-        let label = format!("{} {}", marker(shown), ctx.tree.node_label(child));
+        let label = format!("{} {name}", marker(shown));
+        // A tab the strip has scrolled off on its left keeps its tail columns,
+        // so it has to show its tail: its head there reads as a whole tab that
+        // is not the one being pointed at.
+        let width = usize::from(span.width);
+        let text = if span.x == line.x && columns(&label) > width {
+            tail(&label, width)
+        } else {
+            truncate(&label, width)
+        };
         frame.render_widget(
-            Paragraph::new(truncate(&label, span.width as usize)).style(title_style(
-                ctx,
-                group,
-                shown,
-                focused_group,
-            )),
+            Paragraph::new(text).style(title_style(ctx, group, shown, focused_group)),
             *span,
         );
         // The separator belongs to neither tab, which is also why a click on
         // it picks nothing.
         let gap = Rect::new(span.right(), line.y, tree::TAB_SEPARATOR, 1);
-        if index + 1 < spans.len() && spans[index + 1].width > 0 && gap.right() <= line.right() {
+        if index + 1 < tabs.len() && tabs[index + 1].0.width > 0 && gap.right() <= line.right() {
             frame.render_widget(Paragraph::new(" \u{b7} ").style(faint(ctx)), gap);
         }
     }
@@ -807,15 +811,52 @@ fn truncate(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    if s.chars().count() <= width {
+    if columns(s) <= width {
         return s.to_string();
     }
     if width == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(width - 1).collect();
+    let mut out = String::new();
+    let mut taken = 0usize;
+    for c in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if taken + w > width - 1 {
+            break;
+        }
+        out.push(c);
+        taken += w;
+    }
     out.push('…');
     out
+}
+
+/// The columns a string takes on screen, which is not how many chars it holds:
+/// a CJK name or an emoji is two columns per char, and everything here packs,
+/// truncates and hit-tests in columns.
+fn columns(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// The last `width` columns of a string, for a tab the strip has scrolled off
+/// on its left: the columns it keeps are its tail, so drawing its head there
+/// showed a marker and the start of a name where the end of another name
+/// belonged, and every partly scrolled tab read as a different tab.
+fn tail(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut taken = 0usize;
+    for c in s.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if taken + w > width {
+            break;
+        }
+        out.push(c);
+        taken += w;
+    }
+    out.iter().rev().collect()
 }
 
 #[cfg(test)]
@@ -1177,6 +1218,73 @@ mod tests {
             crate::hit::hit_test(&h.tree, &rects, 4, 3),
             crate::hit::Hit::Tab { container: stack, index: 2 }
         );
+    }
+
+    /// Three tabs in a row, the third one open, as a strip too narrow for all
+    /// of them.
+    fn three_tabs() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("alpha"));
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("beta")).unwrap();
+        let c = tree.split(b, Layout::SplitH, Leaf::new("@3", "%3").with_title("gamma")).unwrap();
+        tree.retype(a, Layout::Tabbed);
+        tree.focus(c);
+        let terms = Terms::new();
+        for pane in ["%1", "%2", "%3"] {
+            terms.ensure(pane, 22, 38);
+        }
+        Harness { tree, terms, selection: None }
+    }
+
+    #[test]
+    fn a_tab_scrolled_off_on_the_left_shows_its_tail() {
+        // The strip scrolls to keep the open tab whole, so a tab before it
+        // keeps only its last columns. Drawing its first columns there put a
+        // marker and the start of a name where the end of another name
+        // belonged, and every partly scrolled tab read as a different tab.
+        let h = three_tabs();
+        let root = h.tree.root;
+        let line = Rect::new(0, 0, 12, 1);
+        let spans = h.tree.tab_spans(root, line);
+        assert_eq!(spans[0].width, 0, "alpha is scrolled off entirely: {spans:?}");
+        assert_eq!((spans[1].x, spans[1].width), (0, 2), "beta keeps two columns: {spans:?}");
+
+        let out = draw(&h, Rect::new(0, 0, 12, 10), Mode::Normal, None, false);
+        let strip = out.lines().next().unwrap();
+        assert!(strip.contains("\u{25be} gamma"), "the open tab is not whole: {strip:?}");
+        let head: String = strip.chars().take(2).collect();
+        assert_eq!(head, "ta", "a clipped tab drew its head where its tail belongs: {strip:?}");
+    }
+
+    #[test]
+    fn a_wide_name_gets_the_columns_it_draws() {
+        // Tabs are packed at the width of their own names and hit-tested by
+        // it, so a name measured in chars rather than columns drew over the
+        // separator and put its neighbour's columns inside its own hit box.
+        let (mut tree, a) =
+            Tree::with_leaf(Leaf::new("@1", "%1").with_title("\u{65e5}\u{672c}\u{8a9e}"));
+        tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("beta")).unwrap();
+        tree.retype(a, Layout::Tabbed);
+        let terms = Terms::new();
+        terms.ensure("%1", 22, 38);
+        terms.ensure("%2", 22, 38);
+        let h = Harness { tree, terms, selection: None };
+
+        let spans = h.tree.tab_spans(h.tree.root, Rect::new(0, 0, 80, 1));
+        // A marker, a space, and six columns of name.
+        assert_eq!(spans[0].width, 8, "a CJK name is two columns per char");
+        assert_eq!(spans[1].x, 11, "the next tab starts after the separator: {spans:?}");
+        // Drawn, the name takes those same columns: the dump gives one char
+        // per cell, so a wide char is followed by the empty cell it covers.
+        let out = draw(&h, Rect::new(0, 0, 80, 10), Mode::Normal, None, false);
+        let strip = out.lines().next().unwrap();
+        let at = |col: usize| strip.chars().nth(col);
+        assert_eq!(at(0), Some('\u{25b8}'), "{strip:?}");
+        assert_eq!(at(2), Some('\u{65e5}'), "{strip:?}");
+        assert_eq!(at(6), Some('\u{8a9e}'), "the name is drawn narrower than it is: {strip:?}");
+        // The separator sits in its own three columns after the tab, and the
+        // next tab starts where its span says.
+        assert_eq!(at(9), Some('\u{b7}'), "the dot landed inside a tab: {strip:?}");
+        assert_eq!(at(11), Some('\u{25be}'), "the next tab is not at its span: {strip:?}");
     }
 
     #[test]

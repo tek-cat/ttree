@@ -1984,6 +1984,7 @@ dependencies = [
  "toml",
  "ttree-core",
  "tui-term",
+ "unicode-width",
  "vt100",
 ]
 
