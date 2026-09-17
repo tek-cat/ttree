@@ -2,15 +2,18 @@ use anyhow::Result;
 use clap::Parser;
 use std::process::ExitCode;
 
-/// ttree tiles live tmux windows i3-style: nested splits, tabs and stacks over
-/// one tmux session, with tmux still the terminal engine underneath.
-///
-/// Up to 0.2 the binary had a second mode, `ttree browse`: the tmux session
-/// tree with a live embedded preview, and what every `ttree` before the tiling
-/// work did with no arguments at all. It is gone. What it did with sessions
-/// (attaching, switching, new, rename, kill, the filter) is the tiling
-/// sidebar's sessions view, and the `browse-final` tag is the last commit that
-/// still had the browser itself.
+// ttree tiles live tmux windows i3-style: nested splits, tabs and stacks over
+// one tmux session, with tmux still the terminal engine underneath.
+//
+// Up to 0.2 the binary had a second mode, `ttree browse`: the tmux session
+// tree with a live embedded preview, and what every `ttree` before the tiling
+// work did with no arguments at all. It is gone. What it did with sessions
+// (attaching, switching, new, rename, kill, the filter) is the tiling
+// sidebar's sessions view, and the `browse-final` tag is the last commit that
+// still had the browser itself.
+//
+// Not a doc comment: clap would make it the long help, and `ttree --help` is
+// no place for the history of a mode that is not there.
 #[derive(Parser, Debug)]
 #[command(
     name = "ttree",
