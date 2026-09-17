@@ -1945,27 +1945,19 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "ttree"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
- "crossterm 0.28.1",
- "fuzzy-matcher",
- "indexmap",
  "portable-pty",
- "ratatui",
- "serde",
  "tokio",
- "toml",
- "ttree-core",
  "ttree-tile",
- "tui-term",
  "vt100",
 ]
 
 [[package]]
 name = "ttree-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "crossterm 0.28.1",
@@ -1977,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "ttree-tile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
