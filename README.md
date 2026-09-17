@@ -1,52 +1,18 @@
 # ttree
 
-![ttree: a Rust TUI for tmux sessions, showing the session tree and a live pane preview](docs/screenshot.png)
-
 **Homepage:** [ttree.tek.cat](https://ttree.tek.cat/)
 
-A terminal UI for tmux, written in Rust on [Ratatui](https://ratatui.rs). It renders your sessions, windows, and panes as a navigable tree, and embeds a **live preview** of any pane in the right-hand panel. The preview is the point: you can see what a pane is doing without attaching to it.
+A terminal UI for tmux, written in Rust on [Ratatui](https://ratatui.rs). It tiles **live tmux windows** the way i3 tiles application windows: arbitrarily nested splits, tabs and stacks, all on one screen, with tmux still doing the actual terminal work. The panes are real tmux windows, so they outlive ttree and any plain tmux client can still attach to one.
 
-Built to solve a specific problem: driving many concurrent AI agent sessions running on a laptop from a phone, over Termux and a WireGuard VPN. Switching tmux contexts by hand to check on each one is slow and easy to get wrong. ttree puts every session in one tree and shows live output inline, so a glance replaces a context switch.
+Built to solve a specific problem: driving many concurrent AI agent sessions running on a laptop from a phone, over Termux and a WireGuard VPN. Switching tmux contexts by hand to check on each one is slow and easy to get wrong. ttree puts them on one screen at once, so a glance replaces a context switch.
 
-## Two modes, one binary
-
-```bash
-ttree               # tiling: live tmux windows arranged i3-style (the default)
-ttree browse        # the session tree with its live pane preview
-ttree tile --help   # the tiling mode's options, which a bare `ttree` also takes
-```
-
-Tiling is the default because it is the one you live in; browsing is a glance
-at what is running. Both talk to the same tmux server, and neither owns your
-panes: they are tmux windows either way.
-
-## `ttree browse`: the session tree
-
-- Tree view of all sessions, windows, and panes, with smart collapsing
-- Live pane preview: a real embedded PTY rendered in the right-hand panel
-- Click a session in the sidebar to switch the preview, without leaving preview mode
-- Persistent UI state (selection, expanded nodes, sidebar width) across restarts, stored in `~/.config/ttree/state.toml`
-- Full mouse support: click to select, drag the separator to resize, scroll to navigate
-- Mouse in the preview is passed straight through to tmux, so clicking a pane, dragging to select and scrolling the scrollback behave exactly as they do in your own tmux. ttree turns tmux's `mouse` option on for the session it is mirroring and puts your previous setting back when it stops
-- Copies made in the preview are relayed onward as OSC 52, which works over SSH and through tmux
-- Fuzzy filter (`/`) over the whole tree, keeping the parents of anything that matches so the tree stays a tree
-- Manage tmux without leaving the TUI: create sessions and windows, split panes, rename, and kill anything (kills ask first and name what they will destroy)
-- Vim-style navigation: `j` / `k` / `h` / `l`
-- The preview is mirrored through a session grouped with the target, so browsing the tree never moves the window your other terminals are looking at
-- Works on any tmux socket, including `tmux -L name` and `tmux -S /path`
-- Real-time sync with tmux every 200ms, in a single tmux invocation per tick
-
-## `ttree`: i3-style tiling over tmux
-
-The default mode tiles **live tmux windows** the way i3 tiles application
-windows: arbitrarily nested splits, tabs and stacks, all on one screen, with
-tmux still doing the actual terminal work.
+## Tiling live tmux windows
 
 ```bash
 ttree                  # a workspace in the `ttree-tile` tmux session
 ttree --session work   # a different workspace
 ttree --import @4      # pull an existing window in, still running
-ttree tile --fresh     # the same mode, named explicitly
+ttree --fresh          # ignore the saved layout and start from one pane
 ```
 
 - One tmux **control-mode** client streams every pane's output at once, which is
@@ -54,7 +20,7 @@ ttree tile --fresh     # the same mode, named explicitly
 - Panes are real tmux windows, so they survive ttree exiting, and any plain
   tmux client can still attach to one. A pane closes when its process exits, and
   when the last one does, ttree exits too, the way tmux does.
-- It starts in **normal mode**, like ttree's tree: plain keys arrange panes.
+- It starts in **normal mode**: plain keys arrange panes.
   `h`/`j`/`k`/`l` focus, `H`/`J`/`K`/`L` move, `%`/`"` split beside/below,
   `w`/`s` make a container tabbed or stacked, `e` flips the split, `r` is resize
   mode (`h`/`j`/`k`/`l` move the pane's border that way, as tmux's
@@ -95,8 +61,7 @@ ttree tile --fresh     # the same mode, named explicitly
   and `h`/`j`/`k`/`l` or a click go back to focusing panes. Renaming and
   unpacking are for panes only.
 - **`Enter` goes into the focused pane**, where every key reaches the program
-  running there. Your tmux prefix is reserved exactly as it is in ttree's
-  preview: `prefix d` comes back out, `prefix <key>` runs a command, and
+  running there. Your tmux prefix is reserved: `prefix d` comes back out, `prefix <key>` runs a command, and
   `prefix prefix` sends one prefix through. A key the prefix has no command for
   reaches the pane as prefix then key, and every `Alt` chord goes to the pane,
   so shell word motions like `Alt+b` keep working. A paste into a program that
@@ -110,7 +75,7 @@ ttree tile --fresh     # the same mode, named explicitly
   creates one (detached), `r` renames the session or window under the cursor,
   `x` kills it after naming what will die, and `A` attaches the session in
   this terminal, coming back to the tiles when you detach (inside tmux on the
-  same server it switches your client instead, as the browser does). Tiling's
+  same server it switches your client instead). Tiling's
   own session can be neither killed nor attached from there. `/` filters whichever view is showing as you type, keeping the
   containers or session above anything that matches; the selection follows
   the match, `Enter` acts on it as usual, and `Esc` clears the filter.
@@ -206,9 +171,8 @@ re-fit every window. `-L name` / `-S /path` point it at another server.
 - [ratatui](https://ratatui.rs): TUI framework
 - [tokio](https://tokio.rs): async runtime
 - [crossterm](https://docs.rs/crossterm): terminal event handling
-- [portable-pty](https://docs.rs/portable-pty): PTY spawning for the live preview
-- [vt100](https://docs.rs/vt100) + [tui-term](https://docs.rs/tui-term): VT100 parsing and rendering
-- [indexmap](https://docs.rs/indexmap): ordered session, window, and pane collections
+- [portable-pty](https://docs.rs/portable-pty): a terminal of its own for the end-to-end tests
+- [vt100](https://docs.rs/vt100) + [tui-term](https://docs.rs/tui-term): a parsed screen per pane, and drawing it
 - [slotmap](https://docs.rs/slotmap) + [tachyonfx](https://docs.rs/tachyonfx): the tiling manager's container arena and its transitions
 
 ## Install
@@ -219,8 +183,8 @@ cd ttree
 cargo install --path .
 ```
 
-The binary lands in `~/.cargo/bin/ttree`, and it is the only one: both modes
-are in it. Requires Rust and tmux.
+The binary lands in `~/.cargo/bin/ttree`, and it is the only one. Requires
+Rust and tmux.
 
 Prefer a prebuilt binary? Every tagged release publishes stripped binaries for **x86_64 Linux (glibc)** and **aarch64 Android/Termux** on the [Releases page](https://gitlab.com/tek.cat/ttree/-/releases), built by CI.
 
@@ -254,40 +218,32 @@ Full rationale, toolchain details, and the approaches that don't work (notably s
 
 ## Usage
 
-Run `ttree` from any terminal, inside or outside tmux, for the tiling mode, or
-`ttree browse` for the session tree. The keys below are the browser's; the
-tiling mode's are in its own section above, and `?` lists them in either.
-
-### Keybindings
-
-| Key | Action |
-|-----|--------|
-| `j` / `↓` | Move selection down |
-| `k` / `↑` | Move selection up |
-| `h` / `←` | Collapse node / jump to parent |
-| `l` / `→` | Expand node / jump to first child |
-| `Space` | Toggle expand/collapse |
-| `Enter` | Open live preview panel |
-| `a` | Attach to selected session/window/pane |
-| `n` | Create new session |
-| `c` | Create window in the selected session |
-| `%` / `"` | Split the selected pane right / below |
-| `r` | Rename the selected session, or window |
-| `x` | Kill the selected session, window or pane (asks first) |
-| `/` | Filter the tree; `Esc` clears it |
-| `Ctrl+P` | Toggle focus between tree and preview |
-| `?` | Help |
-| `q` / `Ctrl+C` | Quit |
-
-In preview mode your tmux prefix (`Ctrl+B` unless you have changed it, ttree reads the `prefix` option) is reserved: `prefix d` returns to the tree, `prefix <key>` sends the prefix and key on to tmux, and pressing the prefix twice sends one copy through, which is how you reach a tmux or a ttree nested further in.
+Run `ttree` from any terminal, inside or outside tmux. There is one mode, so
+every flag is a tiling flag: `ttree --help` lists them, and `?` inside lists
+every key. The keys themselves are in the tiling section above.
 
 ### tmux options ttree changes
 
-While it is mirroring a session, ttree sets `mouse on` and `set-clipboard on` on that session, and puts your previous values back when it stops (including if it is killed). The first makes mouse passthrough do anything at all; the second is what lets a copy made in the preview reach your system clipboard, since tmux drops a relayed OSC 52 at its default `external`.
+ttree keeps to the one session it tiles, and sets two options on it.
+`window-size manual`, so each window's size is the compositor's to decide
+rather than the smallest attached client's, and `detach-on-destroy on`, so a
+client whose session ends is never moved onto one of your own sessions. Both
+go back the way they were on exit, including from the panic hook, and every
+window is handed back to tmux with `resize-window -A` first, since setting a
+size is what made it manual in the first place.
+
+Two user options carry ttree's own bookkeeping: `@ttree_tile_workspace` marks
+a session as a workspace (left set on exit, so the workspace stays listed),
+and `@ttree_tile_key` on each window is how a saved layout finds its pane
+again after a tmux server restart renumbers the windows. Renaming a pane runs
+`rename-window`, which turns that window's `automatic-rename` off; an empty
+name turns it back on.
 
 ## Background
 
 ttree began as a Rust rewrite of an earlier personal Python/[Textual](https://textual.textualize.io) prototype for the same workflow. This repository contains the Rust tool only.
+
+Up to 0.2 it was a session browser: a tree of every session, window and pane with a live embedded preview beside it, which is what the name is about. Tiling started as a second mode and turned out to be the thing worth using, so 0.3 removed the browser. What it did with sessions is the tiling sidebar's sessions view, and the `browse-final` tag holds the last commit that had it.
 
 ## License
 

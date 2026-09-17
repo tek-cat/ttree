@@ -23,8 +23,8 @@ Tests come in three layers.
 **Pure unit tests**, `#[cfg(test)]` beside the code they cover and needing no
 tmux: the input layer (SGR mouse encoding, the forwarding gate, the OSC 52
 scanner, key encoding) in `ttree-core/src/input.rs`, the control-mode protocol
-in `ttree-core/src/control_mode.rs`, tree flattening and selection in
-`src/state.rs`, style parsing in `ttree-core/src/theme.rs`, and most of
+in `ttree-core/src/control_mode.rs`, style parsing in
+`ttree-core/src/theme.rs`, and most of
 `ttree-tile`: the container tree, layout arithmetic, hit testing, the keymap,
 persistence, IPC framing, and the input handling in `app.rs` (driven through a
 fake workspace, so clicks and keys are tested without a terminal).
@@ -34,11 +34,9 @@ against a real tmux server.
 
 **PTY tests** in `tests/pty_e2e.rs`, which run the real binary inside a
 `portable-pty` pair and read its screen back through a vt100 parser. This is
-the only way to check the compositor, the mouse, and multi-instance following;
-ttree's own preview has the same limitation. They live in the root package,
-not in `ttree-tile`, because `CARGO_BIN_EXE_ttree` only exists for the package
-that owns the binary, and they spawn `ttree` with no subcommand, which is the
-tiling mode.
+the only way to check the compositor, the mouse, and multi-instance following.
+They live in the root package, not in `ttree-tile`, because
+`CARGO_BIN_EXE_ttree` only exists for the package that owns the binary.
 
 > **Never test against the user's tmux server.** Every tmux-touching test
 > creates its own private socket (`tmux -L ttree-tile-test-…`), kills that
@@ -58,12 +56,15 @@ ttree is a Cargo workspace with three crates, all on ratatui + tokio:
   input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
   scanner, key encoding, the tmux-prefix matcher), and the DEC line-drawing
   translation every pane's output passes through (`charset.rs`).
-- **`ttree`** (`src/`): the only binary, and the tree browser with its live
-  embedded-PTY preview. `src/main.rs` parses the command line for both modes
-  and dispatches: no subcommand or `tile` runs `ttree_tile::app::run`,
-  `browse` runs the browser in the rest of that file.
+- **`ttree`** (`src/`): the only binary, and 59 lines of it: `src/main.rs`
+  parses the tiling options and calls `ttree_tile::app::run`. Up to 0.2 the
+  rest of this crate was `ttree browse`, the session tree with a live
+  embedded-PTY preview; the `browse-final` tag is the last commit with it.
 - **`ttree-tile`** (lib): an i3-style tiling manager for live tmux windows,
-  built to `docs/superpowers/specs/2026-09-12-i3-tiling-design.md`.
+  built to `docs/superpowers/specs/2026-09-12-i3-tiling-design.md`. Every
+  feature lives here; the binary crate is an entry point and its pty tests.
+- **`public/`** is a static GitLab Pages site, deployed by `.gitlab-ci.yml`
+  and unrelated to the Rust build.
 
 ### ttree-tile
 
@@ -90,7 +91,7 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   functions.
 - **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
   strips and stacks, and the shared geometry the mouse hit-tests against.
-- **`keymap.rs`** - two modes mirroring ttree's tree and preview: normal mode
+- **`keymap.rs`** - two modes: normal mode
   (the default, plain keys are commands) and interactive mode (`Enter` in,
   `prefix d` out, keys go to the pane). One command table serves both.
 - **`tmux_layout.rs`** - parses tmux's `#{window_layout}` string (`{}` side by
@@ -112,37 +113,21 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   from resizing live PTYs per frame.
 
 `ttree-tile` is a library only: `app::run` takes an already-parsed
-`app::Options` (a `clap::Args` struct, flattened into `ttree`'s top level so a
-bare `ttree` takes the tiling flags), and the engine can be driven directly by
-tests without going through a command line at all.
-
-### Data flow (the tree browser)
-
-1. **`ttree-core/src/tmux_client.rs`** - thin async wrapper around `tmux` CLI. All three queries (`list-sessions`, `list-windows`, `list-panes`) use U+001F as a field separator and return raw strings.
-2. **`src/state.rs`** - parses those strings into `AppState` (IndexMaps of `Session`, `Window`, `Pane`). Also owns focus/scroll/input state and persists a subset to `~/.config/ttree/state.toml` via serde+toml (through `ttree_core::config::config_dir`).
-3. **`src/main.rs`** - the main loop: syncs state every 200 ms, handles all keyboard/mouse events, spawns the embedded PTY (`portable-pty`) and drives the `vt100` parser for preview rendering.
-4. **`src/ui/mod.rs`** - ratatui render function. Layout: full-height sidebar (tree) + fill preview, plus a 1-row command bar at the bottom.
-5. **`src/ui/tree.rs`** - stateless `TreeWidget` that renders the session tree with three display cases: single-leaf (no hierarchy), single-window session (session header + panes), full hierarchy (session → windows → panes).
-
-### Key design decisions
-
-- **Selection is always an ID string** (`$session_id`, `@window_id`, or `%pane_id`). The nav mode (`Session`/`Window`/`Pane`) is tracked separately but the visible list (`get_dynamic_visible_items`) is the source of truth for what's selectable.
-- **Preview is a real embedded tmux client** spawned via `tmux attach-session -t <id>` inside a portable-pty pair with `TMUX`/`TMUX_PANE` unset to avoid nesting. The vt100 parser feeds `tui-term`'s `PseudoTerminal` widget for rendering. Switching sessions in preview mode uses `tmux switch-client` against the embedded client's TTY.
-- **Input modes** (`TuiNormal`, `Renaming`, `NewSession`) are an enum in `state.rs`; the main loop checks the active mode before dispatching key events.
-- **Mouse**: separator drag has highest priority, then sidebar clicks (work in both Tree and Preview panel focus), then passthrough to the embedded PTY for events in the preview area.
-- **`public/`** is a static GitLab Pages site. It's deployed by `.gitlab-ci.yml` and is not related to the Rust build.
+`app::Options` (a `clap::Args` struct, flattened into `ttree`'s only command,
+so every flag `ttree` takes is a tiling flag), and the engine can be driven
+directly by tests without going through a command line at all.
 
 ### Key design decisions (ttree-tile)
 
-- **One binary, two modes, tiling by default.** Tiling is what a bare `ttree`
-  runs, so its flags sit at `ttree`'s top level as well as under `ttree tile`;
-  the browser is `ttree browse` and takes none of them, which clap enforces
-  with `args_conflicts_with_subcommands` rather than ignoring a flag that
-  cannot mean anything there. One binary means one `cargo install`, and the
-  tiling mode now ships in the release builds, which only ever packaged
-  `ttree`. The two modes share nothing but `ttree-core` and the process:
-  each sets up its own terminal and its own panic hook, so only the mode that
-  ran has anything to restore.
+- **One binary, one mode.** Tiling is what `ttree` does, so there is nothing
+  to dispatch on: `Options` is flattened straight into the top-level command
+  and `main` is a parse and a call. `ttree browse` and `ttree tile` are
+  refused by clap rather than quietly tiling as though the word had not been
+  typed. Up to 0.2 `browse` was the session tree with its own terminal setup,
+  its own panic hook and its own state file, sharing nothing with tiling but
+  `ttree-core` and the process; 0.3 removed it, everything it did with
+  sessions being the sidebar's sessions view, and previewing a session you
+  have not imported the one thing that went with it.
 - **One authority.** Only the first instance for a session holds a tmux control
   connection, so only one process ever calls `resize-window` or `send-keys`. A
   tmux window has exactly one size at a time, so two instances computing layouts
@@ -233,7 +218,7 @@ tests without going through a command line at all.
   `Engine::shutdown`, terminal restore, then exit 143/129/130. A draw that
   fails because the terminal is gone also breaks to that path rather than
   returning past it. At startup both roles turn focus reporting off and clear
-  the alternate screen before the first frame, as ttree does.
+  the alternate screen before the first frame.
 - **Restore order matters.** `resize-window` sets `window-size manual` as a
   side effect, so the exit path runs `resize-window -A` on every window before
   restoring the session's options, never after.
@@ -362,7 +347,7 @@ tests without going through a command line at all.
   followers inside the tree snapshot. `a`/`d` are normal-mode only: inside a
   pane those keys, and Alt+d, are the program's.
 - **One filter rule for every sidebar view.** `/` narrows the rows with
-  `fuzzy-matcher`, as ttree's filter does, and a matching row keeps every row
+  `fuzzy-matcher`, and a matching row keeps every row
   above it with a smaller depth, which is its containers or its session in any
   view. Rows are filtered inside `sidebar_rows`, so drawing, clicks, the cursor
   and scrolling agree. Each edit moves the selection to the first row that
@@ -371,8 +356,8 @@ tests without going through a command line at all.
   While typing, letters are the query; `Enter` stops typing and then does what
   `Enter` does in that view, and `Esc` clears the filter before it means
   anything else. The filter is not persisted, and a view change drops it.
-  The wheel over the sidebar moves its selection in every view, as ttree's
-  does; in the workspace view the highlight is `Tree::focused`, so a notch
+  The wheel over the sidebar moves its selection in every view; in the
+  workspace view the highlight is `Tree::focused`, so a notch
   asks for `FocusNode` on the next row, and nothing at either end.
 - **The sidebar's state lives in `sidebar::Prefs`.** Shown, width, view,
   folded sessions (`collapsed`, a `BTreeSet` of session ids so an unchanged
@@ -396,7 +381,7 @@ tests without going through a command line at all.
 - **Attaching hands the terminal over and takes it back.** `A` only records
   the session in `UiState::attach`; the loop, which owns the terminal, does the
   rest. Inside tmux on the same server (`own_pane` is set) it runs
-  `switch-client`, as ttree does, and touches nothing. Otherwise `hand_over`
+  `switch-client` and touches nothing. Otherwise `hand_over`
   pauses input, restores the terminal, runs `tmux attach-session` with `TMUX`
   unset, then re-enters the terminal (which erases it), resets both of ratatui's
   buffers so the next frame is drawn whole, and resumes input, whether tmux
@@ -453,7 +438,7 @@ tests without going through a command line at all.
   are ignored outright, so an ncurses program, `dialog` or anything else
   drawing with DEC Special Graphics painted `lqqk` / `mqqj` / `x` as those
   letters, spilling over the frame around it. `ttree_core::charset` sits in
-  front of every pane's bytes (and of the browser's embedded client) and turns
+  front of every pane's bytes and turns
   the designated set's graphic bytes into the Unicode the parser can hold. It
   tracks the escape-sequence state to do it, because `m` and `q` are also CSI
   final bytes (`\e[0m` is a reset, not `\e[0└`) and an OSC title can hold any
@@ -477,8 +462,8 @@ tests without going through a command line at all.
   believed only when the server's own `#{socket_path}` matches `$TMUX`, since
   pane ids repeat across servers), the sessions view and `Action::Import`
   refuse the window holding ttree-tile's own pane, with a short note:
-  importing it would tile ttree-tile into itself, as ttree refuses to mirror
-  the session it runs in. A follower checks its own window before asking,
+  importing it would tile ttree-tile into itself. A follower checks its own
+  window before asking,
   because the authority only knows its own pane.
 - **A new screen is seeded from tmux, once.** `Engine::open_screen` is the one
   place a pane's vt100 screen is created (adopt, import, unpack, split,
@@ -500,8 +485,8 @@ tests without going through a command line at all.
   bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
   `\e[200~` ... `\e[201~`, with any markers already in the text removed so a
   paste cannot close the bracket and inject keys; nvim autoindented every
-  pasted line without them. Other panes get `\r\n` and `\r` as `\n`, as ttree
-  sends them, because Claude Code submits on `\r`.
+  pasted line without them. Other panes get `\r\n` and `\r` as `\n`, because
+  Claude Code submits on `\r`.
 - **Synchronized updates are honored.** vt100 ignores `?2026h`/`?2026l`, and
   tmux passes them through `%output` untouched, so `terms.rs` holds a pane's
   bytes between the markers and parses them together (drawn anyway after
