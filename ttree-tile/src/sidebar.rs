@@ -184,7 +184,7 @@ fn push_node(tree: &Tree, id: NodeId, depth: u16, rows: &mut Vec<Row>) {
     let Some(c) = tree.container(id) else { return };
     rows.push(Row {
         depth,
-        label: format!("{} ({})", c.layout.label(), c.children.len()),
+        label: c.label(),
         kind: RowKind::Container(id),
         expanded: true,
         dim: false,

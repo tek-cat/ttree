@@ -197,6 +197,16 @@ tests without going through a command line at all.
   into its own window (pane ids, processes and scrollback survive), list the
   windows to learn where each pane went, and graft the parsed layout into the
   leaf's slot with tmux's proportions as weights.
+- **A container's name is ttree-tile's own.** `,` on a selected container
+  (`a` climbs to one) sets `Container::name`, which `Container::label` puts
+  where `splitv (2)` was, in the frame titles, the tab strip, the stack titles
+  and the sidebar, with the child count still after it because that is what
+  says how much a group is hiding. Nothing in tmux holds it, so it lives in
+  the tree, travels to followers inside the tree snapshot and is saved in the
+  layout file and in snapshots (`#[serde(default)]`, so older files load). An
+  empty name clears it. `Tree::set_name` answers whether the node was a
+  container at all, which is how the engine's one `Action::Rename` arm tells
+  the two kinds of rename apart.
 - **A pane's name is its tmux window's name.** Renaming (`,`) runs
   `rename-window -- <name>`, which also turns `automatic-rename` off for that
   window, and the `%window-renamed` notification keeps the leaf title in step.
@@ -261,6 +271,68 @@ tests without going through a command line at all.
   terminal ttree-tile runs in and a collector in tests. The next click or key
   clears it. A frame drag and `Alt`+drag still re-parent, and a follower
   selects and copies from its own copy of the screen.
+- **A nested group's header goes under the row that names it.**
+  `Tree::header_rows` builds a group's chrome as a list of bands (a tabbed
+  container's strip is one band, a stacked container's titles are one each),
+  folding a nested group's rows in under its own row and indenting them by
+  depth. Before that, a group's rows started at the top of its own rect, so a
+  tabbed pair that was the second of three stacked panes drew its strip below
+  the third one's title, a gap away from its name. Only the child a group is
+  showing is opened out, in a stack as in a strip: the chrome on screen is the
+  chrome of what is on screen, and rows for a branch nobody can see would be a
+  list of somewhere else. The cost is that a stack holding groups changes
+  header height as the selection moves along it, which resizes the pane below.
+  `header_hoisted` says whose rows they are: a group whose
+  rows were folded into the list above draws none of its own, so
+  `Tree::header_height` gives it zero and its whole rect is content. The
+  layout, the renderer and the hit test all read that one list, so a click
+  lands on the row it looks like.
+- **tmux's command prompt is ttree-tile's own.** A control client is sent the
+  programs' bytes and never tmux's drawing, so tmux's `:` prompt can no more
+  appear here than copy mode can. `:` (and `prefix :`, which is how tmux
+  reaches it) asks for one command and runs it over the control connection:
+  its first line of output is the note in the bar, an error is the note
+  instead, and the window list is marked stale afterwards because a command
+  can add or kill windows, so one that does is adopted rather than staying
+  invisible. A command holding a line break is refused whole rather than
+  running its first half, since control mode would take the rest as a second
+  command.
+- **One marker for every header row.** A tab reads like a stack row: `▾`
+  is the child on screen, `▸` is one that is not, in the strip as in the
+  list. The styles say it too, but a theme with little contrast, or a
+  screenshot of one, leaves only the arrow.
+- **The header marks, it does not fill.** Nothing in a header carries a
+  background of its own: the block is one flat `bar_bg`, the row on screen is
+  bold (in the active color when the keys are going there) with a `▌` at its
+  edge, and everything else is the theme's own foreground made faint. Filled
+  rows made three nested levels read as three equally loud bands, with the
+  innermost the hardest to find, which is backwards. Faint rather than a grey
+  of ttree-tile's own, because these colors are the user's tmux status colors
+  and a fixed grey fights half of them. Structure (the guides, the rule, the
+  `·` between two tabs) is drawn in that same faint tone, so names are the
+  only thing at full strength.
+- **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
+  width of its own name (its marker, a space, the name) with three columns of
+  separator between, rather than an equal share of the strip. Equal shares put
+  a lake of columns between a tab and its name and threw the rows nested under
+  a tab half a screen from it. When they do not all fit, the strip scrolls by
+  exactly enough to keep the open tab whole, so the one in use is never the
+  one cut off, and a tab scrolled off keeps no columns rather than a sliver.
+  The separator belongs to neither tab, which is why a click on it picks
+  nothing.
+- **A nested row hangs off a guide.** `└─` or `├─` is drawn in the two columns
+  in front of a nested row (`tree::HEADER_INDENT`), so the nesting is drawn
+  rather than counted out in blank columns. `Guide` is decided where the rows
+  are built, since that is the only place that knows whether a row is the last
+  of its level.
+- **The header closes with a rule.** `Band::Rule` is the last row of a
+  non-hoisted group's header, a faint `─` across its width, so the chrome
+  reads as one block against the pane under it now that no row is filled.
+  It is a row like any other, so `header_row_count` counts it (see
+  `header_rows_with_rule`): what the layout reserves and what the renderer
+  draws are two walks over one shape, and a test holds them equal, because
+  when they last drifted the reserved rows nobody drew showed up as a blank
+  band that no drawing test could see.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

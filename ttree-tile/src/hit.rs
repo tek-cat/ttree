@@ -11,7 +11,7 @@
 use ratatui::layout::Rect;
 use slotmap::SecondaryMap;
 
-use crate::tree::{content_rect, split_sizes, Axis, Layout, NodeId, Tree};
+use crate::tree::{content_rect, Axis, Band, Layout, NodeId, Tree};
 
 /// What a click landed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,39 +111,9 @@ fn contains(rect: Rect, x: u16, y: u16) -> bool {
 /// The header rows a container reserves at the top of its rect: one row of tabs
 /// for `Tabbed`, one row per child for `Stacked`, nothing for a split.
 pub fn header_height(tree: &Tree, id: NodeId, rect: Rect) -> u16 {
-    match tree.container(id).map(|c| (c.layout, c.children.len())) {
-        Some((Layout::Tabbed, _)) => {
-            if rect.height > 1 {
-                1
-            } else {
-                0
-            }
-        }
-        Some((Layout::Stacked, n)) => (n as u16).min(rect.height.saturating_sub(1)),
-        _ => 0,
-    }
+    tree.header_height(id, rect)
 }
 
-/// Where each tab label sits in a tabbed container's header row.
-///
-/// Equal shares of the width, computed with the same exact-division routine the
-/// layout itself uses, so labels never overlap or leave a gap.
-pub fn tab_spans(count: usize, rect: Rect) -> Vec<Rect> {
-    if count == 0 || rect.width == 0 {
-        return Vec::new();
-    }
-    let weights = vec![1.0 / count as f32; count];
-    let widths = split_sizes(&weights, rect.width);
-    let mut out = Vec::with_capacity(count);
-    let mut x = rect.x;
-    for w in widths {
-        out.push(Rect::new(x, rect.y, w, 1));
-        x = x.saturating_add(w);
-    }
-    out
-}
-
-/// Rows of a stacked container's title list.
 pub fn stack_rows(count: usize, rect: Rect) -> Vec<Rect> {
     let rows = header_height_for(count, rect);
     (0..rows.min(count as u16)).map(|i| Rect::new(rect.x, rect.y + i, rect.width, 1)).collect()
@@ -217,28 +187,35 @@ fn node_at(tree: &Tree, rects: &SecondaryMap<NodeId, Rect>, id: NodeId, x: u16, 
     }
     let Some(container) = tree.container(id) else { return Hit::None };
 
-    // A click in the header selects a tab or a stacked title.
-    match container.layout {
-        Layout::Tabbed => {
-            let header = Rect::new(rect.x, rect.y, rect.width, header_height(tree, id, rect));
-            if contains(header, x, y) {
-                for (index, span) in tab_spans(container.children.len(), header).iter().enumerate()
-                {
-                    if contains(*span, x, y) {
-                        return Hit::Tab { container: id, index };
+    // A click in the header picks a tab or a title, in whichever group owns
+    // that row: the rows of a nested group are drawn in this one's header,
+    // under the row that names them.
+    if container.layout.is_group() && !tree.header_hoisted(id) {
+        let height = tree.header_height(id, rect);
+        let header = Rect::new(rect.x, rect.y, rect.width, height);
+        if contains(header, x, y) {
+            for line in tree.header_lines(id, rect).into_iter().take(usize::from(height)) {
+                if !contains(line.rect, x, y) {
+                    continue;
+                }
+                return match line.band {
+                    Band::Title { group, index } => Hit::Tab { container: group, index },
+                    Band::Tabs { group } => {
+                        for (index, span) in tree.tab_spans(group, line.rect).iter().enumerate() {
+                            if contains(*span, x, y) {
+                                return Hit::Tab { container: group, index };
+                            }
+                        }
+                        Hit::None
                     }
-                }
-                return Hit::None;
+                    // The rule is a line, not something to pick.
+                    Band::Rule => Hit::None,
+                };
             }
+            // Inside the header, but on a column no row reaches: the indent
+            // in front of a nested row belongs to nothing that can be picked.
+            return Hit::None;
         }
-        Layout::Stacked => {
-            for (index, row) in stack_rows(container.children.len(), rect).iter().enumerate() {
-                if contains(*row, x, y) {
-                    return Hit::Tab { container: id, index };
-                }
-            }
-        }
-        _ => {}
     }
 
     for child in &container.children {
@@ -415,10 +392,15 @@ mod tests {
         let _c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
         t.retype(a, Layout::Tabbed);
         let rects = t.layout(Rect::new(0, 0, 90, 30));
-        // Three tabs across 90 columns: 0..30, 30..60, 60..90, all on row 0.
-        assert_eq!(hit_test(&t, &rects, 5, 0), Hit::Tab { container: t.root, index: 0 });
-        assert_eq!(hit_test(&t, &rects, 45, 0), Hit::Tab { container: t.root, index: 1 });
-        assert_eq!(hit_test(&t, &rects, 89, 0), Hit::Tab { container: t.root, index: 2 });
+        // Packed from the left, each as wide as its own name: `▸ a` is three
+        // columns, then three for the dot between, so 0..3, 6..9, 12..15.
+        assert_eq!(hit_test(&t, &rects, 1, 0), Hit::Tab { container: t.root, index: 0 });
+        assert_eq!(hit_test(&t, &rects, 7, 0), Hit::Tab { container: t.root, index: 1 });
+        assert_eq!(hit_test(&t, &rects, 13, 0), Hit::Tab { container: t.root, index: 2 });
+        // The dot between two tabs belongs to neither, and so does the empty
+        // run after the last one.
+        assert_eq!(hit_test(&t, &rects, 4, 0), Hit::None);
+        assert_eq!(hit_test(&t, &rects, 60, 0), Hit::None);
         // Below the strip is the visible tab's content.
         assert!(matches!(hit_test(&t, &rects, 45, 10), Hit::Leaf { .. }));
     }
@@ -457,21 +439,33 @@ mod tests {
     }
 
     #[test]
-    fn tab_spans_tile_the_header_exactly() {
-        for width in [1u16, 7, 20, 80, 91] {
-            for n in 1..6usize {
-                let spans = tab_spans(n, Rect::new(0, 0, width, 1));
-                assert_eq!(spans.len(), n);
-                let covered: u16 = spans.iter().map(|s| s.width).sum();
-                assert_eq!(covered, width, "n={n} width={width}");
-                // No overlaps: each starts where the last ended.
-                let mut x = 0;
-                for s in &spans {
-                    assert_eq!(s.x, x);
-                    x += s.width;
-                }
-            }
+    fn tab_spans_pack_from_the_left_and_keep_the_open_one_whole() {
+        let (mut t, a) = Tree::with_leaf(leaf("alpha"));
+        let b = t.split(a, Layout::SplitH, leaf("beta")).unwrap();
+        let c = t.split(b, Layout::SplitH, leaf("gamma")).unwrap();
+        t.retype(a, Layout::Tabbed);
+        let root = t.root;
+
+        // Room for all three: each is its name plus its marker and a space,
+        // with three columns of separator between them.
+        let line = Rect::new(0, 0, 80, 1);
+        let spans = t.tab_spans(root, line);
+        assert_eq!(spans.iter().map(|s| s.width).collect::<Vec<_>>(), vec![7, 6, 7]);
+        assert_eq!(spans.iter().map(|s| s.x).collect::<Vec<_>>(), vec![0, 10, 19]);
+        // In order, no overlaps, nothing past the end.
+        for pair in spans.windows(2) {
+            assert!(pair[0].right() <= pair[1].x, "{spans:?}");
         }
+        assert!(spans.iter().all(|s| s.right() <= line.right()), "{spans:?}");
+
+        // Too narrow for all of them: the strip scrolls just far enough that
+        // the open one is whole, rather than cutting off the one in use.
+        t.focus(c);
+        let narrow = Rect::new(0, 0, 12, 1);
+        let spans = t.tab_spans(root, narrow);
+        assert_eq!(spans[2].width, 7, "the open tab is never the one cut: {spans:?}");
+        assert!(spans[2].right() <= narrow.right(), "{spans:?}");
+        assert_eq!(spans[0].width, 0, "the one scrolled off keeps no columns");
     }
 
     #[test]

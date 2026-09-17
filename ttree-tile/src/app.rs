@@ -581,6 +581,8 @@ impl Workspace for ClientWs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PromptFor {
     Import,
+    /// A tmux command to run on this server.
+    Command,
     Rename(NodeId),
     Snapshot,
     /// A name for a new tmux session, from the sessions view.
@@ -957,6 +959,10 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     PromptFor::Rename(node) => ws.request(Action::Rename { node, name: value }),
                     // An empty name saves under the session's name.
                     PromptFor::Snapshot => ws.request(Action::SaveSnapshot(value)),
+                    PromptFor::Command if !value.is_empty() => {
+                        ws.request(Action::RunCommand(value));
+                    }
+                    PromptFor::Command => {}
                     // Unlike a pane, a session or window from this view has no
                     // automatic name to hand back to, so empty means never mind.
                     PromptFor::NewSession if !value.is_empty() => {
@@ -1130,7 +1136,7 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 }
                 // Everything inside goes too, so the question says how much.
                 (None, Some(c)) => {
-                    let label = c.layout.label();
+                    let label = c.called();
                     match tree.subtree(id).into_iter().filter(|n| tree.is_leaf(*n)).count() {
                         0 => return,
                         1 => format!("Close {label} and its 1 pane? What runs in it stops."),
@@ -1196,12 +1202,24 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
             })
         }
         Command::PromptRename => {
-            let Some(node) = ws.tree().focused_leaf() else { return };
-            // A name belongs to a pane's tmux window, and a container has none.
-            if container_selected(ws.tree()) {
-                ws.note(", renames a pane; d goes back down to one".into());
+            // A selected container is named in ttree-tile itself: it has no
+            // tmux window to carry a name, and `splitv (2)` says what it is
+            // rather than what it is for.
+            if let Some(container) = ws.tree().container(ws.tree().focused) {
+                let node = ws.tree().focused;
+                let default =
+                    format!("{} ({})", container.layout.label(), container.children.len());
+                ui.prompt_for = PromptFor::Rename(node);
+                ui.prompt = Some(Prompt {
+                    title: "Name this container".into(),
+                    input: container.name.clone(),
+                    hint: format!(
+                        "shown in its tab, its title and the sidebar; empty leaves it {default}"
+                    ),
+                });
                 return;
             }
+            let Some(node) = ws.tree().focused_leaf() else { return };
             // Starts from the current name, so a small fix is a small edit.
             let current = ws.tree().leaf(node).map(|l| l.title.clone()).unwrap_or_default();
             ui.prompt_for = PromptFor::Rename(node);
@@ -1209,6 +1227,14 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                 title: "Rename pane".into(),
                 input: current,
                 hint: "names its tmux window; leave empty for automatic naming".into(),
+            })
+        }
+        Command::PromptCommand => {
+            ui.prompt_for = PromptFor::Command;
+            ui.prompt = Some(Prompt {
+                title: "tmux command".into(),
+                input: String::new(),
+                hint: "run on this server, as tmux's own : prompt does".into(),
             })
         }
         Command::ToggleSidebar => ui.sidebar.visible = !ui.sidebar.visible,
@@ -3354,8 +3380,9 @@ mod tests {
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
-        // The second tab's label is in the right half of the strip.
-        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 70, 0));
+        // Tabs are packed from the left: `▸ left` is columns 0..6, then the
+        // dot, then `▸ right` from 9.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 10, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
     }
 
@@ -3366,11 +3393,12 @@ mod tests {
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
-        let (hidden, column) = if is_shown(&ui.rects, a) { (b, 70) } else { (a, 10) };
+        // `▸ left` is columns 0..6 and `▸ right` 9..16, packed from the left.
+        let (hidden, column) = if is_shown(&ui.rects, a) { (b, 10) } else { (a, 1) };
         let visible = if hidden == a { b } else { a };
 
         // The title already showing: nothing to animate.
-        let other_column = if column == 70 { 10 } else { 70 };
+        let other_column = if column == 10 { 1 } else { 10 };
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), other_column, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(visible)]);
         assert!(ui.switching.is_none());
@@ -4661,22 +4689,75 @@ mod tests {
         assert_eq!(ws.tree.focused, a);
 
         let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
-        // The strip's first tab is `right`, in the right half of the screen.
-        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 60, 0));
+        // The group is the right half and its first tab `right` runs from
+        // that half's own edge, columns 50..57, clear of the split's border
+        // grab zone at the edge itself.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 53, 0));
         settle(&mut ws, &mut ui);
         assert_eq!(ws.tree.focused, b);
         assert_ne!(ws.tree.focused, group);
     }
 
     #[test]
-    fn rename_and_unpack_explain_themselves_on_a_selected_group() {
+    fn unpack_explains_itself_on_a_selected_group() {
         let (mut ws, mut ui, _a, _b, _c, _group) = group_selected();
-        press(&mut ws, &mut ui, KeyCode::Char(','));
-        assert!(ui.prompt.is_none(), "a container has no tmux window to name");
         press(&mut ws, &mut ui, KeyCode::Char('u'));
         assert!(ws.asked.is_empty(), "{:?}", ws.asked);
-        assert_eq!(ws.notes.len(), 2, "{:?}", ws.notes);
+        assert_eq!(ws.notes.len(), 1, "{:?}", ws.notes);
         assert!(ws.notes.iter().all(|n| n.contains("d goes back down")), "{:?}", ws.notes);
+    }
+
+    #[test]
+    fn the_command_prompt_runs_one_tmux_command() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        press(&mut ws, &mut ui, KeyCode::Char(':'));
+        let prompt = ui.prompt.as_ref().expect("a command prompt");
+        assert_eq!(prompt.input, "", "it starts empty, as tmux's does");
+        for c in "new-window".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+        }
+        assert!(ws.asked.is_empty(), "nothing runs until it is confirmed");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::RunCommand("new-window".into())]);
+        assert!(ui.prompt.is_none());
+
+        // Confirmed empty, or abandoned, runs nothing.
+        ws.asked.clear();
+        press(&mut ws, &mut ui, KeyCode::Char(':'));
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        press(&mut ws, &mut ui, KeyCode::Char(':'));
+        press(&mut ws, &mut ui, KeyCode::Esc);
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+        assert!(ui.prompt.is_none());
+    }
+
+    #[test]
+    fn comma_names_a_selected_container_from_the_name_it_has() {
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        let prompt = ui.prompt.as_ref().expect("a prompt for the container");
+        assert_eq!(prompt.input, "", "it has no name of its own yet");
+        // The hint says what leaving it empty goes back to.
+        assert!(prompt.hint.contains("tabbed (2)"), "{}", prompt.hint);
+        for c in "agents".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(c));
+        }
+        assert!(ws.asked.is_empty(), "nothing happens until it is confirmed");
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Rename { node: group, name: "agents".into() }]);
+        assert!(ui.prompt.is_none());
+
+        // Named, it opens on that name, so a small fix is a small edit, and
+        // emptying it is how the layout's own label comes back.
+        ws.asked.clear();
+        ws.tree.set_name(group, "agents");
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        assert_eq!(ui.prompt.as_ref().expect("a prompt").input, "agents");
+        for _ in 0.."agents".len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        assert_eq!(ws.asked, vec![Action::Rename { node: group, name: String::new() }]);
     }
 
     #[test]

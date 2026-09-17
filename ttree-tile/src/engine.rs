@@ -87,6 +87,9 @@ pub enum Action {
     DeleteSnapshot(String),
     /// Create a detached tmux session with this name, from the sessions view.
     NewSession(String),
+    /// Run one tmux command on this server, as tmux's own `:` prompt does.
+    /// What it printed, or the error it answered with, goes in the bar.
+    RunCommand(String),
     /// Rename a tmux session or window, by id, from the sessions view.
     RenameTarget {
         id: String,
@@ -837,7 +840,51 @@ impl Engine {
                 self.tree.split(self.tree.focused, Layout::SplitH, leaf);
                 self.layout_unsaved = Some(Instant::now());
             }
+            Action::RunCommand(command) => {
+                let command = command.trim().to_string();
+                if command.is_empty() {
+                    return Ok(());
+                }
+                // tmux's own prompt runs one command; control mode would read
+                // a second line as a second command, which `check_command`
+                // refuses rather than running half of what was typed.
+                let replied = {
+                    let ctl = self
+                        .ctl
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("not connected to tmux"))?;
+                    ctl.command(command.clone()).await
+                };
+                match replied {
+                    // The bar is one row, so what it printed is its first
+                    // line; a command that printed nothing says it ran.
+                    Ok(reply) => {
+                        let first = reply.first_line();
+                        let note = match (reply.error, first.is_empty()) {
+                            (true, true) => format!("{command}: failed"),
+                            (true, false) => first,
+                            (false, true) => format!("ran {command}"),
+                            (false, false) => first,
+                        };
+                        self.note(note);
+                    }
+                    Err(e) => self.note(format!("{e}")),
+                }
+                // It may have added, killed or moved windows, so what is on
+                // screen is no longer known to match the session.
+                self.windows_stale = true;
+            }
             Action::Rename { node, name } => {
+                // A container's name is ttree-tile's own: nothing in tmux
+                // holds it, so it lives in the tree and is saved with the
+                // layout, and an empty one goes back to `splitv (2)`.
+                if self.tree.set_name(node, &name) {
+                    if name.trim().is_empty() {
+                        self.note("the container is named after its layout again".into());
+                    }
+                    self.layout_unsaved = Some(Instant::now());
+                    return Ok(());
+                }
                 let Some(window) =
                     self.tree.leaf(node).map(|l| l.window.clone()).filter(|w| !w.is_empty())
                 else {
@@ -1645,6 +1692,7 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         | Action::RestoreSnapshot(_)
         | Action::DeleteSnapshot(_)
         | Action::NewSession(_)
+        | Action::RunCommand(_)
         | Action::RenameTarget { .. }
         | Action::KillTarget(_)
         | Action::Rename { .. }

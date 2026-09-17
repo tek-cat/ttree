@@ -66,6 +66,8 @@ pub enum Command {
     PromptImport,
     /// Ask for a new name for the focused pane's tmux window.
     PromptRename,
+    /// tmux's command prompt, run by ttree-tile itself.
+    PromptCommand,
     /// Ask for a name and save a snapshot under it.
     PromptSnapshot,
     /// Show the saved snapshots in the sidebar to pick one to restore.
@@ -194,6 +196,9 @@ fn command_for(key: &KeyEvent) -> Command {
         KeyCode::Char('m') => Command::PromptSend,
         // tmux's own rename-window binding.
         KeyCode::Char(',') => Command::PromptRename,
+        // And tmux's own command prompt, which a control client never sees
+        // tmux draw, so ttree-tile asks for the command itself.
+        KeyCode::Char(':') => Command::PromptCommand,
         KeyCode::Char('t') => Command::ToggleSidebar,
         KeyCode::Char('<') => Command::NarrowSidebar,
         KeyCode::Char('>') => Command::WidenSidebar,
@@ -304,7 +309,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("W", "workspaces: the tmux sessions ttree-tile tiles, to switch or make one"),
     ("1-9", "switch to that workspace, in the order W lists them"),
     ("m", "send the pane, or every pane in the selection, to another workspace"),
-    (",", "rename the pane (its tmux window; empty restores automatic naming)"),
+    (",", "name the pane (its tmux window) or the selected container; empty clears it"),
+    (":", "run one tmux command on this server, as tmux's own prompt does"),
     ("t / Tab", "show or hide the sidebar / swap its view"),
     ("/", "filter the sidebar as you type; Enter acts on the match, Esc clears"),
     ("< / >", "narrow / widen the sidebar"),
@@ -376,6 +382,10 @@ mod tests {
         assert_eq!(resolve(Mode::Normal, &plain(',')), Command::PromptRename);
         // And from inside a pane, through the prefix, as in tmux.
         assert_eq!(resolve(Mode::Prefix, &plain(',')), Command::PromptRename);
+        // tmux's command prompt, reachable the way tmux reaches it.
+        assert_eq!(resolve(Mode::Normal, &plain(':')), Command::PromptCommand);
+        assert_eq!(resolve(Mode::Prefix, &plain(':')), Command::PromptCommand);
+        assert_eq!(resolve(Mode::Interactive, &plain(':')), Command::Forward);
         assert_eq!(resolve(Mode::Normal, &plain('u')), Command::Do(Action::Unpack));
         assert_eq!(resolve(Mode::Normal, &plain('t')), Command::ToggleSidebar);
         assert_eq!(resolve(Mode::Normal, &plain('<')), Command::NarrowSidebar);

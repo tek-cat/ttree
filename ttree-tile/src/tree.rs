@@ -115,9 +115,59 @@ impl Direction {
     }
 }
 
+/// One row of chrome at the top of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    /// A tabbed container's strip: all of `group`'s children share the row.
+    Tabs { group: NodeId },
+    /// One child of a stacked container, on a row of its own.
+    Title { group: NodeId, index: usize },
+    /// The line closing the header off from the pane under it.
+    Rule,
+}
+
+/// What to draw in the two columns in front of a nested row, so the nesting
+/// is shown rather than counted out in spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guide {
+    /// A row of the outermost group: nothing in front of it.
+    None,
+    /// A nested row with more of its own level below it.
+    Branch,
+    /// The last row of its level.
+    Last,
+}
+
+/// A header row and the strip of screen it is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderLine {
+    pub band: Band,
+    pub guide: Guide,
+    /// The whole header's width at the top, and the tab that owns it once the
+    /// nesting goes deeper: a group's rows belong under the row that names
+    /// it, not across a width it does not own.
+    pub rect: Rect,
+}
+
+/// How far a nested group's rows sit inside the row that names them.
+pub const HEADER_INDENT: u16 = 2;
+
+/// The `\u{b7}` between two tabs, with a space on each side.
+pub const TAB_SEPARATOR: u16 = 3;
+
+/// A tab is its marker, a space and its name.
+fn tab_width(label: &str) -> u16 {
+    u16::try_from(label.chars().count().saturating_add(2)).unwrap_or(u16::MAX)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Container {
     pub layout: Layout,
+    /// What the user called this container, empty until they do. A pane's
+    /// name is its tmux window's, but a container has no window of its own,
+    /// so this is ttree-tile's alone and is saved with the layout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub parent: Option<NodeId>,
     /// Display order. A `Vec` rather than a linked list: every layout pass
     /// walks all of them anyway, which is the tradeoff sway made too.
@@ -229,18 +279,42 @@ pub struct Tree {
     dirty: Vec<NodeId>,
 }
 
-impl Tree {
-    /// An empty workspace: a root container with no children.
-    pub fn new(layout: Layout) -> Self {
-        let mut nodes = SlotMap::with_key();
-        let root = nodes.insert(Node::Container(Container {
+impl Container {
+    fn new(layout: Layout) -> Self {
+        Container {
             layout,
+            name: String::new(),
             parent: None,
             children: Vec::new(),
             weights: Vec::new(),
             focus_order: Vec::new(),
             rect: Rect::default(),
-        }));
+        }
+    }
+
+    /// What this container is called on its own: the user's name for it, or
+    /// what it does with its children.
+    pub fn called(&self) -> &str {
+        if self.name.is_empty() {
+            self.layout.label()
+        } else {
+            &self.name
+        }
+    }
+
+    /// How it is labelled on screen and in the sidebar, which is its name and
+    /// how many children it holds. The count stays either way: it is what
+    /// says how much is folded into a tab strip or hidden in a stack.
+    pub fn label(&self) -> String {
+        format!("{} ({})", self.called(), self.children.len())
+    }
+}
+
+impl Tree {
+    /// An empty workspace: a root container with no children.
+    pub fn new(layout: Layout) -> Self {
+        let mut nodes = SlotMap::with_key();
+        let root = nodes.insert(Node::Container(Container::new(layout)));
         Tree { nodes, root, focused: root, dirty: vec![root] }
     }
 
@@ -270,6 +344,16 @@ impl Tree {
             Some(Node::Container(c)) => Some(c),
             _ => None,
         }
+    }
+
+    /// Name a container, or clear its name with an empty one. Returns whether
+    /// `id` was a container at all: a leaf is named by renaming its tmux
+    /// window, which is the engine's to do.
+    pub fn set_name(&mut self, id: NodeId, name: &str) -> bool {
+        let Some(container) = self.container_mut(id) else { return false };
+        container.name = name.trim().to_string();
+        self.mark_dirty(id);
+        true
     }
 
     pub fn leaf(&self, id: NodeId) -> Option<&Leaf> {
@@ -389,6 +473,223 @@ impl Tree {
         self.container(parent)?.children.iter().position(|c| *c == child)
     }
 
+    /// A short name for a node: a leaf's title, or what a container holds.
+    /// Here rather than in the renderer because the header's own geometry
+    /// depends on how wide these are.
+    pub fn node_label(&self, id: NodeId) -> String {
+        if let Some(leaf) = self.leaf(id) {
+            if !leaf.title.is_empty() {
+                return leaf.title.clone();
+            }
+            if !leaf.window.is_empty() {
+                return leaf.window.clone();
+            }
+            return "pane".to_string();
+        }
+        match self.container(id) {
+            Some(c) => c.label(),
+            None => String::new(),
+        }
+    }
+
+    /// Where each tab sits in a strip drawn in `line`.
+    ///
+    /// Packed from the left, each as wide as its own name, rather than equal
+    /// shares of the width: a stretched strip leaves a lake of empty columns
+    /// between a tab and its name, and puts the rows nested under a tab half a
+    /// screen away from it. When they do not all fit, the strip is scrolled
+    /// just far enough to keep the open tab whole, so the one that matters is
+    /// never the one that is cut off.
+    pub fn tab_spans(&self, group: NodeId, line: Rect) -> Vec<Rect> {
+        let Some(c) = self.container(group) else { return Vec::new() };
+        let widths: Vec<u16> =
+            c.children.iter().map(|child| tab_width(&self.node_label(*child))).collect();
+        let mut starts = Vec::with_capacity(widths.len());
+        let mut at = 0u16;
+        for width in &widths {
+            starts.push(at);
+            at = at.saturating_add(*width).saturating_add(TAB_SEPARATOR);
+        }
+        let total = at.saturating_sub(TAB_SEPARATOR);
+        let open = self
+            .visible_child(group)
+            .and_then(|v| c.children.iter().position(|child| *child == v))
+            .unwrap_or(0);
+        let offset = if total <= line.width {
+            0
+        } else {
+            let want = starts
+                .get(open)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(widths.get(open).copied().unwrap_or(0));
+            want.saturating_sub(line.width)
+        };
+        starts
+            .iter()
+            .zip(&widths)
+            .map(|(start, width)| {
+                // Clipped at both ends: a tab scrolled off the left keeps no
+                // columns of its own, and one running off the right keeps
+                // whatever fits, so its name is truncated rather than lost.
+                let start = i32::from(*start) - i32::from(offset);
+                let first = start.max(0);
+                let last = (start + i32::from(*width)).min(i32::from(line.width));
+                if last <= first {
+                    return Rect::new(line.x, line.y, 0, 1);
+                }
+                Rect::new(
+                    line.x.saturating_add(u16::try_from(first).unwrap_or(0)),
+                    line.y,
+                    u16::try_from(last - first).unwrap_or(0),
+                    1,
+                )
+            })
+            .collect()
+    }
+
+    /// The rows of chrome a group draws at the top of `rect`, in order, each
+    /// with the strip of screen it occupies.
+    ///
+    /// A group nested inside a group folds its own rows in under the row that
+    /// names it rather than leaving them below the whole list: a tabbed pair
+    /// that is the second of three stacked panes used to draw its strip under
+    /// the third one's title, a gap away from its own name. Those rows are
+    /// also kept inside that row's own width, so a strip nested in a strip
+    /// sits under the tab it belongs to instead of spreading across tabs it
+    /// has nothing to do with.
+    ///
+    /// Only the child a group is showing is opened out, in a stack as in a
+    /// strip: the chrome on screen is the chrome of what is on screen, and
+    /// rows for a branch nobody can see would be a list of somewhere else.
+    /// The cost is that the header of a stack holding groups changes height
+    /// as the selection moves along it, which resizes the pane below.
+    pub fn header_lines(&self, id: NodeId, rect: Rect) -> Vec<HeaderLine> {
+        let mut out = Vec::new();
+        let mut y = rect.y;
+        self.push_header_lines(id, rect.x, rect.width, Guide::None, &mut y, &mut out);
+        // The header closes with a rule, so the chrome reads as one block
+        // against the pane under it without spending a blank row on it.
+        if !out.is_empty() {
+            out.push(HeaderLine {
+                band: Band::Rule,
+                guide: Guide::None,
+                rect: Rect::new(rect.x, y, rect.width, 1),
+            });
+        }
+        out
+    }
+
+    fn push_header_lines(
+        &self,
+        id: NodeId,
+        x: u16,
+        width: u16,
+        guide: Guide,
+        y: &mut u16,
+        out: &mut Vec<HeaderLine>,
+    ) {
+        let Some(c) = self.container(id) else { return };
+        if width == 0 {
+            return;
+        }
+        match c.layout {
+            Layout::Tabbed => {
+                let line = Rect::new(x, *y, width, 1);
+                out.push(HeaderLine { band: Band::Tabs { group: id }, guide, rect: line });
+                *y = y.saturating_add(1);
+                let Some(visible) = self.visible_child(id) else { return };
+                let Some(index) = c.children.iter().position(|child| *child == visible) else {
+                    return;
+                };
+                // Under the tab that names it, inside that tab's own columns.
+                let Some(span) = self.tab_spans(id, line).get(index).copied() else { return };
+                self.push_header_lines(
+                    visible,
+                    span.x.saturating_add(HEADER_INDENT),
+                    span.width.saturating_sub(HEADER_INDENT),
+                    Guide::Last,
+                    y,
+                    out,
+                );
+            }
+            Layout::Stacked => {
+                let visible = self.visible_child(id);
+                let last = c.children.len().saturating_sub(1);
+                for (index, child) in c.children.iter().enumerate() {
+                    // The outermost group's rows have nothing in front of
+                    // them; a nested one's hang off the row that names it.
+                    let guide = match guide {
+                        Guide::None => Guide::None,
+                        _ if index == last => Guide::Last,
+                        _ => Guide::Branch,
+                    };
+                    out.push(HeaderLine {
+                        band: Band::Title { group: id, index },
+                        guide,
+                        rect: Rect::new(x, *y, width, 1),
+                    });
+                    *y = y.saturating_add(1);
+                    // A title row owns the full width it was given, so its
+                    // nested rows only step in by the indent.
+                    if visible == Some(*child) {
+                        self.push_header_lines(
+                            *child,
+                            x.saturating_add(HEADER_INDENT),
+                            width.saturating_sub(HEADER_INDENT),
+                            Guide::Last,
+                            y,
+                            out,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How many rows that comes to, without building the list: the layout pass
+    /// asks this for every group on every frame. Kept in step with
+    /// [`Tree::header_lines`], which is what actually gets drawn.
+    fn header_row_count(&self, id: NodeId) -> usize {
+        let Some(c) = self.container(id) else { return 0 };
+        let own = match c.layout {
+            Layout::Tabbed => 1,
+            Layout::Stacked => c.children.len(),
+            _ => return 0,
+        };
+        own + self.visible_child(id).map_or(0, |v| self.header_row_count(v))
+    }
+
+    /// The rows the header takes, the closing rule included.
+    fn header_rows_with_rule(&self, id: NodeId) -> usize {
+        match self.header_row_count(id) {
+            0 => 0,
+            rows => rows + 1,
+        }
+    }
+
+    /// Whether the group above this one draws its chrome. The group a group
+    /// is showing has its rows folded into that list, so it reserves none
+    /// inside its own rect.
+    pub fn header_hoisted(&self, id: NodeId) -> bool {
+        let Some(parent) = self.parent(id) else { return false };
+        self.container(id).is_some_and(|c| c.layout.is_group())
+            && self.container(parent).is_some_and(|p| p.layout.is_group())
+            && self.visible_child(parent) == Some(id)
+    }
+
+    /// The rows of chrome this container draws at the top of `rect`, which is
+    /// what both the layout and the renderer take off the top. Always leaves
+    /// the content at least one row.
+    pub fn header_height(&self, id: NodeId, rect: Rect) -> u16 {
+        if self.header_hoisted(id) {
+            return 0;
+        }
+        let rows = u16::try_from(self.header_rows_with_rule(id)).unwrap_or(u16::MAX);
+        rows.min(rect.height.saturating_sub(1))
+    }
+
     /// The visible child of a tabbed/stacked container: only one is on screen.
     pub fn visible_child(&self, container: NodeId) -> Option<NodeId> {
         let c = self.container(container)?;
@@ -424,14 +725,7 @@ impl Tree {
     /// Append an empty container. Used when rebuilding a saved layout, where
     /// the nesting is known before the leaves that go in it.
     pub fn push_container(&mut self, parent: NodeId, layout: Layout) -> NodeId {
-        let id = self.nodes.insert(Node::Container(Container {
-            layout,
-            parent: None,
-            children: Vec::new(),
-            weights: Vec::new(),
-            focus_order: Vec::new(),
-            rect: Rect::default(),
-        }));
+        let id = self.nodes.insert(Node::Container(Container::new(layout)));
         let index = self.children(parent).len();
         self.attach(parent, id, index, None);
         id
@@ -658,14 +952,7 @@ impl Tree {
 
         // Wrap: a new container takes target's slot and weight, then holds
         // target plus the new leaf.
-        let wrapper = self.nodes.insert(Node::Container(Container {
-            layout,
-            parent: None,
-            children: Vec::new(),
-            weights: Vec::new(),
-            focus_order: Vec::new(),
-            rect: Rect::default(),
-        }));
+        let wrapper = self.nodes.insert(Node::Container(Container::new(layout)));
         self.replace_child(target, wrapper)?;
         self.attach(wrapper, target, 0, None);
         let id = self.nodes.insert(Node::Leaf(leaf));
@@ -1048,14 +1335,7 @@ impl Tree {
     }
 
     fn new_container(&mut self, layout: Layout) -> NodeId {
-        self.nodes.insert(Node::Container(Container {
-            layout,
-            parent: None,
-            children: Vec::new(),
-            weights: Vec::new(),
-            focus_order: Vec::new(),
-            rect: Rect::default(),
-        }))
+        self.nodes.insert(Node::Container(Container::new(layout)))
     }
 
     /// Detach `id`, put it into `new_parent` at `index`, prune whatever it left
@@ -1266,14 +1546,7 @@ impl Tree {
             }
             Cell::Split { horizontal, children, .. } => {
                 let layout = if *horizontal { Layout::SplitH } else { Layout::SplitV };
-                let id = self.nodes.insert(Node::Container(Container {
-                    layout,
-                    parent: None,
-                    children: Vec::new(),
-                    weights: Vec::new(),
-                    focus_order: Vec::new(),
-                    rect: Rect::default(),
-                }));
+                let id = self.nodes.insert(Node::Container(Container::new(layout)));
                 for (index, child) in children.iter().enumerate() {
                     let built = self.build_cell(child, leaf_for, leaves);
                     self.attach(id, built, index, None);
@@ -1316,14 +1589,7 @@ impl Tree {
             let insert = if after { index + 1 } else { index };
             self.attach(parent, id, insert, None);
         } else {
-            let wrapper = self.nodes.insert(Node::Container(Container {
-                layout,
-                parent: None,
-                children: Vec::new(),
-                weights: Vec::new(),
-                focus_order: Vec::new(),
-                rect: Rect::default(),
-            }));
+            let wrapper = self.nodes.insert(Node::Container(Container::new(layout)));
             if self.replace_child(target, wrapper).is_none() {
                 return false;
             }
@@ -1355,14 +1621,7 @@ impl Tree {
         let group = match self.parent(target) {
             Some(p) if self.container(p).map(|c| c.layout) == Some(layout) => p,
             _ => {
-                let wrapper = self.nodes.insert(Node::Container(Container {
-                    layout,
-                    parent: None,
-                    children: Vec::new(),
-                    weights: Vec::new(),
-                    focus_order: Vec::new(),
-                    rect: Rect::default(),
-                }));
+                let wrapper = self.nodes.insert(Node::Container(Container::new(layout)));
                 if self.replace_child(target, wrapper).is_none() {
                     return false;
                 }
@@ -1428,8 +1687,8 @@ impl Tree {
                 }
             }
             Layout::Tabbed => {
-                // One header row of tabs, the focused child below it.
-                let header = if rect.height > 1 { 1 } else { 0 };
+                // The strip, plus any nested group's rows folded under it.
+                let header = self.header_height(id, rect);
                 let body = Rect::new(
                     rect.x,
                     rect.y + header,
@@ -1447,8 +1706,9 @@ impl Tree {
                 }
             }
             Layout::Stacked => {
-                // One title row per child, the focused child below them.
-                let header = (c.children.len() as u16).min(rect.height.saturating_sub(1));
+                // One title row per child, plus the rows of a group nested
+                // under the visible one, then that child below them all.
+                let header = self.header_height(id, rect);
                 let body = Rect::new(
                     rect.x,
                     rect.y + header,
@@ -2063,13 +2323,34 @@ mod tests {
         let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
         t.retype(a, Layout::Tabbed);
         t.focus(b);
+        // The strip, then the rule that closes the header off.
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[b], Rect::new(0, 1, 80, 23), "focused tab fills the body");
+        assert_eq!(rects[b], Rect::new(0, 2, 80, 22), "focused tab fills the body");
         assert_eq!(rects[a].height, 0, "hidden tabs get no area");
         t.focus(a);
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[a], Rect::new(0, 1, 80, 23));
+        assert_eq!(rects[a], Rect::new(0, 2, 80, 22));
         assert_eq!(rects[b].height, 0);
+    }
+
+    #[test]
+    fn the_reserved_header_height_is_exactly_what_gets_drawn() {
+        // The rows the layout reserves and the rows the renderer draws are two
+        // walks over the same shape. When they drifted apart, a stack with a
+        // group in it reserved rows nobody drew and left a blank band above
+        // the pane, which no test noticed because every test looked at what
+        // was drawn rather than at what was kept clear for it.
+        let (mut t, a) = Tree::with_leaf(leaf("a"));
+        let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
+        let c = t.split(b, Layout::SplitV, leaf("c")).unwrap();
+        t.retype(c, Layout::Tabbed);
+        t.retype(a, Layout::Stacked);
+        let area = Rect::new(0, 0, 80, 24);
+        for focus in [a, b, c] {
+            t.focus(focus);
+            let drawn = u16::try_from(t.header_lines(t.root, area).len()).unwrap();
+            assert_eq!(drawn, t.header_height(t.root, area), "focused {focus:?}");
+        }
     }
 
     #[test]
@@ -2079,8 +2360,9 @@ mod tests {
         let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
         t.retype(a, Layout::Stacked);
         t.focus(c);
+        // Three titles and the rule under them.
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[c], Rect::new(0, 3, 80, 21));
+        assert_eq!(rects[c], Rect::new(0, 4, 80, 20));
         assert_eq!(rects[a].height, 0);
         assert_eq!(rects[b].height, 0);
     }
@@ -2116,6 +2398,28 @@ mod tests {
         // Focus is a mutation too: the chrome has to redraw.
         t.focus(a);
         assert!(t.is_dirty());
+    }
+
+    #[test]
+    fn a_container_is_labelled_by_its_name_when_it_has_one() {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1"));
+        let b = tree.split(a, Layout::SplitV, Leaf::new("@2", "%2")).unwrap();
+        let parent = tree.parent(b).unwrap();
+        assert_eq!(tree.container(parent).unwrap().label(), "splitv (2)");
+
+        assert!(tree.set_name(parent, "  agents  "), "a container takes a name");
+        let container = tree.container(parent).unwrap();
+        assert_eq!(container.name, "agents", "trimmed as typed");
+        assert_eq!(container.label(), "agents (2)", "and it still says how many");
+        assert_eq!(container.called(), "agents");
+
+        // A pane's name is its tmux window's, which is the engine's to set.
+        assert!(!tree.set_name(a, "nope"));
+        assert!(tree.leaf(a).is_some());
+
+        // Emptied, it says what it is again.
+        tree.set_name(parent, "");
+        assert_eq!(tree.container(parent).unwrap().label(), "splitv (2)");
     }
 
     #[test]

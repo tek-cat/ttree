@@ -221,6 +221,41 @@ async fn a_fresh_workspace_creates_its_session_and_one_pane() {
     assert_ne!(after.trim(), "manual", "window-size should have been restored");
 }
 
+/// `:` runs a real tmux command on this server, since a control client never
+/// sees tmux draw its own command prompt.
+#[tokio::test]
+async fn the_command_prompt_runs_a_real_tmux_command() {
+    let tmux = TestTmux::new("command");
+    let (mut engine, _terms) = start(&tmux, "tile", Rect::new(0, 0, 120, 40), false).await;
+
+    // Something to read back out of tmux afterwards.
+    engine.apply(Action::RunCommand("set-option -t tile @probe hello".into())).await.unwrap();
+    assert_eq!(tmux.run(&["show-options", "-v", "-t", "tile", "@probe"]).await.trim(), "hello");
+
+    // What the command printed is what the bar says.
+    engine.apply(Action::RunCommand("display-message -p 42".into())).await.unwrap();
+    assert_eq!(engine.current_message(), Some("42"));
+
+    // And what it complained about, rather than failing silently.
+    engine.apply(Action::RunCommand("no-such-command".into())).await.unwrap();
+    let complaint = engine.current_message().unwrap_or_default().to_string();
+    assert!(complaint.contains("no-such-command"), "{complaint}");
+
+    // A command that changes the session is noticed: the window it made is
+    // adopted rather than staying invisible.
+    assert_eq!(engine.tree.leaves().len(), 1);
+    engine.apply(Action::RunCommand("new-window -d -t tile:".into())).await.unwrap();
+    engine.refresh_windows().await;
+    assert_eq!(engine.tree.leaves().len(), 2, "the new window was never picked up");
+
+    // A second line would be a second command, so it is refused whole and
+    // said so in the bar, rather than running the first half of it.
+    engine.apply(Action::RunCommand("display-message -p a\nkill-server".into())).await.unwrap();
+    let refusal = engine.current_message().unwrap_or_default().to_string();
+    assert!(refusal.contains("line break"), "{refusal}");
+    assert_eq!(tmux.run(&["show-options", "-v", "-t", "tile", "@probe"]).await.trim(), "hello");
+}
+
 #[tokio::test]
 async fn splitting_gives_each_pane_its_own_tmux_window_and_size() {
     let tmux = TestTmux::new("split");

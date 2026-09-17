@@ -58,13 +58,30 @@ ttree tile --fresh     # the same mode, named explicitly
   `h`/`j`/`k`/`l` focus, `H`/`J`/`K`/`L` move, `%`/`"` split beside/below,
   `w`/`s` make a container tabbed or stacked, `e` flips the split, `r` is resize
   mode (`h`/`j`/`k`/`l` move the pane's border that way, as tmux's
-  `resize-pane` does), `x` closes a pane (asking first), `q` quits, `?` lists
-  the rest. Repeated splits come out even; panes you have resized keep their
+  `resize-pane` does), `x` closes a pane (asking first), `:` runs one tmux command on this server
+  (tmux's own prompt is drawn by tmux's client, which a control client never
+  sees, so ttree asks for the command itself and puts what it printed in the
+  bar), `q` quits, `?` lists the rest. Repeated splits come out even; panes you have resized keep their
   proportions when another is added. `,` renames a pane (tmux's own binding):
   it renames the tmux window, so the name sticks and shows in plain tmux too,
-  and an empty name goes back to automatic naming. Clicking the NORMAL /
+  and an empty name goes back to automatic naming. With a container selected
+  (`a` climbs to it, `d` goes back down), the same key names the container:
+  `splitv (2)` becomes `agents (2)` in its tab, its stack title and the
+  sidebar. That name is ttree's own, since a container has no tmux window
+  behind it, and it is saved with the layout; an empty one brings the layout's
+  own label back. Clicking the NORMAL /
   INTERACT label in the bar switches modes. `PageUp` / `PageDown` go straight
   to the focused pane, so a pager or editor can be paged without entering it.
+- **Nested groups.** A group inside a group draws its header under the row
+  that names it, indented, rather than below the whole list: a tabbed pair
+  that is the second of three stacked panes has its strip on the row right
+  after its own. Only the group being shown is opened out, so the header is
+  always the chrome of what is on screen. Every header row carries the same
+  marker, tabs included: pointing down is the one on screen, pointing right is
+  one that is not. Tabs are packed from the left at the width of their own
+  names, nested rows hang off a `└─` guide, nothing is filled with color (the
+  row on screen is bold with a `▌` at its edge, the rest are faint), and a
+  rule closes the header off from the pane below it.
 - **Groups.** Moving the first or last tab of a tabbed group left or right (or
   the top or bottom pane of a stack up or down) takes it out to sit beside the
   group, and moving it back puts it in as the nearest tab again. A group left

@@ -48,6 +48,10 @@ pub struct SavedLayout {
 pub enum SavedNode {
     Split {
         layout: Layout,
+        /// What the user named this container, when they named it. Defaulted,
+        /// so a layout saved before names existed still loads.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
         children: Vec<SavedChild>,
     },
     Leaf {
@@ -206,7 +210,7 @@ fn save_node(tree: &Tree, id: NodeId, focused: Option<NodeId>, programs: bool) -
             node: save_node(tree, *child, focused, programs),
         })
         .collect();
-    SavedNode::Split { layout: container.layout, children }
+    SavedNode::Split { layout: container.layout, name: container.name.clone(), children }
 }
 
 /// Rebuild a tree from a saved layout. Leaves come back with their recorded
@@ -220,7 +224,8 @@ pub fn from_saved(saved: &SavedLayout) -> Tree {
     let root = tree.root;
     let mut focus = None;
     match &saved.root {
-        SavedNode::Split { children, .. } => {
+        SavedNode::Split { children, name, .. } => {
+            tree.set_name(root, name);
             build_children(&mut tree, root, children, &mut focus);
         }
         leaf @ SavedNode::Leaf { .. } => {
@@ -259,8 +264,9 @@ fn build_children(
                     *focus = Some(id);
                 }
             }
-            SavedNode::Split { layout, children: grandchildren } => {
+            SavedNode::Split { layout, name, children: grandchildren } => {
                 let id = tree.push_container(parent, *layout);
+                tree.set_name(id, name);
                 build_children(tree, id, grandchildren, focus);
             }
         }
@@ -628,6 +634,23 @@ mod tests {
         let removed = t.close(t.focused_leaf().unwrap());
         assert_eq!(removed.len(), 1);
         assert_eq!(t.leaves().len(), 2);
+    }
+
+    #[test]
+    fn a_containers_name_is_saved_and_comes_back() {
+        let mut tree = sample_tree();
+        let root = tree.root;
+        tree.set_name(root, "workbench");
+        let saved = to_saved(&tree, "ttree-tile", sidebar::Prefs::default());
+        let text = toml::to_string_pretty(&saved).unwrap();
+        assert!(text.contains("workbench"), "{text}");
+        let rebuilt = from_saved(&toml::from_str(&text).unwrap());
+        assert_eq!(rebuilt.container(rebuilt.root).unwrap().name, "workbench");
+
+        // A layout written before names existed still loads, unnamed.
+        let older = text.replace("name = \"workbench\"\n", "");
+        let rebuilt = from_saved(&toml::from_str(&older).unwrap());
+        assert_eq!(rebuilt.container(rebuilt.root).unwrap().label(), "splith (2)");
     }
 
     #[test]

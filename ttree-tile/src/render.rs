@@ -26,7 +26,7 @@ use crate::hit::{self, Drag, Zone};
 use crate::keymap::{self, Mode};
 use crate::sidebar::{self, RowKind, View};
 use crate::terms::Terms;
-use crate::tree::{content_rect, Layout, NodeId, Tree, MIN_LEAF};
+use crate::tree::{self, content_rect, Band, Guide, Layout, NodeId, Tree, MIN_LEAF};
 
 /// A modal text prompt (importing a window, renaming a pane).
 pub struct Prompt {
@@ -197,14 +197,13 @@ fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
                 draw_node(frame, ctx, fx, *child);
             }
         }
-        Layout::Tabbed => {
-            draw_tab_strip(frame, ctx, id, rect);
-            if let Some(visible) = ctx.tree.visible_child(id) {
-                draw_node(frame, ctx, fx, visible);
+        Layout::Tabbed | Layout::Stacked => {
+            // A group whose rows were folded into the list above it draws
+            // none of its own here; they are already on screen, under the row
+            // that names it.
+            if !ctx.tree.header_hoisted(id) {
+                draw_header(frame, ctx, id, rect);
             }
-        }
-        Layout::Stacked => {
-            draw_stack_titles(frame, ctx, id, rect);
             if let Some(visible) = ctx.tree.visible_child(id) {
                 draw_node(frame, ctx, fx, visible);
             }
@@ -241,15 +240,25 @@ fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
 /// A tab or stack title's style. A selected group shows its other titles the
 /// way the sidebar shows a selected row, beside its outline.
 fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool) -> Style {
+    let base = Style::default().bg(ctx.theme.bar_bg);
     if shown && focused_group {
-        Style::default().bg(ctx.theme.pill_bg).fg(ctx.theme.pill_fg).add_modifier(Modifier::BOLD)
+        // The one row the keys are going to: the only loud thing in here.
+        base.fg(ctx.theme.active).add_modifier(Modifier::BOLD)
     } else if shown {
-        Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.bar_fg)
+        base.fg(ctx.theme.bar_fg).add_modifier(Modifier::BOLD)
     } else if ctx.tree.focused == group {
-        Style::default().bg(ctx.theme.selection_bg).fg(ctx.theme.active)
+        base.fg(ctx.theme.active)
     } else {
-        Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg)
+        // Faint rather than a grey of our own: the header's colors are the
+        // user's tmux status colors, and a fixed grey fights half of them.
+        base.fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
     }
+}
+
+/// The header's quiet tone, for everything that is structure rather than a
+/// name: the guides, the rule, the dot between two tabs.
+fn faint(ctx: &RenderCtx) -> Style {
+    Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
 }
 
 /// Whether this node holds the focus, directly or through its children.
@@ -385,74 +394,124 @@ fn highlight(frame: &mut Frame, content: Rect, selection: &crate::copy::Selectio
     }
 }
 
-fn draw_tab_strip(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
-    let Some(container) = ctx.tree.container(id) else { return };
-    let header_h = hit::header_height(ctx.tree, id, rect);
-    if header_h == 0 {
+/// A group's chrome: its strip or its title list, with the rows of the groups
+/// nested inside it folded in under the rows that name them, indented by how
+/// deep they are. See [`Tree::header_rows`].
+fn draw_header(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
+    let height = ctx.tree.header_height(id, rect);
+    if height == 0 {
         return;
     }
-    let header = Rect::new(rect.x, rect.y, rect.width, header_h);
+    let header = Rect::new(rect.x, rect.y, rect.width, height);
     frame.render_widget(Paragraph::new("").style(Style::default().bg(ctx.theme.bar_bg)), header);
-    let visible = ctx.tree.visible_child(id);
-    let focused_group = on_focus_path(ctx.tree, id);
-    for (index, span) in hit::tab_spans(container.children.len(), header).iter().enumerate() {
-        let child = container.children[index];
-        let style = title_style(ctx, id, Some(child) == visible, focused_group);
-        let label = format!(" {} ", node_label(ctx.tree, child));
+    for line in ctx.tree.header_lines(id, rect).into_iter().take(usize::from(height)) {
+        if line.rect.width == 0 {
+            continue;
+        }
+        draw_guide(frame, ctx, rect, line);
+        match line.band {
+            Band::Tabs { group } => draw_tab_row(frame, ctx, group, line.rect),
+            Band::Title { group, index } => draw_stack_row(frame, ctx, group, index, line),
+            // The header's own edge: what separates the chrome from the pane
+            // below it now that no row is filled with color.
+            Band::Rule => {
+                let rule = "\u{2500}".repeat(usize::from(line.rect.width));
+                frame.render_widget(Paragraph::new(rule).style(faint(ctx)), line.rect);
+            }
+        }
+    }
+}
+
+/// The `\u{2514}` or `\u{251c}` in the two columns in front of a nested row, so
+/// the nesting is drawn rather than counted out in blank columns.
+fn draw_guide(frame: &mut Frame, ctx: &RenderCtx, header: Rect, line: crate::tree::HeaderLine) {
+    let glyph = match line.guide {
+        Guide::None => return,
+        Guide::Branch => "\u{251c}\u{2500}",
+        Guide::Last => "\u{2514}\u{2500}",
+    };
+    let Some(x) = line.rect.x.checked_sub(tree::HEADER_INDENT) else { return };
+    if x < header.x {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(glyph).style(faint(ctx)),
+        Rect::new(x, line.rect.y, tree::HEADER_INDENT, 1),
+    );
+}
+
+/// One tabbed container's strip: its tabs packed from the left, with a dot
+/// between them, rather than stretched to equal shares of the width.
+fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
+    let Some(container) = ctx.tree.container(group) else { return };
+    let visible = ctx.tree.visible_child(group);
+    let focused_group = on_focus_path(ctx.tree, group);
+    let spans = ctx.tree.tab_spans(group, line);
+    for (index, span) in spans.iter().enumerate() {
+        let Some(child) = container.children.get(index).copied() else { continue };
+        if span.width == 0 {
+            continue;
+        }
+        let shown = Some(child) == visible;
+        let label = format!("{} {}", marker(shown), ctx.tree.node_label(child));
         frame.render_widget(
-            Paragraph::new(truncate(&label, span.width as usize)).style(style),
+            Paragraph::new(truncate(&label, span.width as usize)).style(title_style(
+                ctx,
+                group,
+                shown,
+                focused_group,
+            )),
             *span,
         );
+        // The separator belongs to neither tab, which is also why a click on
+        // it picks nothing.
+        let gap = Rect::new(span.right(), line.y, tree::TAB_SEPARATOR, 1);
+        if index + 1 < spans.len() && spans[index + 1].width > 0 && gap.right() <= line.right() {
+            frame.render_widget(Paragraph::new(" \u{b7} ").style(faint(ctx)), gap);
+        }
     }
 }
 
-fn draw_stack_titles(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
-    let Some(container) = ctx.tree.container(id) else { return };
-    let visible = ctx.tree.visible_child(id);
-    let focused_group = on_focus_path(ctx.tree, id);
-    for (index, row) in hit::stack_rows(container.children.len(), rect).iter().enumerate() {
-        let child = container.children[index];
-        let selected = Some(child) == visible;
-        let style = title_style(ctx, id, selected, focused_group);
-        let marker = if selected { "▾" } else { "▸" };
-        let indent = "  ".repeat(group_depth(ctx.tree, id));
-        let label = format!(" {indent}{marker} {} ", node_label(ctx.tree, child));
-        frame
-            .render_widget(Paragraph::new(truncate(&label, row.width as usize)).style(style), *row);
-    }
+/// One row of a stacked container's list: the child it names, and whether that
+/// is the one on screen. The one on screen carries the accent bar; nothing is
+/// filled, so three nested rows no longer read as three equally loud bands.
+fn draw_stack_row(
+    frame: &mut Frame,
+    ctx: &RenderCtx,
+    group: NodeId,
+    index: usize,
+    line: crate::tree::HeaderLine,
+) {
+    let Some(container) = ctx.tree.container(group) else { return };
+    let Some(child) = container.children.get(index).copied() else { return };
+    let selected = ctx.tree.visible_child(group) == Some(child);
+    // One glyph in front of the name, never two: a nested row already has a
+    // guide at its left edge, so the accent bar is the outermost list's.
+    let accent = match (selected, line.guide) {
+        (_, Guide::Branch | Guide::Last) => "",
+        (true, Guide::None) => "\u{258c}",
+        (false, Guide::None) => " ",
+    };
+    let label = format!("{accent}{} {}", marker(selected), ctx.tree.node_label(child));
+    frame.render_widget(
+        Paragraph::new(truncate(&label, line.rect.width as usize)).style(title_style(
+            ctx,
+            group,
+            selected,
+            on_focus_path(ctx.tree, group),
+        )),
+        line.rect,
+    );
 }
 
-/// How many tabbed or stacked containers enclose this one.
-///
-/// A stack nested in a stack draws its title rows directly under its parent's,
-/// in the same columns, so without an indent the two lists read as one. Only
-/// grouping containers count: a split already shows its nesting as geometry.
-fn group_depth(tree: &Tree, id: NodeId) -> usize {
-    let mut depth = 0;
-    let mut cur = tree.parent(id);
-    while let Some(node) = cur {
-        if tree.container(node).map(|c| c.layout.is_group()).unwrap_or(false) {
-            depth += 1;
-        }
-        cur = tree.parent(node);
-    }
-    depth
-}
-
-/// A short name for a node: a leaf's title, or what a container holds.
-fn node_label(tree: &Tree, id: NodeId) -> String {
-    if let Some(leaf) = tree.leaf(id) {
-        if !leaf.title.is_empty() {
-            return leaf.title.clone();
-        }
-        if !leaf.window.is_empty() {
-            return leaf.window.clone();
-        }
-        return "pane".to_string();
-    }
-    match tree.container(id) {
-        Some(c) => format!("{} ({})", c.layout.label(), c.children.len()),
-        None => String::new(),
+/// Every header row says the same thing the same way: pointing down is the
+/// one on screen, pointing right is one that is not. Colour says it too, but
+/// only this survives a theme with little contrast, or a screenshot of one.
+fn marker(shown: bool) -> &'static str {
+    if shown {
+        "\u{25be}"
+    } else {
+        "\u{25b8}"
     }
 }
 
@@ -469,7 +528,7 @@ fn draw_drop_preview(
     }
     let preview = hit::preview_rect(rect, zone);
     let style = Style::default().fg(ctx.theme.icon).add_modifier(Modifier::BOLD);
-    let label = format!(" {} {} ", node_label(ctx.tree, dragged), zone.label());
+    let label = format!(" {} {} ", ctx.tree.node_label(dragged), zone.label());
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
@@ -533,7 +592,7 @@ fn draw_status_bar(frame: &mut Frame, bar: Rect, ctx: &RenderCtx) {
             "j/k select  Enter switch  1-9 switch  n new  / filter  Esc back  ? help  q quit"
                 .to_string()
         }
-        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter interact  %/\" split  w/s tab/stack  , rename  x close  S/R snapshots  W workspaces  m send  / filter  t/Tab sidebar  </> width  ? help  q quit"
+        (Mode::Normal, _, _) => "hjkl focus  HJKL move  Enter interact  %/\" split  w/s tab/stack  , rename  : tmux  x close  S/R snapshots  W workspaces  m send  / filter  t/Tab sidebar  </> width  ? help  q quit"
             .to_string(),
         (Mode::Interactive, _, _) => {
             format!("{p} d  back to normal    {p} <key>  command    everything else goes to the pane")
@@ -916,8 +975,9 @@ mod tests {
         let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
         let theme = theme();
         let cell = |t: &Terminal<TestBackend>, x: u16, y: u16| t.backend().buffer()[(x, y)].clone();
-        // The body starts under the tab strip: its corners are the shown pane's.
-        let (top_left, bottom_right, title, hidden_tab) = ((0, 1), (79, 22), (2, 1), (1, 0));
+        // The body starts under the tab strip and the rule below it: its
+        // corners are the shown pane's.
+        let (top_left, bottom_right, title, hidden_tab) = ((0, 2), (79, 22), (2, 2), (0, 0));
 
         let pane = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&pane, top_left.0, top_left.1);
@@ -925,7 +985,10 @@ mod tests {
         assert_eq!(corner.fg, theme.active);
         assert!(corner.modifier.contains(Modifier::BOLD), "a focused pane's frame is bold");
         assert_eq!(cell(&pane, title.0, title.1).fg, theme.active);
-        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).symbol(), "l");
+        // Every tab is marked as a stack row is: this one is not the one
+        // showing, so it points right, and its name follows the marker.
+        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).symbol(), "\u{25b8}");
+        assert_eq!(cell(&pane, hidden_tab.0 + 2, hidden_tab.1).symbol(), "l");
         assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).fg, theme.bar_fg);
 
         h.tree.focus(h.tree.root);
@@ -1047,12 +1110,101 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} missing:\n{out}"));
             line.chars().position(|ch| ch == '▾' || ch == '▸').unwrap()
         };
-        // The outer rows start at the edge; the nested rows sit two columns in,
-        // so the two lists no longer read as one.
+        // The outer rows keep a column for the accent bar; the nested rows
+        // hang off a guide two columns in, so the two lists never read as one.
         assert_eq!(marker_column("left"), 1, "{out}");
         assert_eq!(marker_column("stacked (2)"), 1, "{out}");
-        assert_eq!(marker_column("right"), 3, "{out}");
-        assert_eq!(marker_column("deep"), 3, "{out}");
+        assert_eq!(marker_column("right"), 2, "{out}");
+        assert_eq!(marker_column("deep"), 2, "{out}");
+    }
+
+    #[test]
+    fn a_nested_groups_header_sits_under_its_own_row_not_below_the_list() {
+        // A stack of three whose middle child is a tabbed pair. Its strip used
+        // to be drawn below the third row, a gap away from the row naming it.
+        let (mut h, a, b) = harness();
+        h.tree.retype(a, Layout::Stacked);
+        let stack = h.tree.root;
+        let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("tab-b")).unwrap();
+        h.terms.ensure("%3", 5, 20);
+        h.tree.retype(c, Layout::Tabbed);
+        let group = h.tree.parent(c).unwrap();
+        let third = h.tree.push_leaf(stack, Leaf::new("@4", "%4").with_title("gamma"));
+        h.terms.ensure("%4", 5, 20);
+        h.tree.focus(c);
+        assert_eq!(h.tree.container(stack).unwrap().children, vec![a, group, third]);
+
+        let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
+        let row_of = |needle: &str| -> usize {
+            out.lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{out}"))
+        };
+        // left, the group's own row, its strip, then the third pane's row.
+        assert_eq!(row_of("left"), 0, "{out}");
+        assert_eq!(row_of("tabbed (2)"), 1, "{out}");
+        assert_eq!(row_of("tab-b"), 2, "the strip belongs under its own row:\n{out}");
+        // Every header row is marked the same way: down is the one showing.
+        let strip_line = out.lines().nth(2).unwrap();
+        assert!(strip_line.contains("\u{25be} tab-b"), "the open tab: {strip_line:?}");
+        assert!(strip_line.contains("\u{25b8} right"), "the other tab: {strip_line:?}");
+        assert_eq!(row_of("gamma"), 3, "{out}");
+        // And the strip hangs off the row that names it, on a guide.
+        let strip = out.lines().nth(2).unwrap();
+        assert!(strip.starts_with("\u{2514}\u{2500}"), "no guide in front of it: {strip:?}");
+
+        // A group that is not the one on screen keeps its rows to itself, so
+        // the list is only ever the chrome of what is showing.
+        h.tree.focus(a);
+        let closed = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
+        let row_in = |out: &str, needle: &str| -> usize {
+            out.lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{out}"))
+        };
+        assert_eq!(row_in(&closed, "tabbed (2)"), 1, "{closed}");
+        assert_eq!(row_in(&closed, "gamma"), 2, "the closed group left no gap:\n{closed}");
+        assert!(!closed.contains("tab-b"), "a closed group drew its strip:\n{closed}");
+        h.tree.focus(c);
+
+        // A click on the strip picks that tab, not the row above or below it.
+        let rects = h.tree.layout(Rect::new(0, 0, 80, 23));
+        assert_eq!(
+            crate::hit::hit_test(&h.tree, &rects, 4, 2),
+            crate::hit::Hit::Tab { container: group, index: 0 }
+        );
+        assert_eq!(
+            crate::hit::hit_test(&h.tree, &rects, 4, 3),
+            crate::hit::Hit::Tab { container: stack, index: 2 }
+        );
+    }
+
+    #[test]
+    fn a_stack_inside_a_tab_opens_under_the_strip() {
+        // The other nesting: only the tab on screen is opened out, so the
+        // rows underneath can only belong to it.
+        let (mut h, a, b) = harness();
+        h.tree.retype(a, Layout::Tabbed);
+        let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("deep")).unwrap();
+        h.terms.ensure("%3", 5, 20);
+        h.tree.retype(c, Layout::Stacked);
+        h.tree.focus(c);
+
+        let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("left") && first.contains("stacked (2)"), "strip: {first}");
+        // The stack is the second tab, so its rows sit in that tab's columns:
+        // `▸ left` takes 0..6, the dot 6..9, so the tab starts at 9 and its
+        // rows just inside that, not stranded under the first tab.
+        let second = out.lines().nth(1).unwrap();
+        let marker = second.chars().position(|ch| ch == '\u{25be}' || ch == '\u{25b8}').unwrap();
+        assert_eq!(marker, 11, "the rows sit under the wrong tab: {second:?}");
+        assert!(second.contains("right") && out.lines().nth(2).unwrap().contains("deep"), "{out}");
+
+        // The tab that is not open keeps its rows to itself.
+        h.tree.focus(a);
+        let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
+        assert!(!out.lines().nth(1).unwrap().contains("right"), "{out}");
     }
 
     #[test]
@@ -1060,11 +1212,32 @@ mod tests {
         let (mut h, a, b) = harness();
         let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3")).unwrap();
         h.tree.retype(c, Layout::Stacked);
-        // A stack inside a plain split is not nested in any group.
-        assert_eq!(group_depth(&h.tree, h.tree.parent(c).unwrap()), 0);
-        assert_eq!(group_depth(&h.tree, h.tree.root), 0);
+        let stack = h.tree.parent(c).unwrap();
+        let area = Rect::new(0, 0, 80, 24);
+        // A stack inside a plain split draws its own rows, the whole width,
+        // and the rule that closes its header off.
+        let lines = h.tree.header_lines(stack, area);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(matches!(lines[2].band, Band::Rule), "{lines:?}");
+        assert!(lines.iter().all(|l| l.rect.x == 0 && l.rect.width == 80), "{lines:?}");
+        assert!(
+            h.tree.header_lines(h.tree.root, area).is_empty(),
+            "a split has no header of its own"
+        );
+
+        // Inside a strip, the same rows are the group's, in the columns of the
+        // tab that names them: the second of two, so the right half, indented.
         h.tree.retype(a, Layout::Tabbed);
-        assert_eq!(group_depth(&h.tree, h.tree.parent(c).unwrap()), 1);
+        h.tree.focus(c);
+        let lines = h.tree.header_lines(h.tree.root, area);
+        assert!(matches!(lines[0].band, Band::Tabs { .. }), "{lines:?}");
+        assert_eq!(lines[0].rect, Rect::new(0, 0, 80, 1));
+        // `▸ left` is 0..6 and the dot 6..9, so the stack's tab starts at 9
+        // and is as wide as its name; its rows sit just inside that.
+        let nested: Vec<_> = lines[1..].iter().filter(|l| l.guide != Guide::None).collect();
+        assert_eq!(nested.len(), 2, "{lines:?}");
+        assert!(nested.iter().all(|l| l.rect.x == 11 && l.rect.width == 11), "{nested:?}");
+        assert!(h.tree.header_hoisted(stack), "the stack's rows are the strip's now");
     }
 
     #[test]
