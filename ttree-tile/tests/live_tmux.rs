@@ -492,8 +492,20 @@ async fn a_saved_layout_comes_back_and_reattaches_to_the_same_windows() {
         .filter_map(|id| engine2.tree.leaf(id))
         .map(|l| l.window.clone())
         .collect();
-    assert_eq!(after, before, "the same windows should have been adopted, in the same order");
-    assert_eq!(describe(&engine2), shape_before, "the nesting and proportions should come back");
+    // Both failures are read off the windows' keys, which is what a saved pane
+    // is matched on, so a recurrence names its own cause instead of printing
+    // two shapes and leaving the reader to guess.
+    let keys =
+        tmux.run(&["list-windows", "-t", "tile", "-F", "#{window_id} #{@ttree_tile_key}"]).await;
+    assert_eq!(
+        after, before,
+        "the same windows should have been adopted, in the same order\n windows and keys:\n{keys}"
+    );
+    assert_eq!(
+        describe(&engine2),
+        shape_before,
+        "the nesting and proportions should come back\n windows and keys:\n{keys}"
+    );
 
     // The adopted panes are live, not just remembered.
     let leaf = engine2.tree.leaves()[2];
@@ -505,6 +517,38 @@ async fn a_saved_layout_comes_back_and_reattaches_to_the_same_windows() {
     })
     .await;
     assert!(live, "a restored pane is not live: {:?}", screen_of(&terms2, &pane));
+}
+
+/// A window carries its key by the time the action that made it returns.
+///
+/// The key is what a later start matches a saved pane on, and the layout can
+/// be written at any moment after this, so a key that only tmux lacks is a
+/// pane that comes back somewhere else. It used to be put on the window with
+/// `ControlClient::send`, which queues the command for the writer task and
+/// returns: a client dropped while it was still queued left the window
+/// untagged, and the pane made just before quitting came back appended at the
+/// root rather than where it had been.
+#[tokio::test]
+async fn a_window_carries_its_key_by_the_time_the_action_returns() {
+    let tmux = TestTmux::new("keytag");
+    let area = Rect::new(0, 0, 120, 40);
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    engine.apply(Action::Split { layout: Layout::SplitH, command: None }).await.unwrap();
+    engine.apply(Action::Split { layout: Layout::SplitV, command: None }).await.unwrap();
+
+    let listed =
+        tmux.run(&["list-windows", "-t", "tile", "-F", "#{window_id} #{@ttree_tile_key}"]).await;
+    let tagged: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.split_once(' ')).collect();
+    for id in engine.tree.leaves() {
+        let leaf = engine.tree.leaf(id).expect("a leaf");
+        assert!(!leaf.key.is_empty(), "leaf {} has no key to save", leaf.window);
+        assert_eq!(
+            tagged.iter().find(|(w, _)| *w == leaf.window).map(|(_, k)| *k),
+            Some(leaf.key.as_str()),
+            "window {} does not carry the key the layout would save:\n{listed}",
+            leaf.window
+        );
+    }
 }
 
 /// A stable description of the tree's shape, for comparing across a restart.

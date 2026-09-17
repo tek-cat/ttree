@@ -365,7 +365,7 @@ impl Engine {
         for info in live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
                 self.adopt(id, info);
-                self.ensure_key(id, info);
+                self.ensure_key(id, info).await;
             }
         }
         let gone = plan.respawn.len();
@@ -657,7 +657,7 @@ impl Engine {
     async fn spawn_first_leaf(&mut self) -> Result<()> {
         let key = crate::restore::new_key();
         let (window, pane) = self.new_window(&[], None, &key).await?;
-        self.tag_window(&window, &key);
+        self.tag_window(&window, &key).await;
         self.starter = Some(window.clone());
         let root = self.tree.root;
         let mut leaf = Leaf::new(window, pane.clone());
@@ -704,7 +704,7 @@ impl Engine {
         };
         let cwd = cwd.filter(|dir| std::path::Path::new(dir).is_dir());
         let (window, pane) = self.new_window(&command, cwd.as_deref(), &key).await?;
-        self.tag_window(&window, &key);
+        self.tag_window(&window, &key).await;
         let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
         if let Some(leaf) = self.tree.leaf_mut(id) {
             leaf.window = window;
@@ -743,7 +743,7 @@ impl Engine {
                 let key = crate::restore::new_key();
                 let spawn: Vec<String> = command.iter().cloned().collect();
                 let (window, pane) = self.new_window(&spawn, None, &key).await?;
-                self.tag_window(&window, &key);
+                self.tag_window(&window, &key).await;
                 let mut leaf = Leaf::new(window, pane.clone());
                 leaf.command = command;
                 leaf.key = key;
@@ -1277,7 +1277,7 @@ impl Engine {
         for info in &live {
             match self.tree.leaf_by_window(&info.window) {
                 Some(id) => {
-                    self.ensure_key(id, info);
+                    self.ensure_key(id, info).await;
                     let changed = self
                         .tree
                         .leaf(id)
@@ -1295,7 +1295,7 @@ impl Engine {
                     leaf.panes = info.panes;
                     let root = self.tree.root;
                     let id = self.tree.push_leaf(root, leaf);
-                    self.ensure_key(id, info);
+                    self.ensure_key(id, info).await;
                     let content = content_rect(self.area);
                     self.open_screen(&info.pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
@@ -1401,7 +1401,7 @@ impl Engine {
 
     /// Give a pane its stable key if it has none, and make sure its window
     /// carries it, so a later start can tell this window from a reused id.
-    fn ensure_key(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
+    async fn ensure_key(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
         let Some(leaf) = self.tree.leaf_mut(id) else { return };
         if leaf.key.is_empty() {
             leaf.key = crate::restore::new_key();
@@ -1409,7 +1409,7 @@ impl Engine {
         }
         let key = leaf.key.clone();
         if info.key != key {
-            self.tag_window(&info.window, &key);
+            self.tag_window(&info.window, &key).await;
         }
     }
 
@@ -1428,12 +1428,19 @@ impl Engine {
     }
 
     /// Put a pane's key on its window, where a later start can check it.
-    fn tag_window(&self, window: &str, key: &str) {
+    ///
+    /// Waited for, not sent and forgotten. `send` queues the command for the
+    /// writer task, so quitting right after a split dropped the client with
+    /// the tag still in that queue: the layout was saved with a key tmux had
+    /// never stored, and the next start read the window's key, found none, and
+    /// treated the pane as gone. It came back appended at the root rather than
+    /// where it had been.
+    async fn tag_window(&self, window: &str, key: &str) {
         if window.is_empty() || key.is_empty() {
             return;
         }
         if let Some(ctl) = &self.ctl {
-            let _ = ctl.send(tmux_tile::tag_window_cmd(window, key));
+            let _ = ctl.command(tmux_tile::tag_window_cmd(window, key)).await;
         }
     }
 
@@ -1461,7 +1468,7 @@ impl Engine {
         };
         for info in &live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
-                self.ensure_key(id, info);
+                self.ensure_key(id, info).await;
                 self.capture_programs(id, info);
             }
         }
@@ -1545,7 +1552,7 @@ impl Engine {
         for info in &live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
                 self.adopt(id, info);
-                self.ensure_key(id, info);
+                self.ensure_key(id, info).await;
             }
         }
         let respawned = plan.respawn.len();

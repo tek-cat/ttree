@@ -212,6 +212,20 @@ directly by tests without going through a command line at all.
 - **Window ids are not identities.** tmux numbers windows from `@0` again
   after its server restarts, so each window carries its pane's key in the
   `@ttree_tile_key` user option and a saved pane is matched on id and key.
+  The key goes on the window with a command that is waited for, never
+  `ControlClient::send`, which only queues one for the writer task. The layout
+  is written from the tree, so a queued tag means a file claiming a key tmux
+  has not stored, and the next start reads the window, finds none, calls that
+  pane gone and appends its window at the root instead of putting it back.
+  `Engine::settle` covers the ordinary ways out (quitting, a signal, a
+  workspace switch all wait for one reply, which by FIFO means everything
+  before it has run), but nothing covers a client that simply stops: a panic,
+  a SIGKILL, or a test dropping the engine, which is how this surfaced as a
+  rare `a_saved_layout_comes_back_and_reattaches_to_the_same_windows` failure.
+  Its shape (`0.17/0.50/0.33` where a nested pair had been) is one leaf
+  re-appended, and both of its assertions now print every window and its key,
+  because that is what the diagnosis turned on. The rule for anything whose
+  effect is later persisted: wait for it, or do not save it.
 - **Signals quit the way `q` does.** SIGTERM, SIGHUP (the terminal closed) and
   SIGINT are `tokio::signal` streams in the same `select!` as input, so they
   take the one exit path: last capture, save, `Bye` to followers,
