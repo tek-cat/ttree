@@ -317,7 +317,14 @@ directly by tests without going through a command line at all.
   can add or kill windows, so one that does is adopted rather than staying
   invisible. A command holding a line break is refused whole rather than
   running its first half, since control mode would take the rest as a second
-  command.
+  command. What it does *not* do is guard the command: `:kill-session` with
+  no target kills the workspace and every pane in it, where the sessions
+  view's `x` refuses that and `x` on a pane asks first. Deliberate. This is
+  tmux's prompt, and tmux's own `:` has no guard either; a partial one
+  (`kill-session` but not `kill-server`, `kill-window -a`, `set -g
+  default-command`) would only promise a safety it cannot keep. The session
+  ending is already handled the way any other ending is: `%exit` arrives, the
+  layout is saved, and ttree-tile says the workspace is over.
 - **One marker for every header row.** A tab reads like a stack row: `▾`
   is the child on screen, `▸` is one that is not, in the strip as in the
   list. The styles say it too, but a theme with little contrast, or a
