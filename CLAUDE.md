@@ -50,8 +50,9 @@ They live in the root package, not in `ttree-tile`, because
 
 ttree is a Cargo workspace with three crates, all on ratatui + tokio:
 
-- **`ttree-core`** (lib): the tmux client, a tmux **control-mode** client
-  (`control_mode.rs`), socket selection (`tmux_socket.rs`), the
+- **`ttree-core`** (lib): the tmux **control-mode** client
+  (`control_mode.rs`), the guarded mutating commands (`actions.rs`), socket
+  selection (`tmux_socket.rs`), the
   tmux-status-bar theme, config-directory resolution, the terminal
   input-encoding layer (SGR mouse encoding, the forwarding gate, the OSC 52
   scanner, key encoding, the tmux-prefix matcher), and the DEC line-drawing

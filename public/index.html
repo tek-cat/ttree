@@ -4,19 +4,19 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ttree — tmux session manager</title>
-  <meta name="description" content="A Rust TUI for managing tmux sessions with live embedded pane preview. Navigate sessions, windows, and panes without leaving the terminal.">
+  <meta name="description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <link rel="canonical" href="https://ttree.tek.cat/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ttree">
   <meta property="og:url" content="https://ttree.tek.cat/">
   <meta property="og:title" content="ttree — tmux session manager">
-  <meta property="og:description" content="A Rust TUI for managing tmux sessions with live embedded pane preview. Navigate sessions, windows, and panes without leaving the terminal.">
+  <meta property="og:description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <meta property="og:image" content="https://ttree.tek.cat/screenshot.png">
   <meta property="og:image:width" content="1040">
   <meta property="og:image:height" content="820">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ttree — tmux session manager">
-  <meta name="twitter:description" content="A Rust TUI for managing tmux sessions with live embedded pane preview. Navigate sessions, windows, and panes without leaving the terminal.">
+  <meta name="twitter:description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <meta name="twitter:image" content="https://ttree.tek.cat/screenshot.png">
   <script type="application/ld+json">
   {
@@ -26,7 +26,7 @@
     "url": "https://ttree.tek.cat/",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS",
-    "description": "A Rust TUI for managing tmux sessions with live embedded pane preview. Navigate sessions, windows, and panes without leaving the terminal.",
+    "description": "An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.",
     "programmingLanguage": "Rust",
     "license": "https://opensource.org/licenses/MIT",
     "codeRepository": "https://gitlab.com/tek.cat/ttree",
@@ -150,12 +150,20 @@
       margin-bottom: 1.25rem;
     }
 
-    .demo-img {
-      width: 100%;
+    .demo-frame {
       display: block;
+      overflow-x: auto;
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
+      padding: 1rem;
+      font-size: 0.8rem;
+      line-height: 1.35;
+      white-space: pre;
     }
+    .demo-frame .dim    { color: var(--muted); }
+    .demo-frame .accent { color: var(--green); }
+    .demo-frame .mode   { background: var(--green); color: var(--bg); }
 
     /* ── Features ── */
     .features-section { padding: 3rem 0; border-top: 1px solid var(--border); }
@@ -274,15 +282,15 @@
   <section class="hero">
     <h1>ttree</h1>
     <p class="tagline">
-      A terminal UI for managing tmux sessions — tree navigation,
-      live pane preview, and full mouse support.
+      A terminal UI that tiles live tmux windows the way i3 tiles
+      application windows — nested splits, tabs and stacks, on one screen.
     </p>
 
     <div class="badge-row">
       <span class="badge green">Rust</span>
       <span class="badge cyan">Ratatui</span>
       <span class="badge">tmux</span>
-      <span class="badge">~1800 LOC</span>
+      <span class="badge">control mode</span>
     </div>
 
     <div class="install-block">
@@ -294,8 +302,17 @@
 
   <!-- Demo -->
   <section class="demo-section">
-    <img class="demo-img" id="demo-area" src="screenshot.png"
-         alt="ttree showing the session tree and a live pane preview" />
+    <pre class="demo-frame" id="demo-area" aria-label="a ttree frame: an editor beside a stack of two panes, with the stack's header above them"><span class="dim">┌</span> nvim <span class="dim">─────────────────────────────────┌</span><span class="accent">▌</span><b>▾ claude</b>
+<span class="dim">│</span>  1 fn main() {                        <span class="dim">│</span> <span class="dim">▸ cargo</span>
+<span class="dim">│</span>  2     ttree::run()                   <span class="dim">│</span><span class="dim">──────────────────────</span>
+<span class="dim">│</span>  3 }                                  <span class="dim">│┌</span> claude <span class="dim">────────────┐</span>
+<span class="dim">│</span>                                       <span class="dim">││</span>&gt; what changed in the last  <span class="dim">│</span>
+<span class="dim">│</span>                                       <span class="dim">││</span>  commit?                   <span class="dim">│</span>
+<span class="dim">│</span>                                       <span class="dim">││</span>                            <span class="dim">│</span>
+<span class="dim">│</span>                                       <span class="dim">││</span>Reading engine.rs           <span class="dim">│</span>
+<span class="dim">│</span>                                       <span class="dim">││</span>                            <span class="dim">│</span>
+<span class="dim">└──────────────────────────────────────┘└─────────────────────────┘</span>
+<span class="mode"> NORMAL </span> hjkl focus  HJKL move  Enter interact  %/" split  w/s tab/stack</pre>
   </section>
 
   <!-- Features -->
@@ -303,34 +320,34 @@
     <h2>Features</h2>
     <div class="features">
       <div class="feature">
-        <div class="icon">🌲</div>
-        <h3>Tree navigation</h3>
-        <p>Browse sessions → windows → panes in a collapsible sidebar. Smart collapsing hides the hierarchy for simple sessions.</p>
+        <div class="icon">🪟</div>
+        <h3>Tiling, not switching</h3>
+        <p>Arbitrarily nested splits, tab groups and stacks, all on one screen. Splits come out even, and panes you have resized keep their proportions when another arrives.</p>
       </div>
       <div class="feature">
-        <div class="icon">👁</div>
-        <h3>Live pane preview</h3>
-        <p>Embedded PTY renders the active pane in real time. Click any session in the sidebar to switch — without leaving preview mode.</p>
+        <div class="icon">🖼</div>
+        <h3>Real tmux windows</h3>
+        <p>Every pane is a tmux window, so it outlives ttree and any plain tmux client can still attach to it. One control-mode connection streams them all at once.</p>
       </div>
       <div class="feature">
         <div class="icon">🖱</div>
-        <h3>Full mouse support</h3>
-        <p>Click to select, scroll to navigate, drag the divider to resize the sidebar. In the preview, the mouse is passed straight through to tmux: click a pane, drag to select, scroll the scrollback.</p>
+        <h3>Mouse and keyboard</h3>
+        <p>Click to focus, click a tab, drag a border to resize, drag a pane by its frame to re-parent it. In normal mode plain keys arrange panes; <code>Enter</code> goes into one and your tmux prefix comes back out.</p>
       </div>
       <div class="feature">
         <div class="icon">💾</div>
-        <h3>Persistent state</h3>
-        <p>Selection, expanded nodes, and sidebar width are saved to disk and restored on next launch.</p>
+        <h3>Reattach, or restore</h3>
+        <p>The layout is saved as you work, so quitting and starting again reattaches to whatever is still running. Named snapshots go further and bring back each pane's directory and program.</p>
       </div>
       <div class="feature">
-        <div class="icon">⌨️</div>
-        <h3>Vim keybindings</h3>
-        <p><code>j</code>/<code>k</code>/<code>h</code>/<code>l</code> for navigation, plus new session, rename, attach, and help.</p>
+        <div class="icon">📥</div>
+        <h3>Import what is running</h3>
+        <p>It runs on your normal tmux server, so an agent or a build already running elsewhere can be pulled in with its process and scrollback intact, and sent back out again.</p>
       </div>
       <div class="feature">
-        <div class="icon">🔄</div>
-        <h3>Real-time sync</h3>
-        <p>Tree state syncs with tmux every 200 ms — new panes and closed sessions appear automatically.</p>
+        <div class="icon">🗂</div>
+        <h3>Workspaces</h3>
+        <p>Every session it tiles is a workspace; <code>1</code>-<code>9</code> switch between them, and <code>m</code> sends a pane to another one, still running.</p>
       </div>
     </div>
   </section>
@@ -340,20 +357,21 @@
     <h2>Keybindings</h2>
     <table class="key-table">
       <tbody>
-        <tr><td class="key"><kbd>j</kbd> / <kbd>↓</kbd></td><td>Move selection down</td></tr>
-        <tr><td class="key"><kbd>k</kbd> / <kbd>↑</kbd></td><td>Move selection up</td></tr>
-        <tr><td class="key"><kbd>h</kbd> / <kbd>←</kbd></td><td>Collapse node / jump to parent</td></tr>
-        <tr><td class="key"><kbd>l</kbd> / <kbd>→</kbd></td><td>Expand node / jump to first child</td></tr>
-        <tr><td class="key"><kbd>Space</kbd></td><td>Toggle expand/collapse</td></tr>
-        <tr><td class="key"><kbd>Enter</kbd></td><td>Open live preview panel</td></tr>
-        <tr><td class="key"><kbd>a</kbd></td><td>Attach to selected session / window / pane</td></tr>
-        <tr><td class="key"><kbd>n</kbd></td><td>Create new session</td></tr>
-        <tr><td class="key"><kbd>r</kbd></td><td>Rename selected session</td></tr>
-        <tr><td class="key"><kbd>Ctrl+P</kbd></td><td>Toggle focus between tree and preview</td></tr>
+        <tr><td class="key"><kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd></td><td>Focus the pane that way</td></tr>
+        <tr><td class="key"><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>Move the focused pane that way</td></tr>
+        <tr><td class="key"><kbd>%</kbd> / <kbd>&quot;</kbd></td><td>Split beside / below</td></tr>
+        <tr><td class="key"><kbd>w</kbd> / <kbd>s</kbd></td><td>Make a container tabbed / stacked</td></tr>
+        <tr><td class="key"><kbd>e</kbd></td><td>Flip a split's direction</td></tr>
+        <tr><td class="key"><kbd>r</kbd></td><td>Resize mode: <kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> move the border</td></tr>
+        <tr><td class="key"><kbd>a</kbd> / <kbd>d</kbd></td><td>Select the container around the pane, and back down</td></tr>
+        <tr><td class="key"><kbd>Enter</kbd></td><td>Go into the focused pane; <kbd>Ctrl+B</kbd> <kbd>d</kbd> comes back out</td></tr>
+        <tr><td class="key"><kbd>,</kbd></td><td>Name the pane's tmux window, or the selected container</td></tr>
+        <tr><td class="key"><kbd>:</kbd></td><td>Run one tmux command on this server</td></tr>
+        <tr><td class="key"><kbd>Tab</kbd> / <kbd>W</kbd></td><td>Sidebar: the server's sessions, or the workspaces</td></tr>
+        <tr><td class="key"><kbd>S</kbd> / <kbd>R</kbd></td><td>Save a named snapshot / restore one</td></tr>
+        <tr><td class="key"><kbd>x</kbd></td><td>Close the pane or container (asks first)</td></tr>
         <tr><td class="key"><kbd>?</kbd></td><td>Help overlay</td></tr>
-        <tr><td class="key"><kbd>q</kbd></td><td>Quit</td></tr>
-        <tr><td class="key"><kbd>Ctrl+B</kbd> <kbd>d</kbd></td><td>(Preview mode) Return to tree</td></tr>
-        <tr><td class="key"><kbd>Ctrl+B</kbd> <kbd>…</kbd></td><td>(Preview mode) Pass prefix key to tmux</td></tr>
+        <tr><td class="key"><kbd>q</kbd></td><td>Quit, leaving every pane running in tmux</td></tr>
       </tbody>
     </table>
   </section>
@@ -366,9 +384,9 @@
       <li><a href="https://ratatui.rs">ratatui</a> — TUI framework</li>
       <li><a href="https://tokio.rs">tokio</a> — async runtime</li>
       <li><a href="https://docs.rs/crossterm">crossterm</a> — terminal event handling</li>
-      <li><a href="https://docs.rs/portable-pty">portable-pty</a> — PTY spawning for live preview</li>
-      <li><a href="https://docs.rs/vt100">vt100</a> + <a href="https://docs.rs/tui-term">tui-term</a> — VT100 parsing and rendering</li>
-      <li><a href="https://docs.rs/indexmap">indexmap</a> — ordered session/window/pane collections</li>
+      <li><a href="https://docs.rs/vt100">vt100</a> + <a href="https://docs.rs/tui-term">tui-term</a> — a parsed screen per pane, and drawing it</li>
+      <li><a href="https://docs.rs/slotmap">slotmap</a> + <a href="https://docs.rs/tachyonfx">tachyonfx</a> — the container tree, and its transitions</li>
+      <li><a href="https://docs.rs/portable-pty">portable-pty</a> — a terminal of its own for the end-to-end tests</li>
     </ul>
   </section>
 

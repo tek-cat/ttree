@@ -93,9 +93,7 @@ impl Theme {
 }
 
 /// Read one global tmux option from a specific server, falling back to window
-/// scope for the options older tmux exposes only there. Mirrors
-/// [`crate::tmux_client::Tmux::show_option_global`], which is still what
-/// ttree's own ambient-socket callers use.
+/// scope for the options older tmux exposes only there.
 async fn show_option(socket: &TmuxSocket, name: &str) -> Option<String> {
     for scope in ["-gv", "-gwv"] {
         if let Ok(val) = tmux_socket::run(socket, &["show-options", scope, name]).await {

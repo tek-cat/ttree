@@ -3,9 +3,8 @@ use anyhow::{anyhow, Result};
 use crate::tmux_socket::TmuxSocket;
 
 /// Mutating tmux commands: everything that creates, renames or destroys a
-/// session, window or pane. Read-only queries stay in `tmux_client.rs`; keeping
-/// the destructive calls together means the target guard below only has to be
-/// audited in one file.
+/// session, window or pane. Keeping the destructive calls together means the
+/// target guard below only has to be audited in one file.
 ///
 /// Each call has an `_on` form naming the server. ttree runs on whatever
 /// server `tmux` picks by itself; ttree-tile may be on `-L`/`-S`, and a kill
