@@ -5005,6 +5005,32 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_container_lands_in_the_tree_without_tmux() {
+        // Naming a container is a tree change, so it goes through `arrange`
+        // like every other one, and a test that never touches tmux can watch
+        // it happen. While it lived in `Engine::apply` instead, the same
+        // action mutated the tree from two places depending on its target, and
+        // nothing at this level could see the container half at all.
+        let (mut ws, mut ui, _a, _b, _c, group) = group_selected();
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        for ch in "agents".chars() {
+            press(&mut ws, &mut ui, KeyCode::Char(ch));
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.container(group).map(|c| c.label()), Some("agents (2)".to_string()));
+
+        // Emptied, it goes back to naming itself after its layout.
+        press(&mut ws, &mut ui, KeyCode::Char(','));
+        for _ in 0.."agents".len() {
+            press(&mut ws, &mut ui, KeyCode::Backspace);
+        }
+        press(&mut ws, &mut ui, KeyCode::Enter);
+        settle(&mut ws, &mut ui);
+        assert_eq!(ws.tree.container(group).map(|c| c.label()), Some("tabbed (2)".to_string()));
+    }
+
+    #[test]
     fn clicking_the_mode_label_on_a_selected_group_enters_its_pane() {
         let (mut ws, mut ui, _a, _b, c, _group) = group_selected();
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 3, 29));

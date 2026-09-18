@@ -362,11 +362,15 @@ impl Engine {
         // Reattach to what is still running. A pane whose window is gone is not
         // brought back by itself: starting programs happens only when the user
         // restores a snapshot.
+        let mut tagged = false;
         for info in live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
                 self.adopt(id, info);
-                self.ensure_key(id, info).await;
+                tagged |= self.ensure_key(id, info);
             }
+        }
+        if tagged {
+            self.settle().await;
         }
         let gone = plan.respawn.len();
         for id in plan.respawn {
@@ -657,7 +661,8 @@ impl Engine {
     async fn spawn_first_leaf(&mut self) -> Result<()> {
         let key = crate::restore::new_key();
         let (window, pane) = self.new_window(&[], None, &key).await?;
-        self.tag_window(&window, &key).await;
+        self.tag_window(&window, &key);
+        self.settle().await;
         self.starter = Some(window.clone());
         let root = self.tree.root;
         let mut leaf = Leaf::new(window, pane.clone());
@@ -704,7 +709,8 @@ impl Engine {
         };
         let cwd = cwd.filter(|dir| std::path::Path::new(dir).is_dir());
         let (window, pane) = self.new_window(&command, cwd.as_deref(), &key).await?;
-        self.tag_window(&window, &key).await;
+        self.tag_window(&window, &key);
+        self.settle().await;
         let content = self.tree.leaf(id).map(|l| content_rect(l.rect)).unwrap_or_default();
         if let Some(leaf) = self.tree.leaf_mut(id) {
             leaf.window = window;
@@ -743,7 +749,8 @@ impl Engine {
                 let key = crate::restore::new_key();
                 let spawn: Vec<String> = command.iter().cloned().collect();
                 let (window, pane) = self.new_window(&spawn, None, &key).await?;
-                self.tag_window(&window, &key).await;
+                self.tag_window(&window, &key);
+                self.settle().await;
                 let mut leaf = Leaf::new(window, pane.clone());
                 leaf.command = command;
                 leaf.key = key;
@@ -875,16 +882,10 @@ impl Engine {
                 self.windows_stale = true;
             }
             Action::Rename { node, name } => {
-                // A container's name is ttree-tile's own: nothing in tmux
-                // holds it, so it lives in the tree and is saved with the
-                // layout, and an empty one goes back to `splitv (2)`.
-                if self.tree.set_name(node, &name) {
-                    if name.trim().is_empty() {
-                        self.note("the container is named after its layout again".into());
-                    }
-                    self.layout_unsaved = Some(Instant::now());
-                    return Ok(());
-                }
+                // A container never reaches here: `arrange` named it and
+                // returned. What is left is a pane, whose name is its tmux
+                // window's, so that nothing in ttree-tile has to hold a label
+                // tmux would overwrite the next time it auto-renamed.
                 let Some(window) =
                     self.tree.leaf(node).map(|l| l.window.clone()).filter(|w| !w.is_empty())
                 else {
@@ -1274,10 +1275,11 @@ impl Engine {
             Ok(l) => l,
             Err(_) => return,
         };
+        let mut tagged = false;
         for info in &live {
             match self.tree.leaf_by_window(&info.window) {
                 Some(id) => {
-                    self.ensure_key(id, info).await;
+                    tagged |= self.ensure_key(id, info);
                     let changed = self
                         .tree
                         .leaf(id)
@@ -1295,7 +1297,7 @@ impl Engine {
                     leaf.panes = info.panes;
                     let root = self.tree.root;
                     let id = self.tree.push_leaf(root, leaf);
-                    self.ensure_key(id, info).await;
+                    tagged |= self.ensure_key(id, info);
                     let content = content_rect(self.area);
                     self.open_screen(&info.pane, content.height.max(1), content.width.max(1));
                     self.tree.mark_dirty(id);
@@ -1303,6 +1305,10 @@ impl Engine {
                     self.layout_unsaved = Some(Instant::now());
                 }
             }
+        }
+        // One reply covers every tag queued above it.
+        if tagged {
+            self.settle().await;
         }
         // Leaves whose window is no longer listed close, even if we somehow
         // missed the notification for them.
@@ -1401,16 +1407,20 @@ impl Engine {
 
     /// Give a pane its stable key if it has none, and make sure its window
     /// carries it, so a later start can tell this window from a reused id.
-    async fn ensure_key(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) {
-        let Some(leaf) = self.tree.leaf_mut(id) else { return };
+    /// Returns whether a tag went out, so a caller tagging a whole list can
+    /// flush once at the end of it.
+    fn ensure_key(&mut self, id: NodeId, info: &tmux_tile::WindowInfo) -> bool {
+        let Some(leaf) = self.tree.leaf_mut(id) else { return false };
         if leaf.key.is_empty() {
             leaf.key = crate::restore::new_key();
             self.layout_unsaved = Some(Instant::now());
         }
         let key = leaf.key.clone();
-        if info.key != key {
-            self.tag_window(&info.window, &key).await;
+        if info.key == key {
+            return false;
         }
+        self.tag_window(&info.window, &key);
+        true
     }
 
     /// Record where a pane is and what it is running. A program that is
@@ -1429,18 +1439,21 @@ impl Engine {
 
     /// Put a pane's key on its window, where a later start can check it.
     ///
-    /// Waited for, not sent and forgotten. `send` queues the command for the
-    /// writer task, so quitting right after a split dropped the client with
-    /// the tag still in that queue: the layout was saved with a key tmux had
-    /// never stored, and the next start read the window's key, found none, and
-    /// treated the pane as gone. It came back appended at the root rather than
-    /// where it had been.
-    async fn tag_window(&self, window: &str, key: &str) {
+    /// Queued, and then flushed with [`Engine::settle`] before anything can
+    /// save that key. The two halves matter: a queued command is only in the
+    /// writer task's channel, so a client dropped with a tag still in it left
+    /// the window untagged while the layout file claimed a key, and the next
+    /// start called that pane gone and appended its window at the root. One
+    /// awaited reply covers every tag sent before it, since the connection is
+    /// FIFO, which is why this queues rather than waiting per window: a
+    /// workspace of twenty untagged windows would otherwise start with twenty
+    /// round trips in a row.
+    fn tag_window(&self, window: &str, key: &str) {
         if window.is_empty() || key.is_empty() {
             return;
         }
         if let Some(ctl) = &self.ctl {
-            let _ = ctl.command(tmux_tile::tag_window_cmd(window, key)).await;
+            let _ = ctl.send(tmux_tile::tag_window_cmd(window, key));
         }
     }
 
@@ -1466,11 +1479,16 @@ impl Engine {
                 return;
             }
         };
+        let mut tagged = false;
         for info in &live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
-                self.ensure_key(id, info).await;
+                tagged |= self.ensure_key(id, info);
                 self.capture_programs(id, info);
             }
+        }
+        // Before the file that names those keys is written.
+        if tagged {
+            self.settle().await;
         }
         let snapshot =
             persist::to_snapshot(&self.tree, &name, &self.session.name, self.sidebar.clone());
@@ -1549,11 +1567,15 @@ impl Engine {
             })
             .count();
         let old = std::mem::replace(&mut self.tree, tree);
+        let mut tagged = false;
         for info in &live {
             if let Some(id) = self.tree.leaf_by_window(&info.window) {
                 self.adopt(id, info);
-                self.ensure_key(id, info).await;
+                tagged |= self.ensure_key(id, info);
             }
+        }
+        if tagged {
+            self.settle().await;
         }
         let respawned = plan.respawn.len();
         for id in plan.respawn {
@@ -1691,6 +1713,16 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         Action::ReparentIntoGroup { id, target, layout } => {
             tree.reparent_into_group(*id, *target, *layout)
         }
+        // A container's name is ttree-tile's own, so naming one is a tree
+        // change like any other and belongs here, where which node an action
+        // acts on is unit tested. A leaf's name is its tmux window's, which
+        // needs the connection, so `Engine::apply` keeps that half.
+        Action::Rename { node, name } => {
+            if !tree.set_name(*node, name) {
+                return None;
+            }
+            true
+        }
         Action::Split { .. }
         | Action::Close
         | Action::CloseNode(_)
@@ -1702,7 +1734,6 @@ pub fn arrange(tree: &mut Tree, action: &Action) -> Option<bool> {
         | Action::RunCommand(_)
         | Action::RenameTarget { .. }
         | Action::KillTarget(_)
-        | Action::Rename { .. }
         | Action::Unpack
         | Action::UnpackAll
         | Action::Input(_)

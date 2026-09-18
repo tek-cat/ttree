@@ -190,8 +190,12 @@ directly by tests without going through a command line at all.
   the tree, travels to followers inside the tree snapshot and is saved in the
   layout file and in snapshots (`#[serde(default)]`, so older files load). An
   empty name clears it. `Tree::set_name` answers whether the node was a
-  container at all, which is how the engine's one `Action::Rename` arm tells
-  the two kinds of rename apart.
+  container at all, which is how `Action::Rename` tells the two kinds apart:
+  a container is named in `engine::arrange`, the tree-only half, like every
+  other tree change, and only a pane's name falls through to `Engine::apply`
+  and tmux. While the container half lived in `apply`, one action mutated the
+  tree from two places and no app-level test could watch the half that needs
+  no tmux.
 - **A pane's name is its tmux window's name.** Renaming (`,`) runs
   `rename-window -- <name>`, which also turns `automatic-rename` off for that
   window, and the `%window-renamed` notification keeps the leaf title in step.
@@ -212,16 +216,19 @@ directly by tests without going through a command line at all.
 - **Window ids are not identities.** tmux numbers windows from `@0` again
   after its server restarts, so each window carries its pane's key in the
   `@ttree_tile_key` user option and a saved pane is matched on id and key.
-  The key goes on the window with a command that is waited for, never
-  `ControlClient::send`, which only queues one for the writer task. The layout
-  is written from the tree, so a queued tag means a file claiming a key tmux
-  has not stored, and the next start reads the window, finds none, calls that
-  pane gone and appends its window at the root instead of putting it back.
-  `Engine::settle` covers the ordinary ways out (quitting, a signal, a
-  workspace switch all wait for one reply, which by FIFO means everything
-  before it has run), but nothing covers a client that simply stops: a panic,
-  a SIGKILL, or a test dropping the engine, which is how this surfaced as a
-  rare `a_saved_layout_comes_back_and_reattaches_to_the_same_windows` failure.
+  `tag_window` queues that option with `ControlClient::send` and something
+  then waits: `Engine::settle`, once, before anything can save the key. Both
+  halves matter. A queued command only sits in the writer task's channel, and
+  the layout is written from the tree, so a file can claim a key tmux has not
+  stored; the next start reads the window, finds none, calls that pane gone
+  and appends its window at the root instead of putting it back. And the wait
+  is one reply for a whole list rather than one per window, because the
+  connection is FIFO and a workspace of twenty untagged windows would
+  otherwise start with twenty round trips in a row. `settle` already covered
+  the ordinary ways out (quitting, a signal, a workspace switch), but nothing
+  covered a client that simply stops: a panic, a SIGKILL, or a test dropping
+  the engine, which is how this surfaced as a rare
+  `a_saved_layout_comes_back_and_reattaches_to_the_same_windows` failure.
   Its shape (`0.17/0.50/0.33` where a nested pair had been) is one leaf
   re-appended, and both of its assertions now print every window and its key,
   because that is what the diagnosis turned on. The rule for anything whose
