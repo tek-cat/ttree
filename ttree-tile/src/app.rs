@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::engine::{Action, Engine, Status};
 use crate::fx::Animations;
+use crate::guard;
 use crate::hit::{Drag, Hit};
 use crate::keymap::{Command, Mode};
 use crate::render::{Areas, Prompt, RenderCtx, SidebarCtx};
@@ -959,8 +960,19 @@ fn on_key(ws: &mut dyn Workspace, ui: &mut UiState, key: KeyEvent) {
                     PromptFor::Rename(node) => ws.request(Action::Rename { node, name: value }),
                     // An empty name saves under the session's name.
                     PromptFor::Snapshot => ws.request(Action::SaveSnapshot(value)),
+                    // This is the one place ttree-tile runs a command it did
+                    // not compose, and some of tmux's end what is running, so
+                    // those are put as the question `x` asks before a close.
+                    // Here rather than in the engine: only the instance holding
+                    // the keyboard can get an answer.
                     PromptFor::Command if !value.is_empty() => {
-                        ws.request(Action::RunCommand(value));
+                        let danger = guard::danger(&value, ws.session(), ws.tree().leaves().len());
+                        match danger {
+                            Some(danger) => {
+                                ui.confirm = Some((danger.question, Action::RunCommand(value)));
+                            }
+                            None => ws.request(Action::RunCommand(value)),
+                        }
                     }
                     PromptFor::Command => {}
                     // Unlike a pane, a session or window from this view has no
@@ -4973,6 +4985,54 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Esc);
         assert!(ws.asked.is_empty(), "{:?}", ws.asked);
         assert!(ui.prompt.is_none());
+    }
+
+    /// Type a line at the command prompt and submit it.
+    fn run_command(ws: &mut TestWs, ui: &mut UiState, line: &str) {
+        press(ws, ui, KeyCode::Char(':'));
+        for c in line.chars() {
+            press(ws, ui, KeyCode::Char(c));
+        }
+        press(ws, ui, KeyCode::Enter);
+    }
+
+    #[test]
+    fn a_command_that_would_end_the_workspace_asks_first() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        run_command(&mut ws, &mut ui, "kill-session");
+        let (question, action) = ui.confirm.clone().expect("kill-session asks first");
+        // The question says what goes, since "are you sure?" is not information.
+        assert!(question.contains("this workspace (test)"), "{question}");
+        assert!(question.contains("2 panes"), "{question}");
+        assert_eq!(action, Action::RunCommand("kill-session".into()));
+        assert!(ws.asked.is_empty(), "nothing runs until it is answered");
+    }
+
+    #[test]
+    fn yes_runs_the_command_the_question_was_about() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        run_command(&mut ws, &mut ui, "kill-session");
+        press(&mut ws, &mut ui, KeyCode::Char('y'));
+        // Asked, not refused: the command tmux would have run is the one that runs.
+        assert_eq!(ws.asked, vec![Action::RunCommand("kill-session".into())]);
+        assert!(ui.confirm.is_none());
+    }
+
+    #[test]
+    fn anything_but_yes_drops_the_guarded_command() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        run_command(&mut ws, &mut ui, "kill-server");
+        press(&mut ws, &mut ui, KeyCode::Char('n'));
+        assert!(ws.asked.is_empty(), "{:?}", ws.asked);
+        assert!(ui.confirm.is_none(), "the question is answered either way");
+    }
+
+    #[test]
+    fn a_harmless_command_is_not_asked_about() {
+        let (mut ws, mut ui, _a, _b) = two_panes();
+        run_command(&mut ws, &mut ui, "new-window");
+        assert!(ui.confirm.is_none(), "nothing to lose, nothing to ask");
+        assert_eq!(ws.asked, vec![Action::RunCommand("new-window".into())]);
     }
 
     #[test]

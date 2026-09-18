@@ -27,8 +27,11 @@ ttree --fresh          # ignore the saved layout and start from one pane
   `resize-pane` does), `x` closes a pane (asking first), `:` runs one tmux command on this server
   (tmux's own prompt is drawn by tmux's client, which a control client never
   sees, so ttree asks for the command itself and puts what it printed in the
-  bar), `q` quits, `?` lists the rest. Repeated splits come out even; panes you have resized keep their
-  proportions when another is added. `,` renames a pane (tmux's own binding):
+  bar; one that would end what is running, `kill-session`, `kill-server`,
+  `kill-pane` and the like however tmux spells them, is asked about first, in a
+  question naming what would go), `q` quits, `?` lists the rest. Repeated
+  splits come out even; panes you have resized keep their proportions when
+  another is added. `,` renames a pane (tmux's own binding):
   it renames the tmux window, so the name sticks and shows in plain tmux too,
   and an empty name goes back to automatic naming. With a container selected
   (`a` climbs to it, `d` goes back down), the same key names the container:

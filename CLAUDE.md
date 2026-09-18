@@ -317,14 +317,23 @@ directly by tests without going through a command line at all.
   can add or kill windows, so one that does is adopted rather than staying
   invisible. A command holding a line break is refused whole rather than
   running its first half, since control mode would take the rest as a second
-  command. What it does *not* do is guard the command: `:kill-session` with
-  no target kills the workspace and every pane in it, where the sessions
-  view's `x` refuses that and `x` on a pane asks first. Deliberate. This is
-  tmux's prompt, and tmux's own `:` has no guard either; a partial one
-  (`kill-session` but not `kill-server`, `kill-window -a`, `set -g
-  default-command`) would only promise a safety it cannot keep. The session
-  ending is already handled the way any other ending is: `%exit` arrives, the
-  layout is saved, and ttree-tile says the workspace is over.
+  command. Before it runs, `guard.rs` classifies what the line would end, and
+  a destructive one is put as the question `x` asks before closing a pane:
+  `kill-session` with no target names this workspace and how many panes are in
+  it, `kill-server` says it reaches every other session on the server too,
+  `respawn-pane` only with `-k`, since without it tmux refuses a pane that
+  still has a process. Asked, not refused, because this is tmux's prompt and a
+  prompt that will not run tmux's commands is a lie. Matching is the whole
+  difficulty: tmux resolves a command from its full name, from an alias
+  (`killp`) or from any unambiguous prefix (`kill-ses`), and takes `;` as a
+  second command, so the guard splits the line and counts every prefix, which
+  over-matches (`k` is a prefix of all four `kill-*`) in the one safe
+  direction: over-matching costs a keypress and under-matching costs somebody's
+  build. The guard is in the UI, not the engine, because a confirmation is a
+  thing only the instance holding the keyboard can obtain; a follower asks its
+  own user and forwards the same `RunCommand` on a yes. The session ending is
+  still handled the way any other ending is: `%exit` arrives, the layout is
+  saved, and ttree-tile says the workspace is over.
 - **One marker for every header row.** A tab reads like a stack row: `▾`
   is the child on screen, `▸` is one that is not, in the strip as in the
   list. The styles say it too, but a theme with little contrast, or a
