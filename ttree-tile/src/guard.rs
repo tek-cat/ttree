@@ -17,6 +17,14 @@
 //! counts here, which over-matches (`k` is a prefix of all four `kill-*`) in
 //! the only direction that is safe: the cost of over-matching is one keypress,
 //! and the cost of under-matching is somebody's build.
+//!
+//! What this cannot see, by construction, is a kill reached indirectly:
+//! `run-shell "tmux kill-server"`, `confirm-before kill-session`, `if-shell`,
+//! or a `source-file` whose file holds any of them. Only the first word of
+//! each command is classified. Guarding those would mean interpreting tmux's
+//! command language rather than reading it, and the accident this exists to
+//! catch (typing `kill-session` at a prompt meant for `new-window`) is not
+//! reached by writing `run-shell` first.
 
 /// A command worth asking about, and what it would take with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +42,7 @@ const GUARDED: &[(&str, &[&str])] = &[
     ("kill-pane", &["killp"]),
     ("respawn-window", &["respawnw"]),
     ("respawn-pane", &["respawnp"]),
+    ("unlink-window", &["unlinkw"]),
 ];
 
 /// Whether `word` is how tmux would spell `name`: the name itself, one of its
@@ -187,22 +196,22 @@ fn one(command: &str, session: &str, panes: usize) -> Option<Danger> {
                 .to_string()
         }
         "kill-session" => match (&target, all) {
-            (_, true) => "that kills every session on this server but one, yours included. \
+            (_, true) => "That ends every session on this server but one, yours included. \
                           Run it?"
                 .to_string(),
             (None, false) => format!("kill-session with no target ends {here}. Run it?"),
             (Some(t), false) if is_own_session(t, session) => {
-                format!("that ends {here}. Run it?")
+                format!("That ends {here}. Run it?")
             }
             (Some(t), false) => {
-                format!("that ends the session {t} and everything running in it. Run it?")
+                format!("That ends the session {t} and everything running in it. Run it?")
             }
         },
         "kill-window" | "kill-pane" => {
             let what = if guarded.0 == "kill-window" { "window" } else { "pane" };
             match (&target, all) {
                 (_, true) => {
-                    format!("that closes every {what} but one, and the processes in them. Run it?")
+                    format!("That closes every {what} but one, and the processes in them. Run it?")
                 }
                 (None, false) => format!(
                     "{} with no target closes the current {what} of {session}, and what is \
@@ -210,16 +219,22 @@ fn one(command: &str, session: &str, panes: usize) -> Option<Danger> {
                     guarded.0
                 ),
                 (Some(t), false) => {
-                    format!("that closes {t} and what is running in it. Run it?")
+                    format!("That closes {t} and what is running in it. Run it?")
                 }
             }
+        }
+        // `-k` kills a window that is linked nowhere else; without it tmux
+        // refuses rather than leaving it homeless, so nothing is lost.
+        "unlink-window" if has_flag(&words, 'k') => {
+            let which = target.clone().unwrap_or_else(|| "the current window".to_string());
+            format!("That closes {which} and what is running in it. Run it?")
         }
         // Only `-k` kills what is running; without it tmux refuses a pane that
         // still has a process, so there is nothing to warn about.
         "respawn-window" | "respawn-pane" if has_flag(&words, 'k') => {
             let what = if guarded.0 == "respawn-window" { "window" } else { "pane" };
             let which = target.clone().unwrap_or_else(|| format!("the current {what}"));
-            format!("that kills what is running in {which} and starts it again. Run it?")
+            format!("That kills what is running in {which} and starts it again. Run it?")
         }
         _ => return None,
     };
@@ -295,6 +310,15 @@ mod tests {
         // `-a` is the one that reaches sessions nobody named.
         assert!(ask("kill-session -a").unwrap().contains("every session on this server but one"));
         assert!(ask("kill-window -a").unwrap().contains("every window but one"));
+    }
+
+    #[test]
+    fn unlink_window_is_only_dangerous_with_k() {
+        // Without `-k` tmux refuses to leave a window linked nowhere, so
+        // nothing is lost; with it, the window and its process go.
+        assert_eq!(ask("unlink-window"), None);
+        assert!(ask("unlink-window -k").unwrap().contains("the current window"));
+        assert!(ask("unlinkw -k -t @4").unwrap().contains("@4"));
     }
 
     #[test]

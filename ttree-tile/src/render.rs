@@ -696,9 +696,17 @@ fn draw_sidebar(frame: &mut Frame, ctx: &RenderCtx, rect: Rect) {
 }
 
 fn draw_confirm(frame: &mut Frame, area: Rect, question: &str, theme: &Theme) {
-    let text = format!(" {question}  [y/N]");
-    let width = (text.chars().count() as u16 + 2).min(area.width).max(20.min(area.width));
-    let height = 3u16.min(area.height);
+    // Wrapped, with the answer on a line of its own. This was one line
+    // truncated to the box, which was fine for "Close htop and its 1 pane?"
+    // and not for the question a guarded tmux command asks: those run past a
+    // hundred columns, and the first thing the truncation took was the
+    // `[y/N]` that says how to answer.
+    let width = 56u16.min(area.width).max(20.min(area.width));
+    let inner = usize::from(width.saturating_sub(4)).max(1);
+    let mut lines: Vec<Line> =
+        wrap_columns(question, inner).into_iter().map(|l| Line::from(format!(" {l}"))).collect();
+    lines.push(Line::from(" [y/N]"));
+    let height = (lines.len() as u16).saturating_add(2).min(area.height);
     let rect = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
@@ -707,11 +715,37 @@ fn draw_confirm(frame: &mut Frame, area: Rect, question: &str, theme: &Theme) {
     );
     frame.render_widget(Clear, rect);
     frame.render_widget(
-        Paragraph::new(truncate(&text, width.saturating_sub(2) as usize))
+        Paragraph::new(lines)
             .style(Style::default().fg(theme.icon))
             .block(Block::default().borders(Borders::ALL).title(" Confirm ")),
         rect,
     );
+}
+
+/// Break a line into lines of at most `width` columns, on spaces.
+///
+/// A word longer than the width is left alone rather than cut: a path or an
+/// id is more use whole and overflowing than neatly halved.
+fn wrap_columns(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let extra = if line.is_empty() { 0 } else { 1 };
+        if !line.is_empty() && columns(&line) + extra + columns(word) > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn draw_prompt(frame: &mut Frame, area: Rect, prompt: &Prompt, theme: &Theme) {
@@ -1233,6 +1267,33 @@ mod tests {
             terms.ensure(pane, 22, 38);
         }
         Harness { tree, terms, selection: None }
+    }
+
+    #[test]
+    fn a_long_question_keeps_its_answer_on_screen() {
+        // The questions a guarded tmux command asks run past a hundred
+        // columns. As one truncated line, the first thing cut was the `[y/N]`
+        // telling the user how to answer it.
+        let (h, _a, _b) = harness();
+        let question = crate::guard::danger("kill-window", "ttree-tile", 4)
+            .expect("kill-window is guarded")
+            .question;
+        assert!(question.len() > 80, "the case this is about: {question}");
+        let out = draw_with(
+            &h,
+            Rect::new(0, 0, 80, 24),
+            Mode::Normal,
+            None,
+            false,
+            sidebar::Prefs { visible: false, ..sidebar::Prefs::default() },
+            &[],
+            None,
+            Some(&question),
+        );
+        assert!(out.contains("[y/N]"), "no way to answer it:\n{out}");
+        // Wrapped rather than cut: the last word of the question survives too.
+        let last = question.split_whitespace().next_back().unwrap();
+        assert!(out.contains(last), "the question was cut at {last:?}:\n{out}");
     }
 
     #[test]
