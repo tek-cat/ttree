@@ -286,10 +286,14 @@ impl LeafTerm {
         // that was out went with the old connection: keeping the view would
         // leave the pane waiting for a reply that never comes.
         self.history = None;
-        // Held bytes and an open update belonged to the screen just replaced,
-        // and the capture is UTF-8 rather than whatever set the pane was in.
+        // Held bytes and an open update belonged to the screen just replaced.
+        // The designated character set is not one of them: it belongs to the
+        // program, which a reseed does not restart, and nothing re-announces
+        // it. Clearing it here left an ncurses program that had designated
+        // graphics once, long ago, drawing `lqqk` as letters again for the
+        // rest of its life. The capture itself never passes through the
+        // translation, so it cannot be confused by a designation either.
         self.sync = SyncScan::default();
-        self.charsets.reset();
         self.held.clear();
         self.held_since = None;
         self.generation += 1;
@@ -575,6 +579,23 @@ mod tests {
         assert!(screen.screen().contents().contains("hello"));
         let t2 = terms.get("%2").unwrap();
         assert_eq!(t2.lock().unwrap().parser.screen().contents().trim(), "");
+    }
+
+    #[test]
+    fn a_reseed_keeps_the_character_set_the_program_designated() {
+        // A program designates the graphics set once and then draws with it
+        // for as long as it runs. A reconnect reseeds the screen but does not
+        // restart the program, and nothing re-announces the designation, so
+        // forgetting it here brought back the bug the translation exists for.
+        let terms = Terms::new();
+        terms.ensure("%1", 24, 80);
+        terms.output("%1", b"\x1b(0");
+        terms.reset("%1", 24, 80, b"seeded");
+
+        terms.output("%1", b"lqqk");
+        let term = terms.get("%1").unwrap();
+        let screen = term.lock().unwrap().parser.screen().contents();
+        assert!(screen.contains("\u{250c}\u{2500}\u{2500}\u{2510}"), "{screen:?}");
     }
 
     #[test]

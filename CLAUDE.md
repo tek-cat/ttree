@@ -479,10 +479,25 @@ directly by tests without going through a command line at all.
   the designated set's graphic bytes into the Unicode the parser can hold. It
   tracks the escape-sequence state to do it, because `m` and `q` are also CSI
   final bytes (`\e[0m` is a reset, not `\e[0└`) and an OSC title can hold any
-  letter; it borrows the chunk unless a byte actually changed, so the common
+  letter. Only an OSC ends on `BEL`, which is an xterm allowance; a DCS, APC,
+  PM or SOS runs to `ST`, so a `BEL` in one of those is payload, and ending
+  the string there dropped the scanner into Ground inside a payload it then
+  rewrote. The designation is the program's, not the screen's, so it survives
+  a reseed: `LeafTerm::reset` clears the held bytes and the open update but
+  not the character set, since nothing re-announces it and an ncurses program
+  that designated graphics once would otherwise draw letters for the rest of
+  its life; it borrows the chunk unless a byte actually changed, so the common
   case costs one pass and no allocation. The designations are passed through
   rather than dropped, since vt100 ignores them and the OSC 52 and
   synchronized-update scanners downstream see exactly what tmux sent.
+- **Whose event it is does not depend on whether it can be sent.**
+  `program_owns_mouse` answers that on its own, from the pane and the mode it
+  asked for, because `encode_mouse` returning `None` (a coordinate the
+  original form cannot name, past column 223) means a report ttree-tile
+  cannot send, not permission to start a selection in a pane whose program is
+  tracking the mouse. Read off the send, a press past that column became a
+  ttree-tile text selection while a press beside it went to the program, so
+  one pane behaved as two.
 - **A mouse report goes out in the form the program asked for.** The gate was
   only ever about the mouse *mode*, so every report was encoded as SGR; a
   program that enabled tracking without `?1006h` cannot read `\e[<0;20;10M`

@@ -44,10 +44,12 @@ enum State {
     EscIntermediate(u8),
     /// Inside `\e[...`, up to its final byte.
     Csi,
-    /// Inside a string: OSC, DCS, APC, PM or SOS, up to `BEL` or `ST`.
-    Str,
+    /// Inside a string: OSC, DCS, APC, PM or SOS. `osc` is whether it is the
+    /// one that `BEL` may end; the others run to `ST`, and a `BEL` in their
+    /// payload is payload.
+    Str { osc: bool },
     /// An `ESC` inside a string, which is `ST` when `\` follows.
-    StrEsc,
+    StrEsc { osc: bool },
 }
 
 /// The parser's view of which sets are designated where.
@@ -140,7 +142,8 @@ impl Charsets {
                     // `(`, `)`, `*`, `+`, and the rest of the intermediates.
                     0x20..=0x2f => State::EscIntermediate(byte),
                     b'[' => State::Csi,
-                    b']' | b'P' | b'X' | b'^' | b'_' => State::Str,
+                    b']' => State::Str { osc: true },
+                    b'P' | b'X' | b'^' | b'_' => State::Str { osc: false },
                     _ => State::Ground,
                 };
                 None
@@ -170,19 +173,23 @@ impl Charsets {
                 }
                 None
             }
-            State::Str => {
+            State::Str { osc } => {
                 self.state = match byte {
-                    0x07 => State::Ground,
-                    0x1b => State::StrEsc,
-                    _ => State::Str,
+                    // Only OSC ends on `BEL`, and only because xterm allows
+                    // it. Ending a DCS or APC there dropped the scanner into
+                    // Ground inside a payload, and the rest of that payload
+                    // was then rewritten as though it were text.
+                    0x07 if osc => State::Ground,
+                    0x1b => State::StrEsc { osc },
+                    _ => State::Str { osc },
                 };
                 None
             }
-            State::StrEsc => {
+            State::StrEsc { osc } => {
                 self.state = match byte {
                     b'\\' => State::Ground,
-                    0x1b => State::StrEsc,
-                    _ => State::Str,
+                    0x1b => State::StrEsc { osc },
+                    _ => State::Str { osc },
                 };
                 None
             }
@@ -240,6 +247,30 @@ mod tests {
 
     fn run(cs: &mut Charsets, input: &str) -> String {
         text(&cs.translate(input.as_bytes()))
+    }
+
+    #[test]
+    fn only_an_osc_ends_on_bel() {
+        // `BEL` ends an OSC because xterm allows it; a DCS, APC, PM or SOS
+        // runs to `ST`, so a `BEL` in one of those is payload. Ending the
+        // string there dropped the scanner into Ground inside the payload and
+        // the rest of it was rewritten as text: exactly what this module
+        // promises never to do to a sequence.
+        let mut cs = Charsets::default();
+        // Graphics designated, so anything wrongly treated as text is visible.
+        assert_eq!(run(&mut cs, "\x1b(0"), "\x1b(0");
+        // A DCS holding a BEL, then the same letters after it.
+        assert_eq!(
+            run(&mut cs, "\x1bPq\x07lqqk\x1b\\"),
+            "\x1bPq\x07lqqk\x1b\\",
+            "a DCS payload was translated"
+        );
+        // Back in Ground, the graphics set is still designated.
+        assert_eq!(run(&mut cs, "lqqk"), "\u{250c}\u{2500}\u{2500}\u{2510}");
+
+        // An OSC still ends on BEL, and text after it is translated again.
+        assert_eq!(run(&mut cs, "\x1b]0;lqqk\x07"), "\x1b]0;lqqk\x07", "a title is not drawing");
+        assert_eq!(run(&mut cs, "x"), "\u{2502}");
     }
 
     #[test]

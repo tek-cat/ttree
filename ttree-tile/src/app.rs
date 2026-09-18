@@ -1606,8 +1606,11 @@ fn on_mouse_n(ws: &mut dyn Workspace, ui: &mut UiState, m: MouseEvent, notches: 
                     } else {
                         ui.mouse_owner = Some(id);
                         // A press the program did not ask for selects text,
-                        // as tmux does with `mouse on`.
-                        if !forward_mouse(ws, id, local, m) {
+                        // as tmux does with `mouse on`. Asked of the pane, not
+                        // of whether a report could be built for this column.
+                        if program_owns_mouse(ws, id, &m.kind) {
+                            forward_mouse(ws, id, local, m);
+                        } else {
                             ui.selection = Some(crate::copy::Selection::new(id, local));
                         }
                     }
@@ -1789,7 +1792,7 @@ fn wheel(
     let notches = notches.max(1);
     match crate::history::wheel(&m.kind, mouse_mode(ws, id)) {
         crate::history::Wheel::Forward => {
-            forward_wheel(ws, id, local, m, notches);
+            forward_mouse_n(ws, id, local, m, notches);
         }
         crate::history::Wheel::Scroll(lines) => {
             ui.dirty = true;
@@ -1806,44 +1809,44 @@ fn wheel(
 /// coordinates, but only if it asked for mouse events at all. Returns whether
 /// it did.
 fn forward_mouse(ws: &mut dyn Workspace, id: NodeId, local: (u16, u16), m: MouseEvent) -> bool {
-    let Some(pane) = ws.tree().leaf(id).map(|l| l.pane.clone()) else { return false };
-    if pane.is_empty() || !should_forward_mouse(&m.kind, mouse_mode(ws, id)) {
+    forward_mouse_n(ws, id, local, m, 1)
+}
+
+/// Whether the program in a pane owns this event at all.
+///
+/// Asked separately from sending it, because the two are different questions:
+/// a coordinate the program's chosen encoding cannot name (the original form
+/// stops at column 223) is a report ttree-tile cannot send, not permission to
+/// start selecting text in a pane whose program is tracking the mouse. Read
+/// off the send, a press past that column turned into a ttree-tile selection
+/// while a press beside it went to the program, so one pane behaved as two.
+fn program_owns_mouse(ws: &dyn Workspace, id: NodeId, kind: &MouseEventKind) -> bool {
+    let Some(leaf) = ws.tree().leaf(id) else { return false };
+    !leaf.pane.is_empty() && should_forward_mouse(kind, mouse_mode(ws, id))
+}
+
+/// Hand a mouse event to the program in a pane, `times` times over, as one
+/// write. A wheel burst is the only caller that passes more than one: the
+/// program reads the same reports it always did, in one go rather than one
+/// round trip each.
+fn forward_mouse_n(
+    ws: &mut dyn Workspace,
+    id: NodeId,
+    local: (u16, u16),
+    m: MouseEvent,
+    times: u16,
+) -> bool {
+    if !program_owns_mouse(ws, id, &m.kind) {
         return false;
     }
     // `encode_mouse` subtracts the offsets it is given, so handing it the local
     // position with zero offsets sends exactly the pane-relative coordinates.
     let local_event = MouseEvent { column: local.0, row: local.1, ..m };
     let encoding = mouse_encoding(ws, id);
-    let Some(bytes) = encode_mouse(&local_event, 0, 0, encoding) else { return false };
-    ws.request(Action::InputTo { node: id, bytes });
-    true
-}
-
-/// Hand a run of wheel notches to the program in a pane as one write.
-///
-/// The program sees exactly what it saw before, one report per notch: what
-/// changes is that they arrive together rather than as a report per event, so
-/// a burst cannot be torn across reads or interleaved with anything else, and
-/// it costs one `send-keys` instead of one per notch.
-fn forward_wheel(
-    ws: &mut dyn Workspace,
-    id: NodeId,
-    local: (u16, u16),
-    m: MouseEvent,
-    notches: u16,
-) -> bool {
-    if notches <= 1 {
-        return forward_mouse(ws, id, local, m);
-    }
-    let Some(pane) = ws.tree().leaf(id).map(|l| l.pane.clone()) else { return false };
-    if pane.is_empty() || !should_forward_mouse(&m.kind, mouse_mode(ws, id)) {
-        return false;
-    }
-    let local_event = MouseEvent { column: local.0, row: local.1, ..m };
-    let encoding = mouse_encoding(ws, id);
     let Some(one) = encode_mouse(&local_event, 0, 0, encoding) else { return false };
-    let mut bytes = Vec::with_capacity(one.len() * usize::from(notches));
-    for _ in 0..notches {
+    let times = usize::from(times.max(1));
+    let mut bytes = Vec::with_capacity(one.len() * times);
+    for _ in 0..times {
         bytes.extend_from_slice(&one);
     }
     ws.request(Action::InputTo { node: id, bytes });
@@ -3157,6 +3160,21 @@ mod tests {
         (TestWs { tree, terms, asked: Vec::new(), notes: Vec::new() }, ui, a, b)
     }
 
+    /// Two panes in a terminal wide enough that a pane-local column can run
+    /// past what the original mouse-report form can name.
+    fn two_panes_wide(width: u16) -> (TestWs, UiState, NodeId, NodeId) {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("left"));
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("right")).unwrap();
+        let terms = Terms::new();
+        terms.ensure("%1", 27, width / 2);
+        terms.ensure("%2", 27, width / 2);
+        let prefs = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let mut ui = UiState::new(Theme::default(), Prefix::default(), false, prefs);
+        ui.place(Rect::new(0, 0, width, 30));
+        tree.layout_into(ui.areas.body, &mut ui.rects);
+        (TestWs { tree, terms, asked: Vec::new(), notes: Vec::new() }, ui, a, b)
+    }
+
     fn press(ws: &mut TestWs, ui: &mut UiState, code: KeyCode) {
         on_key(ws, ui, KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -3292,6 +3310,34 @@ mod tests {
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 10, 0));
         assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
+    }
+
+    #[test]
+    fn a_press_a_program_cannot_be_told_about_does_not_become_a_selection() {
+        // The original report form cannot name a column past 223, so
+        // `encode_mouse` sends nothing there. Reading that as "the program did
+        // not ask for the mouse" started a ttree-tile text selection inside a
+        // pane that was tracking the mouse, so the same pane behaved one way
+        // on its left and another on its right.
+        let (mut ws, mut ui, a, _b) = two_panes_wide(600);
+        OutputSink::output(&*ws.terms, "%1", b"\x1b[?1000h");
+        // Column 240 of the left pane is local column 239, past the 223 that
+        // form can name.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 240, 10));
+        assert!(ui.selection.is_none(), "the pane's own press started a selection");
+        // Nothing wrong is sent either: a report that cannot be named is not
+        // sent at all, rather than sent with the wrong column.
+        assert_eq!(ws.asked, vec![Action::FocusNode(a)]);
+
+        // Inside what it can name, the same press still reaches the program.
+        ws.asked.clear();
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 40, 10));
+        assert!(ui.selection.is_none());
+        assert!(
+            matches!(ws.asked.as_slice(), [Action::FocusNode(_), Action::InputTo { .. }]),
+            "{:?}",
+            ws.asked
+        );
     }
 
     #[test]
