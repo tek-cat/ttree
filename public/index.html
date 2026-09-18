@@ -303,20 +303,20 @@
 
   <!-- Demo -->
   <section class="demo-section">
-    <pre class="demo-frame" id="demo-area" aria-label="a ttree frame: an editor beside a stack of two panes, the stack's header above them with the open pane marked"><span class="dim">┌</span> nvim <span class="dim">────────────────────────────────┐</span><span class="accent">▌</span><span class="marker">▾</span> claude
-<span class="dim">│</span>  1 fn main() {                       <span class="dim">│</span> <span class="marker">▸</span> cargo
-<span class="dim">│</span>  2     ttree::run()                  <span class="dim">│────────────────────────────────────────</span>
-<span class="dim">│</span>  3 }                                 <span class="dim">│┌</span> claude <span class="dim">──────────────────────────────┐</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>&gt; what changed here?                  <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>Reading engine.rs                     <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">│</span>                                      <span class="dim">││</span>                                      <span class="dim">│</span>
-<span class="dim">└──────────────────────────────────────┘└──────────────────────────────────────┘</span>
+    <pre class="demo-frame" id="demo-area" aria-label="a ttree frame: an editor beside a stack of two panes, one stroke wrapping the stack from its header down around the pane it is showing"><span class="dim">┌</span> nvim <span class="dim">────────────────────────────────┐</span><span class="accent">╭━</span><span class="marker">▾</span> claude
+<span class="dim">│</span>  1 fn main() {                       <span class="dim">│</span><span class="accent">├─</span><span class="marker">▸</span> cargo
+<span class="dim">│</span>  2     ttree::run()                  <span class="dim">│</span><span class="accent">│╭</span> claude <span class="accent">─────────────────────────────╮</span>
+<span class="dim">│</span>  3 }                                 <span class="dim">│</span><span class="accent">│</span> &gt; what changed here?                 <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span> Reading engine.rs                    <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
+<span class="dim">└──────────────────────────────────────┘</span><span class="accent">╰──────────────────────────────────────╯</span>
 <span class="mode"> NORMAL </span> hjkl focus  HJKL move  Enter interact  %/&quot; split  w/s tab/st ttree-tile</pre>
   </section>
 

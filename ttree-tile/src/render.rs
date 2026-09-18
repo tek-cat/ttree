@@ -153,7 +153,7 @@ pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
             .centered();
         frame.render_widget(note, Rect::new(body.x, body.y + body.height / 2, body.width, 1));
     } else {
-        draw_node(frame, ctx, fx, ctx.tree.root);
+        draw_node(frame, ctx, fx, ctx.tree.root, None);
     }
 
     if let Some(Drag::Pane { id, over: Some((target, zone)) }) = ctx.drag {
@@ -181,20 +181,31 @@ pub fn render(frame: &mut Frame, ctx: &RenderCtx, fx: &mut Animations) {
     fx.process(frame.buffer_mut(), body);
 }
 
-fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
+/// The stroke a node is being drawn inside, and everything that stroke wraps.
+///
+/// A pane in here draws only the edges the stroke does not: it has no left
+/// side and no bottom of its own, and it says which of the group's corners
+/// are its own by where it sits in this rect.
+#[derive(Clone, Copy)]
+struct Body {
+    rect: Rect,
+    group: NodeId,
+}
+
+fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, body: Option<Body>) {
     let Some(rect) = ctx.rects.get(id).copied() else { return };
     if rect.width == 0 || rect.height == 0 {
         return;
     }
     if ctx.tree.is_leaf(id) {
-        draw_leaf(frame, ctx, fx, id, rect);
+        draw_leaf(frame, ctx, fx, id, rect, body);
         return;
     }
     let Some(container) = ctx.tree.container(id) else { return };
     match container.layout {
         Layout::SplitH | Layout::SplitV => {
             for child in &container.children {
-                draw_node(frame, ctx, fx, *child);
+                draw_node(frame, ctx, fx, *child, body);
             }
         }
         Layout::Tabbed | Layout::Stacked => {
@@ -204,8 +215,15 @@ fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
             if !ctx.tree.header_hoisted(id) {
                 draw_header(frame, ctx, id, rect);
             }
+            let inner = ctx.tree.group_body(id, rect);
+            // Only a group with a column of its own turns the corner into a
+            // bottom: a nested one's bottom and right are the stroke already
+            // around it, and drawing them again would double every line.
+            if ctx.tree.owns_stroke(id) {
+                draw_stroke(frame, ctx, id, inner);
+            }
             if let Some(visible) = ctx.tree.visible_child(id) {
-                draw_node(frame, ctx, fx, visible);
+                draw_node(frame, ctx, fx, visible, Some(Body { rect: inner, group: id }));
             }
         }
     }
@@ -214,12 +232,65 @@ fn draw_node(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId) {
     }
 }
 
+/// Write one cell, whatever was there before.
+///
+/// The stroke is drawn in pieces by the group that owns it and by every pane
+/// under it, so the later piece has to replace the earlier one outright: a
+/// merged style would keep the dim of the header background under a line that
+/// has since become the active colour.
+fn put(frame: &mut Frame, x: u16, y: u16, glyph: &str, style: Style) {
+    if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+        cell.reset();
+        cell.set_symbol(glyph);
+        cell.set_style(style);
+    }
+}
+
+/// The left side of a group's stroke and the bottom it turns into.
+///
+/// It stops one column short of the right, because the right side of the
+/// stroke is drawn by the panes inside: it begins at the row their content
+/// begins on, never at the top, which is what keeps a nested group's rows
+/// outside the loop instead of walled in by a line with nothing behind it.
+fn draw_stroke(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, body: Rect) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let style = stroke_style(ctx, id);
+    let x = body.x.saturating_sub(1);
+    let bottom = body.bottom() - 1;
+    for y in body.y..bottom {
+        put(frame, x, y, "\u{2502}", style);
+    }
+    put(frame, x, bottom, "\u{2570}", style);
+    for cx in body.x..body.right() - 1 {
+        put(frame, cx, bottom, "\u{2500}", style);
+    }
+    put(frame, body.right() - 1, bottom, "\u{256f}", style);
+}
+
+/// The stroke is one line, so focus anywhere inside the group lights all of
+/// it. That is what the accent bar in front of the open row used to say.
+fn stroke_style(ctx: &RenderCtx, group: NodeId) -> Style {
+    if on_focus_path(ctx.tree, group) {
+        Style::default().fg(ctx.theme.active)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
 /// Outline a selected container in the active color, over the frames already
 /// drawn inside it. Only box-drawing cells on its edge change, so titles and
 /// content stay as they were and the panes inside still read as unfocused.
 fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
     let header = ctx.tree.header_height(id, rect);
-    let body = Rect::new(rect.x, rect.y + header, rect.width, rect.height.saturating_sub(header));
+    let x = ctx.tree.stroke_x(id, rect);
+    let body = Rect::new(
+        x,
+        rect.y.saturating_add(header),
+        rect.right().saturating_sub(x),
+        rect.height.saturating_sub(header),
+    );
     if body.width == 0 || body.height == 0 {
         return;
     }
@@ -230,7 +301,10 @@ fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
     let buffer = frame.buffer_mut();
     for (x, y) in edge {
         if let Some(cell) = buffer.cell_mut((x, y)) {
-            if matches!(cell.symbol(), "─" | "│" | "┌" | "┐" | "└" | "┘") {
+            if matches!(
+                cell.symbol(),
+                "─" | "│" | "┌" | "┐" | "└" | "┘" | "╭" | "╮" | "╰" | "╯" | "┬" | "┴"
+            ) {
                 cell.set_fg(ctx.theme.active);
             }
         }
@@ -255,8 +329,8 @@ fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool)
     }
 }
 
-/// The header's quiet tone, for everything that is structure rather than a
-/// name: the guides, the rule, the dot between two tabs.
+/// The header's quiet tone, for the structure that is not the stroke itself:
+/// the line joining two tabs.
 fn faint(ctx: &RenderCtx) -> Style {
     Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
 }
@@ -273,7 +347,14 @@ fn on_focus_path(tree: &Tree, id: NodeId) -> bool {
     false
 }
 
-fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, rect: Rect) {
+fn draw_leaf(
+    frame: &mut Frame,
+    ctx: &RenderCtx,
+    fx: &Animations,
+    id: NodeId,
+    rect: Rect,
+    body: Option<Body>,
+) {
     let Some(leaf) = ctx.tree.leaf(id) else { return };
     // The selection itself, so the panes inside a selected container are drawn
     // unfocused and the container's outline is what stands out.
@@ -284,6 +365,10 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
         Style::default().fg(ctx.theme.active).add_modifier(Modifier::BOLD)
     } else if dragging {
         Style::default().fg(ctx.theme.icon)
+    } else if body.is_some_and(|b| on_focus_path(ctx.tree, b.group)) {
+        // This pane's edges are part of the group's one stroke, so they take
+        // its colour; only the bold says which pane has the keys.
+        Style::default().fg(ctx.theme.active)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -315,16 +400,24 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     }
     title.push(' ');
 
-    let block =
-        Block::default().borders(Borders::ALL).border_style(border_style).title(Span::styled(
-            truncate(&title, rect.width.saturating_sub(2) as usize),
-            if focused {
-                Style::default().fg(ctx.theme.active).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray)
-            },
-        ));
-    frame.render_widget(block, rect);
+    let label = truncate(&title, rect.width.saturating_sub(2) as usize);
+    let label_style = if focused {
+        Style::default().fg(ctx.theme.active).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    match body {
+        // A pane outside every group keeps its own square box: nothing wraps
+        // it, so there is no stroke to give its left and its bottom to.
+        None => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(Span::styled(label, label_style));
+            frame.render_widget(block, rect);
+        }
+        Some(body) => draw_body_frame(frame, rect, body.rect, border_style, &label, label_style),
+    }
 
     if rect.width < MIN_LEAF || rect.height < MIN_LEAF {
         return;
@@ -379,6 +472,55 @@ fn draw_leaf(frame: &mut Frame, ctx: &RenderCtx, fx: &Animations, id: NodeId, re
     }
 }
 
+/// A pane's share of the stroke that wraps its group: the top edge it opens
+/// with, the right side it carries down from there, and the junction where
+/// that side meets the bottom. Its left and its bottom are the stroke's.
+///
+/// `body` is everything that stroke encloses, so where this pane sits in it
+/// decides which corners are the group's own: the first pane opens the line
+/// with `\u{256d}`, the last closes it with `\u{256e}`, and a divider between
+/// two of them meets the edges it crosses at `\u{252c}` and `\u{2534}`. That
+/// is also why there is no `\u{2524}` anywhere: the right side never starts
+/// above the content it wraps, so nothing ever runs into it from the side.
+fn draw_body_frame(
+    frame: &mut Frame,
+    rect: Rect,
+    body: Rect,
+    edge: Style,
+    title: &str,
+    title_style: Style,
+) {
+    let right = rect.right().saturating_sub(1);
+    let opens = rect.x == body.x;
+    let closes = rect.right() == body.right();
+    let floor = rect.bottom() == body.bottom();
+    for x in rect.x..=right {
+        put(frame, x, rect.y, "\u{2500}", edge);
+    }
+    put(frame, rect.x, rect.y, if opens { "\u{256d}" } else { "\u{2500}" }, edge);
+    put(frame, right, rect.y, if closes { "\u{256e}" } else { "\u{252c}" }, edge);
+    // The title starts where the content under it starts, so a name and its
+    // pane line up whatever the frame is doing around them.
+    let room = usize::from(right.saturating_sub(rect.x).saturating_sub(1));
+    let shown = truncate(title, room);
+    let width = u16::try_from(columns(&shown)).unwrap_or(u16::MAX);
+    if width > 0 {
+        let at = Rect::new(rect.x.saturating_add(1), rect.y, width, 1);
+        frame.render_widget(Paragraph::new(shown).style(title_style), at);
+    }
+    // A pane sitting on the group's bottom leaves that row to the stroke; one
+    // with a sibling below carries its side all the way down, or the right of
+    // the stroke would come away in the gap between them.
+    let stop =
+        if floor { rect.bottom().saturating_sub(2) } else { rect.bottom().saturating_sub(1) };
+    for y in rect.y.saturating_add(1)..=stop {
+        put(frame, right, y, "\u{2502}", edge);
+    }
+    if floor && !closes {
+        put(frame, right, rect.bottom().saturating_sub(1), "\u{2534}", edge);
+    }
+}
+
 /// Show a selection by reversing the cells it covers over what the pane drew,
 /// as a terminal does: a cell already in reverse video reads normal inside it.
 fn highlight(frame: &mut Frame, content: Rect, selection: &crate::copy::Selection) {
@@ -402,46 +544,112 @@ fn draw_header(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect) {
     if height == 0 {
         return;
     }
-    let header = Rect::new(rect.x, rect.y, rect.width, height);
+    let stroke = ctx.tree.stroke_x(id, rect);
+    let header = Rect::new(stroke, rect.y, rect.right().saturating_sub(stroke), height);
     frame.render_widget(Paragraph::new("").style(Style::default().bg(ctx.theme.bar_bg)), header);
-    for line in ctx.tree.header_lines(id, rect).into_iter().take(usize::from(height)) {
+    let lines: Vec<tree::HeaderLine> =
+        ctx.tree.header_lines(id, rect).into_iter().take(usize::from(height)).collect();
+    draw_trunks(frame, ctx, id, stroke, &lines);
+    for line in &lines {
         if line.rect.width == 0 {
             continue;
         }
-        draw_guide(frame, ctx, rect, line);
+        draw_row_stroke(frame, ctx, *line);
         match line.band {
             Band::Tabs { group } => draw_tab_row(frame, ctx, group, line.rect),
-            Band::Title { group, index } => draw_stack_row(frame, ctx, group, index, line),
-            // The header's own edge: what separates the chrome from the pane
-            // below it now that no row is filled with color.
-            Band::Rule => {
-                let rule = "\u{2500}".repeat(usize::from(line.rect.width));
-                frame.render_widget(Paragraph::new(rule).style(faint(ctx)), line.rect);
-            }
+            Band::Title { group, index } => draw_stack_row(frame, ctx, group, index, *line),
         }
     }
 }
 
-/// The `\u{2514}` or `\u{251c}` in the two columns in front of a nested row, so
-/// the nesting is drawn rather than counted out in blank columns.
-fn draw_guide(frame: &mut Frame, ctx: &RenderCtx, header: Rect, line: crate::tree::HeaderLine) {
-    let glyph = match line.guide {
-        Guide::None => return,
-        Guide::Branch => "\u{251c}\u{2500}",
-        Guide::Last => "\u{2514}\u{2500}",
-    };
-    let Some(x) = line.rect.x.checked_sub(tree::HEADER_INDENT) else { return };
-    if x < header.x {
-        return;
+/// Which group a header row belongs to.
+fn band_group(band: Band) -> NodeId {
+    match band {
+        Band::Tabs { group } | Band::Title { group, .. } => group,
     }
-    frame.render_widget(
-        Paragraph::new(glyph).style(faint(ctx)),
-        Rect::new(x, line.rect.y, tree::HEADER_INDENT, 1),
+}
+
+/// Whether a row is the one its group is showing, which is what the marker,
+/// the bold and the heavy branch all say.
+fn row_shown(tree: &Tree, line: tree::HeaderLine) -> bool {
+    match line.band {
+        Band::Tabs { .. } => true,
+        Band::Title { group, index } => tree
+            .container(group)
+            .and_then(|c| c.children.get(index).copied())
+            .is_some_and(|child| tree.visible_child(group) == Some(child)),
+    }
+}
+
+/// The lengths of line that carry a group's own rows past the rows nested
+/// under them, and the outermost group's past the whole list into its body.
+///
+/// Without them a list of three levels reads as rows that happen to be
+/// indented: the branch in front of a nested row has to hang off something.
+fn draw_trunks(
+    frame: &mut Frame,
+    ctx: &RenderCtx,
+    id: NodeId,
+    stroke: u16,
+    lines: &[tree::HeaderLine],
+) {
+    for (index, line) in lines.iter().enumerate() {
+        let group = band_group(line.band);
+        let Some(above) = lines[..index].iter().rposition(|l| band_group(l.band) == group) else {
+            continue;
+        };
+        let style = header_stroke_style(ctx, group);
+        for between in &lines[above + 1..index] {
+            put(frame, line.stroke, between.rect.y, "\u{2502}", style);
+        }
+    }
+    // This group's line does not stop at its last row: it turns the corner
+    // into the body, so it is drawn through whatever is nested below it.
+    let Some(last) = lines.iter().rposition(|l| band_group(l.band) == id) else { return };
+    let style = header_stroke_style(ctx, id);
+    for line in &lines[last + 1..] {
+        put(frame, stroke, line.rect.y, "\u{2502}", style);
+    }
+}
+
+/// The branch a row hangs on, and the line that carries the eye into its name.
+///
+/// The row on screen takes the heavy form, so a theme with little contrast, or
+/// a screenshot of one, still says which row the body below belongs to.
+fn draw_row_stroke(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine) {
+    let shown = row_shown(ctx.tree, line);
+    let style = header_stroke_style(ctx, band_group(line.band));
+    let glyph = match (line.guide, shown) {
+        (Guide::Corner, _) => "\u{256d}",
+        (Guide::Tee, _) => "\u{252c}",
+        (Guide::Branch, true) => "\u{251d}",
+        (Guide::Branch, false) => "\u{251c}",
+        (Guide::End, true) => "\u{2515}",
+        (Guide::End, false) => "\u{2514}",
+    };
+    put(frame, line.stroke, line.rect.y, glyph, style);
+    put(
+        frame,
+        line.stroke.saturating_add(1),
+        line.rect.y,
+        if shown { "\u{2501}" } else { "\u{2500}" },
+        style,
     );
 }
 
-/// One tabbed container's strip: its tabs packed from the left, with a dot
-/// between them, rather than stretched to equal shares of the width.
+/// The stroke where it passes through the header: the same rule as everywhere
+/// else, on the header's own background.
+fn header_stroke_style(ctx: &RenderCtx, group: NodeId) -> Style {
+    let base = Style::default().bg(ctx.theme.bar_bg);
+    if on_focus_path(ctx.tree, group) {
+        base.fg(ctx.theme.active)
+    } else {
+        base.fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
+    }
+}
+
+/// One tabbed container's strip: its tabs packed from the left and joined by
+/// the line they hang on, rather than stretched to equal shares of the width.
 fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
     let Some(container) = ctx.tree.container(group) else { return };
     let visible = ctx.tree.visible_child(group);
@@ -467,18 +675,19 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
             Paragraph::new(text).style(title_style(ctx, group, shown, focused_group)),
             *span,
         );
-        // The separator belongs to neither tab, which is also why a click on
-        // it picks nothing.
+        // The line joins the tabs rather than a dot separating them, and it
+        // belongs to neither, which is also why a click on it picks nothing.
         let gap = Rect::new(span.right(), line.y, tree::TAB_SEPARATOR, 1);
         if index + 1 < tabs.len() && tabs[index + 1].0.width > 0 && gap.right() <= line.right() {
-            frame.render_widget(Paragraph::new(" \u{b7} ").style(faint(ctx)), gap);
+            let join = "\u{2500}".repeat(usize::from(tree::TAB_SEPARATOR));
+            frame.render_widget(Paragraph::new(join).style(faint(ctx)), gap);
         }
     }
 }
 
 /// One row of a stacked container's list: the child it names, and whether that
-/// is the one on screen. The one on screen carries the accent bar; nothing is
-/// filled, so three nested rows no longer read as three equally loud bands.
+/// is the one on screen. The stroke in front of it is what marks the open row
+/// now, so nothing here is filled and no accent bar takes a column.
 fn draw_stack_row(
     frame: &mut Frame,
     ctx: &RenderCtx,
@@ -489,14 +698,7 @@ fn draw_stack_row(
     let Some(container) = ctx.tree.container(group) else { return };
     let Some(child) = container.children.get(index).copied() else { return };
     let selected = ctx.tree.visible_child(group) == Some(child);
-    // One glyph in front of the name, never two: a nested row already has a
-    // guide at its left edge, so the accent bar is the outermost list's.
-    let accent = match (selected, line.guide) {
-        (_, Guide::Branch | Guide::Last) => "",
-        (true, Guide::None) => "\u{258c}",
-        (false, Guide::None) => " ",
-    };
-    let label = format!("{accent}{} {}", marker(selected), ctx.tree.node_label(child));
+    let label = format!("{} {}", marker(selected), ctx.tree.node_label(child));
     frame.render_widget(
         Paragraph::new(truncate(&label, line.rect.width as usize)).style(title_style(
             ctx,
@@ -1050,13 +1252,14 @@ mod tests {
         let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
         let theme = theme();
         let cell = |t: &Terminal<TestBackend>, x: u16, y: u16| t.backend().buffer()[(x, y)].clone();
-        // The body starts under the tab strip and the rule below it: its
-        // corners are the shown pane's.
-        let (top_left, bottom_right, title, hidden_tab) = ((0, 2), (79, 22), (2, 2), (0, 0));
+        // The body starts on the row under the strip and one column inside the
+        // stroke, so its own top edge opens there and the stroke closes under
+        // it.
+        let (top_left, bottom_right, title, hidden_tab) = ((1, 1), (79, 22), (3, 1), (2, 0));
 
         let pane = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&pane, top_left.0, top_left.1);
-        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.symbol(), "╭");
         assert_eq!(corner.fg, theme.active);
         assert!(corner.modifier.contains(Modifier::BOLD), "a focused pane's frame is bold");
         assert_eq!(cell(&pane, title.0, title.1).fg, theme.active);
@@ -1069,10 +1272,10 @@ mod tests {
         h.tree.focus(h.tree.root);
         let group = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let corner = cell(&group, top_left.0, top_left.1);
-        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.symbol(), "╭");
         assert_eq!(corner.fg, theme.active, "the outline is in the active color");
         assert!(!corner.modifier.contains(Modifier::BOLD), "but not as loud as a focused pane");
-        assert_eq!(cell(&group, bottom_right.0, bottom_right.1).symbol(), "┘");
+        assert_eq!(cell(&group, bottom_right.0, bottom_right.1).symbol(), "╯");
         assert_eq!(cell(&group, bottom_right.0, bottom_right.1).fg, theme.active);
         assert_eq!(cell(&group, title.0, title.1).symbol(), "r");
         assert_eq!(cell(&group, title.0, title.1).fg, Color::Gray, "the pane inside is unfocused");
@@ -1185,12 +1388,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} missing:\n{out}"));
             line.chars().position(|ch| ch == '▾' || ch == '▸').unwrap()
         };
-        // The outer rows keep a column for the accent bar; the nested rows
-        // hang off a guide two columns in, so the two lists never read as one.
-        assert_eq!(marker_column("left"), 1, "{out}");
-        assert_eq!(marker_column("stacked (2)"), 1, "{out}");
-        assert_eq!(marker_column("right"), 2, "{out}");
-        assert_eq!(marker_column("deep"), 2, "{out}");
+        // Every row's text starts two columns past the branch it hangs on, and
+        // a nested level's branch sits where its parent row's text began, so
+        // the two lists never read as one.
+        assert_eq!(marker_column("left"), 2, "{out}");
+        assert_eq!(marker_column("stacked (2)"), 2, "{out}");
+        assert_eq!(marker_column("right"), 4, "{out}");
+        assert_eq!(marker_column("deep"), 4, "{out}");
     }
 
     #[test]
@@ -1224,9 +1428,13 @@ mod tests {
         assert!(strip_line.contains("\u{25be} tab-b"), "the open tab: {strip_line:?}");
         assert!(strip_line.contains("\u{25b8} right"), "the other tab: {strip_line:?}");
         assert_eq!(row_of("gamma"), 3, "{out}");
-        // And the strip hangs off the row that names it, on a guide.
+        // And the strip hangs off the row that names it, on a branch of its
+        // own, with the outer stroke still running down beside it.
         let strip = out.lines().nth(2).unwrap();
-        assert!(strip.starts_with("\u{2514}\u{2500}"), "no guide in front of it: {strip:?}");
+        assert!(
+            strip.starts_with("\u{2502} \u{2515}\u{2501}"),
+            "no branch in front of it: {strip:?}"
+        );
 
         // A group that is not the one on screen keeps its rows to itself, so
         // the list is only ever the chrome of what is showing.
@@ -1309,10 +1517,13 @@ mod tests {
         assert_eq!(spans[0].width, 0, "alpha is scrolled off entirely: {spans:?}");
         assert_eq!((spans[1].x, spans[1].width), (0, 2), "beta keeps two columns: {spans:?}");
 
-        let out = draw(&h, Rect::new(0, 0, 12, 10), Mode::Normal, None, false);
+        // Drawn, the strip is the row's text, so it starts two columns past
+        // the branch the row hangs on: a terminal of 14 gives it the 12 the
+        // spans above were measured against.
+        let out = draw(&h, Rect::new(0, 0, 14, 10), Mode::Normal, None, false);
         let strip = out.lines().next().unwrap();
         assert!(strip.contains("\u{25be} gamma"), "the open tab is not whole: {strip:?}");
-        let head: String = strip.chars().take(2).collect();
+        let head: String = strip.chars().skip(2).take(2).collect();
         assert_eq!(head, "ta", "a clipped tab drew its head where its tail belongs: {strip:?}");
     }
 
@@ -1338,13 +1549,15 @@ mod tests {
         // per cell, so a wide char is followed by the empty cell it covers.
         let out = draw(&h, Rect::new(0, 0, 80, 10), Mode::Normal, None, false);
         let strip = out.lines().next().unwrap();
-        let at = |col: usize| strip.chars().nth(col);
+        // Drawn two columns past the branch the strip hangs on, so every span
+        // above lands at its own column plus two.
+        let at = |col: usize| strip.chars().nth(col + 2);
         assert_eq!(at(0), Some('\u{25b8}'), "{strip:?}");
         assert_eq!(at(2), Some('\u{65e5}'), "{strip:?}");
         assert_eq!(at(6), Some('\u{8a9e}'), "the name is drawn narrower than it is: {strip:?}");
-        // The separator sits in its own three columns after the tab, and the
-        // next tab starts where its span says.
-        assert_eq!(at(9), Some('\u{b7}'), "the dot landed inside a tab: {strip:?}");
+        // The joining line sits in its own three columns after the tab, and
+        // the next tab starts where its span says.
+        assert_eq!(at(9), Some('\u{2500}'), "the join landed inside a tab: {strip:?}");
         assert_eq!(at(11), Some('\u{25be}'), "the next tab is not at its span: {strip:?}");
     }
 
@@ -1363,11 +1576,12 @@ mod tests {
         let first = out.lines().next().unwrap();
         assert!(first.contains("left") && first.contains("stacked (2)"), "strip: {first}");
         // The stack is the second tab, so its rows sit in that tab's columns:
-        // `▸ left` takes 0..6, the dot 6..9, so the tab starts at 9 and its
-        // rows just inside that, not stranded under the first tab.
+        // the strip starts at 2, `▸ left` takes 2..8 and the join 8..11, so
+        // the tab starts at 11 and its rows two columns inside that, not
+        // stranded under the first tab.
         let second = out.lines().nth(1).unwrap();
         let marker = second.chars().position(|ch| ch == '\u{25be}' || ch == '\u{25b8}').unwrap();
-        assert_eq!(marker, 11, "the rows sit under the wrong tab: {second:?}");
+        assert_eq!(marker, 13, "the rows sit under the wrong tab: {second:?}");
         assert!(second.contains("right") && out.lines().nth(2).unwrap().contains("deep"), "{out}");
 
         // The tab that is not open keeps its rows to itself.
@@ -1383,12 +1597,12 @@ mod tests {
         h.tree.retype(c, Layout::Stacked);
         let stack = h.tree.parent(c).unwrap();
         let area = Rect::new(0, 0, 80, 24);
-        // A stack inside a plain split draws its own rows, the whole width,
-        // and the rule that closes its header off.
+        // A stack inside a plain split owns a column for its stroke and draws
+        // its own rows two columns in from it, across the rest of the width.
         let lines = h.tree.header_lines(stack, area);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(matches!(lines[2].band, Band::Rule), "{lines:?}");
-        assert!(lines.iter().all(|l| l.rect.x == 0 && l.rect.width == 80), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l.stroke == 0), "{lines:?}");
+        assert!(lines.iter().all(|l| l.rect.x == 2 && l.rect.width == 78), "{lines:?}");
         assert!(
             h.tree.header_lines(h.tree.root, area).is_empty(),
             "a split has no header of its own"
@@ -1400,13 +1614,317 @@ mod tests {
         h.tree.focus(c);
         let lines = h.tree.header_lines(h.tree.root, area);
         assert!(matches!(lines[0].band, Band::Tabs { .. }), "{lines:?}");
-        assert_eq!(lines[0].rect, Rect::new(0, 0, 80, 1));
-        // `▸ left` is 0..6 and the dot 6..9, so the stack's tab starts at 9
-        // and is as wide as its name; its rows sit just inside that.
-        let nested: Vec<_> = lines[1..].iter().filter(|l| l.guide != Guide::None).collect();
+        assert_eq!(lines[0].rect, Rect::new(2, 0, 78, 1));
+        // In the strip's own columns `▸ left` is 0..6 and the join 6..9, so
+        // the stack's tab starts at 9, which is column 11 on screen, and is as
+        // wide as its name; its rows hang off that column two columns in.
+        let nested: Vec<_> = lines[1..].iter().collect();
         assert_eq!(nested.len(), 2, "{lines:?}");
-        assert!(nested.iter().all(|l| l.rect.x == 11 && l.rect.width == 11), "{nested:?}");
+        assert!(nested.iter().all(|l| l.stroke == 11), "{nested:?}");
+        assert!(nested.iter().all(|l| l.rect.x == 13 && l.rect.width == 11), "{nested:?}");
         assert!(h.tree.header_hoisted(stack), "the stack's rows are the strip's now");
+    }
+
+    /// The picture a mockup is of: the body without the command bar, and with
+    /// the blank columns past the end of each row dropped, so what a test
+    /// asserts can be read beside the drawing it came from.
+    fn picture(h: &Harness, width: u16, height: u16) -> String {
+        let out = draw(h, Rect::new(0, 0, width, height + 1), Mode::Normal, None, false);
+        out.lines()
+            .take(usize::from(height))
+            .map(|line| line.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn terms_for(panes: &[&str]) -> std::sync::Arc<Terms> {
+        let terms = Terms::new();
+        for pane in panes {
+            terms.ensure(pane, 22, 38);
+        }
+        terms
+    }
+
+    fn line(n: usize) -> String {
+        "─".repeat(n)
+    }
+
+    fn gap(n: usize) -> String {
+        " ".repeat(n)
+    }
+
+    /// A stack of two panes, the first one showing.
+    fn stack_of_two() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("ttree"));
+        tree.split(a, Layout::SplitV, Leaf::new("@2", "%2").with_title("fish")).unwrap();
+        tree.retype(a, Layout::Stacked);
+        tree.focus(a);
+        Harness { tree, terms: terms_for(&["%1", "%2"]), selection: None }
+    }
+
+    /// The same stack, but the pane on screen is a pair side by side.
+    fn split_in_a_group() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("nvim"));
+        tree.split(a, Layout::SplitV, Leaf::new("@2", "%2").with_title("fish")).unwrap();
+        tree.retype(a, Layout::Stacked);
+        tree.split(a, Layout::SplitH, Leaf::new("@3", "%3").with_title("claude")).unwrap();
+        let body = tree.parent(a).unwrap();
+        tree.set_name(body, "ttree");
+        tree.focus(a);
+        Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None }
+    }
+
+    /// A stack whose open row is a tabbed group, whose open tab is a pair.
+    fn strip_over_a_split() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("claude"));
+        tree.split(a, Layout::SplitV, Leaf::new("@4", "%4").with_title("fish")).unwrap();
+        tree.retype(a, Layout::Stacked);
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("htop")).unwrap();
+        tree.split(b, Layout::SplitH, Leaf::new("@3", "%3").with_title("wide")).unwrap();
+        tree.retype(a, Layout::Tabbed);
+        let tabs = tree.parent(a).unwrap();
+        tree.set_name(tabs, "agents");
+        tree.focus(a);
+        tree.split(a, Layout::SplitH, Leaf::new("@5", "%5").with_title("cargo")).unwrap();
+        let pair = tree.parent(a).unwrap();
+        tree.set_name(pair, "claude");
+        tree.focus(a);
+        Harness { tree, terms: terms_for(&["%1", "%2", "%3", "%4", "%5"]), selection: None }
+    }
+
+    /// A stack whose open row is a pair, whose right half is itself a stack.
+    fn group_in_a_split() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("nvim"));
+        tree.split(a, Layout::SplitV, Leaf::new("@2", "%2").with_title("fish")).unwrap();
+        tree.retype(a, Layout::Stacked);
+        let c = tree.split(a, Layout::SplitH, Leaf::new("@3", "%3").with_title("claude")).unwrap();
+        tree.split(c, Layout::SplitV, Leaf::new("@4", "%4").with_title("cargo")).unwrap();
+        tree.retype(c, Layout::Stacked);
+        let nested = tree.parent(c).unwrap();
+        let body = tree.parent(nested).unwrap();
+        tree.set_name(body, "ttree");
+        tree.focus(c);
+        Harness { tree, terms: terms_for(&["%1", "%2", "%3", "%4"]), selection: None }
+    }
+
+    /// A stack of three whose last row is a stack of two.
+    fn nested_list() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("ttree"));
+        let b = tree.split(a, Layout::SplitV, Leaf::new("@2", "%2").with_title("fish")).unwrap();
+        let c = tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("claude")).unwrap();
+        let d = tree.split(c, Layout::SplitH, Leaf::new("@4", "%4").with_title("htop")).unwrap();
+        tree.retype(c, Layout::Stacked);
+        let nested = tree.parent(c).unwrap();
+        tree.set_name(nested, "agents");
+        tree.retype(a, Layout::Stacked);
+        tree.focus(d);
+        Harness { tree, terms: terms_for(&["%1", "%2", "%3", "%4"]), selection: None }
+    }
+
+    /// A plain pane with a group beside it.
+    fn group_beside_pane() -> Harness {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("user@dev"));
+        let g = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("ttree")).unwrap();
+        tree.split(g, Layout::SplitV, Leaf::new("@3", "%3").with_title("fish")).unwrap();
+        tree.retype(g, Layout::Stacked);
+        tree.focus(g);
+        Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None }
+    }
+
+    #[test]
+    fn one_stroke_wraps_a_group_and_spirals_out_of_its_list() {
+        // The stroke opens at the first row, carries down past the rest of the
+        // list, turns along the bottom and comes back up the right to the
+        // body's own top edge, one column inside it. The gap that leaves at
+        // the top left is the whole point: a closed box round the body would
+        // read as a second frame inside the list rather than as one line.
+        let h = stack_of_two();
+        assert_eq!(
+            picture(&h, 58, 6),
+            format!(
+                "╭━▾ ttree\n\
+                 ├─▸ fish\n\
+                 │╭ ttree {top}╮\n\
+                 │{hole}│\n\
+                 │{hole}│\n\
+                 ╰{floor}╯",
+                top = line(48),
+                hole = gap(56),
+                floor = line(56),
+            )
+        );
+        // And the same shape holds at a phone's width.
+        assert_eq!(
+            picture(&h, 34, 5),
+            format!(
+                "╭━▾ ttree\n\
+                 ├─▸ fish\n\
+                 │╭ ttree {top}╮\n\
+                 │{hole}│\n\
+                 ╰{floor}╯",
+                top = line(24),
+                hole = gap(32),
+                floor = line(32),
+            )
+        );
+    }
+
+    #[test]
+    fn tabs_are_joined_by_the_line_they_hang_on() {
+        let (mut tree, a) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("nvim"));
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@2", "%2").with_title("claude")).unwrap();
+        tree.split(b, Layout::SplitH, Leaf::new("@3", "%3").with_title("cargo")).unwrap();
+        tree.retype(a, Layout::Tabbed);
+        tree.focus(a);
+        let h = Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None };
+        let out = picture(&h, 58, 5);
+        let rows: Vec<&str> = out.lines().collect();
+        // Three columns of line between two tabs, nothing around it, and every
+        // tab keeps its marker in front of its own name.
+        assert_eq!(rows[0], "╭━▾ nvim───▸ claude───▸ cargo", "{out}");
+        assert!(rows[1].starts_with("│╭ nvim ") && rows[1].ends_with('╮'), "{out}");
+        assert!(rows[4].starts_with('╰') && rows[4].ends_with('╯'), "{out}");
+    }
+
+    #[test]
+    fn a_group_nested_in_a_list_hangs_off_a_branch_of_its_own() {
+        // The outer stroke carries on down past every row of its own list, so
+        // even its last row is a branch; a nested level ends with its last row
+        // and says so with `┕`.
+        let h = nested_list();
+        let out = picture(&h, 58, 8);
+        let rows: Vec<&str> = out.lines().collect();
+        assert_eq!(rows[0], "╭─▸ ttree", "{out}");
+        assert_eq!(rows[1], "├─▸ fish", "{out}");
+        assert_eq!(rows[2], "┝━▾ agents (2)", "{out}");
+        assert_eq!(rows[3], "│ ├─▸ claude", "{out}");
+        assert_eq!(rows[4], "│ ┕━▾ htop", "{out}");
+        assert!(rows[5].starts_with("│╭ htop ") && rows[5].ends_with('╮'), "{out}");
+        assert!(rows[7].starts_with('╰') && rows[7].ends_with('╯'), "{out}");
+    }
+
+    #[test]
+    fn a_split_inside_a_group_meets_the_stroke_at_both_ends() {
+        // The divider is the left pane's own right side, so it meets the top
+        // edge at `┬` and the bottom at `┴`, and the right pane draws no left
+        // side at all: nesting never doubles a line.
+        let h = split_in_a_group();
+        assert_eq!(
+            picture(&h, 58, 5),
+            format!(
+                "╭━▾ ttree (2)\n\
+                 ├─▸ fish\n\
+                 │╭ nvim {left}┬─ claude {right}╮\n\
+                 │{hole}│{rest}│\n\
+                 ╰{floor}┴{tail}╯",
+                left = line(21),
+                right = line(18),
+                hole = gap(28),
+                rest = gap(27),
+                floor = line(28),
+                tail = line(27),
+            )
+        );
+    }
+
+    #[test]
+    fn a_strip_nested_in_a_list_opens_onto_a_split() {
+        // Stack, then tabs, then a split, all under one stroke. The strip's
+        // row is folded in under the row that names it rather than left below
+        // the whole list, which is the one place this differs from the mockup
+        // it comes from.
+        let h = strip_over_a_split();
+        let out = picture(&h, 58, 6);
+        let rows: Vec<&str> = out.lines().collect();
+        assert_eq!(rows[0], "╭━▾ agents (3)", "{out}");
+        assert_eq!(rows[1], "│ ┕━▾ claude (2)───▸ htop───▸ wide", "{out}");
+        assert_eq!(rows[2], "├─▸ fish", "{out}");
+        assert!(rows[3].starts_with("│╭ claude "), "{out}");
+        assert!(rows[3].contains("┬─ cargo "), "{out}");
+        assert!(rows[3].ends_with('╮'), "{out}");
+        assert!(rows[5].contains('┴'), "{out}");
+    }
+
+    #[test]
+    fn a_group_in_a_split_hangs_off_the_divider_and_is_never_walled_in() {
+        // The right side of the stroke begins at the row the content it wraps
+        // begins on, so the nested group's rows are outside it: no `┤`, no `╮`
+        // stranded beside a header row, and one bottom for both halves.
+        let h = group_in_a_split();
+        let out = picture(&h, 58, 7);
+        let rows: Vec<&str> = out.lines().collect();
+        assert_eq!(rows[0], "╭━▾ ttree (2)", "{out}");
+        assert_eq!(rows[1], "├─▸ fish", "{out}");
+        assert!(rows[2].starts_with("│╭ nvim "), "{out}");
+        assert!(rows[2].ends_with("┬━▾ claude"), "{out}");
+        assert!(rows[3].ends_with("├─▸ cargo"), "{out}");
+        assert!(rows[4].contains("│╭ claude "), "{out}");
+        assert!(rows[4].ends_with('╮'), "{out}");
+        assert!(rows[6].starts_with('╰') && rows[6].ends_with('╯'), "{out}");
+        assert_eq!(rows[6].matches('┴').count(), 1, "{out}");
+        assert!(!out.contains('┤'), "a T-intersection in the stroke:\n{out}");
+    }
+
+    #[test]
+    fn a_pane_with_no_group_over_it_keeps_its_square_box() {
+        // Nothing wraps it, so there is no stroke to hand its left and its
+        // bottom to, and two neighbours still meet as two frames.
+        let (h, _a, _b) = harness();
+        let out = picture(&h, 58, 4);
+        let rows: Vec<&str> = out.lines().collect();
+        assert!(rows[0].starts_with("┌ left "), "{out}");
+        assert!(rows[0].contains("┐┌ right "), "{out}");
+        assert!(rows[0].ends_with('┐'), "{out}");
+        assert!(rows[3].starts_with('└') && rows[3].ends_with('┘'), "{out}");
+        assert!(!out.contains('╭'), "a group's stroke where no group is:\n{out}");
+    }
+
+    #[test]
+    fn a_group_beside_a_plain_pane_spends_one_column_on_its_stroke() {
+        // Inset one, not two: at two, the plain pane's right side, the group's
+        // stroke and the body's own left would be three verticals inside four
+        // columns.
+        let h = group_beside_pane();
+        let out = picture(&h, 58, 5);
+        let rows: Vec<&str> = out.lines().collect();
+        assert!(rows[0].starts_with("┌ user@dev "), "{out}");
+        assert!(rows[0].ends_with("┐╭━▾ ttree"), "{out}");
+        assert!(rows[1].ends_with("│├─▸ fish"), "{out}");
+        assert!(rows[2].contains("││╭ ttree "), "{out}");
+        assert!(rows[4].contains("┘╰"), "the two bottoms meet:\n{out}");
+    }
+
+    #[test]
+    fn the_whole_stroke_takes_the_active_colour_when_focus_is_inside_it() {
+        // What the accent bar in front of the open row used to say, said by
+        // the one line that is now the group's frame, header rows included.
+        let h = stack_of_two();
+        let area = Rect::new(0, 0, 58, 7);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let theme = theme();
+        let t = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let cell = |x: u16, y: u16| t.backend().buffer()[(x, y)].clone();
+        for (x, y, glyph) in [
+            (0, 0, "╭"),
+            (1, 0, "━"),
+            (0, 1, "├"),
+            (0, 4, "│"),
+            (0, 5, "╰"),
+            (57, 5, "╯"),
+            (57, 2, "╮"),
+        ] {
+            let c = cell(x, y);
+            assert_eq!(c.symbol(), glyph, "at {x},{y}");
+            assert_eq!(c.fg, theme.active, "at {x},{y} the stroke is not lit");
+        }
+        // The marker follows the stroke straight away: no accent bar takes a
+        // column in front of it any more.
+        assert_eq!(cell(2, 0).symbol(), "▾");
+        let accents = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .filter(|(x, y)| t.backend().buffer()[(*x, *y)].symbol() == "▌")
+            .count();
+        assert_eq!(accents, 0, "the accent bar outlived the stroke");
     }
 
     #[test]
@@ -1599,10 +2117,14 @@ mod tests {
     fn a_tiny_terminal_still_renders_without_panicking() {
         // A one-cell terminal is not useful, but it must not crash: ratatui
         // panics on out-of-bounds rects, so this is a real risk.
-        let (h, _a, _b) = harness();
-        for (w, h_) in [(1u16, 1u16), (3, 2), (6, 3), (20, 4), (2, 20)] {
-            let out = draw(&h, Rect::new(0, 0, w, h_), Mode::Normal, None, true);
-            assert!(!out.is_empty());
+        let (plain, _a, _b) = harness();
+        // And a group, whose stroke has corners to place at every edge of a
+        // rect that may have no room for any of them.
+        for h in [plain, stack_of_two(), group_in_a_split(), strip_over_a_split()] {
+            for (w, rows) in [(1u16, 1u16), (3, 2), (6, 3), (20, 4), (2, 20)] {
+                let out = draw(&h, Rect::new(0, 0, w, rows), Mode::Normal, None, true);
+                assert!(!out.is_empty());
+            }
         }
     }
 

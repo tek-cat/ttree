@@ -41,16 +41,21 @@ ttree --fresh          # ignore the saved layout and start from one pane
   own label back. Clicking the NORMAL /
   INTERACT label in the bar switches modes. `PageUp` / `PageDown` go straight
   to the focused pane, so a pager or editor can be paged without entering it.
-- **Nested groups.** A group inside a group draws its header under the row
-  that names it, indented, rather than below the whole list: a tabbed pair
-  that is the second of three stacked panes has its strip on the row right
-  after its own. Only the group being shown is opened out, so the header is
-  always the chrome of what is on screen. Every header row carries the same
-  marker, tabs included: pointing down is the one on screen, pointing right is
-  one that is not. Tabs are packed from the left at the width of their own
-  names, nested rows hang off a `└─` guide, nothing is filled with color (the
-  row on screen is bold with a `▌` at its edge, the rest are faint), and a
-  rule closes the header off from the pane below it.
+- **Nested groups.** A group's rows and the frame around its panes are one
+  continuous stroke: it opens at the first row, runs down past the rest of the
+  list, along the bottom and back up the right to the body's own top edge, one
+  column inside it. A group inside a group draws its header under the row that
+  names it, hanging off a branch of that stroke, rather than below the whole
+  list: a tabbed pair that is the second of three stacked panes has its strip
+  on the row right after its own. Only the group being shown is opened out, so
+  the header is always the chrome of what is on screen. Every header row
+  carries the same marker, tabs included: pointing down is the one on screen,
+  pointing right is one that is not, and the row on screen takes the heavy
+  branch (`┝━`) and the bold too. Tabs are packed from the left at the width
+  of their own names and joined by the line they hang on. Nothing is filled
+  with color; the stroke takes the active color for its whole length when
+  focus is anywhere inside the group, and everything else structural is faint.
+  A pane with no group over it keeps its own square box.
 - **Groups.** Moving the first or last tab of a tabbed group left or right (or
   the top or bottom pane of a stack up or down) takes it out to sit beside the
   group, and moving it back puts it in as the nearest tab again. A group left

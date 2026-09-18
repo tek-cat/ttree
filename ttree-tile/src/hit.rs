@@ -193,12 +193,10 @@ fn node_at(tree: &Tree, rects: &SecondaryMap<NodeId, Rect>, id: NodeId, x: u16, 
                         }
                         Hit::None
                     }
-                    // The rule is a line, not something to pick.
-                    Band::Rule => Hit::None,
                 };
             }
-            // Inside the header, but on a column no row reaches: the indent
-            // in front of a nested row belongs to nothing that can be picked.
+            // Inside the header, but on a column no row reaches: the stroke in
+            // front of a row belongs to nothing that can be picked.
             return Hit::None;
         }
     }
@@ -377,14 +375,19 @@ mod tests {
         let _c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
         t.retype(a, Layout::Tabbed);
         let rects = t.layout(Rect::new(0, 0, 90, 30));
-        // Packed from the left, each as wide as its own name: `▸ a` is three
-        // columns, then three for the dot between, so 0..3, 6..9, 12..15.
-        assert_eq!(hit_test(&t, &rects, 1, 0), Hit::Tab { container: t.root, index: 0 });
-        assert_eq!(hit_test(&t, &rects, 7, 0), Hit::Tab { container: t.root, index: 1 });
-        assert_eq!(hit_test(&t, &rects, 13, 0), Hit::Tab { container: t.root, index: 2 });
-        // The dot between two tabs belongs to neither, and so does the empty
-        // run after the last one.
-        assert_eq!(hit_test(&t, &rects, 4, 0), Hit::None);
+        // The strip starts where every header row's text does, two columns in
+        // from the stroke it hangs on. Packed from the left, each tab as wide
+        // as its own name: `▸ a` is three columns, then three of joining line,
+        // so 2..5, 8..11, 14..17.
+        assert_eq!(hit_test(&t, &rects, 3, 0), Hit::Tab { container: t.root, index: 0 });
+        assert_eq!(hit_test(&t, &rects, 9, 0), Hit::Tab { container: t.root, index: 1 });
+        assert_eq!(hit_test(&t, &rects, 15, 0), Hit::Tab { container: t.root, index: 2 });
+        // The line joining two tabs belongs to neither, the stroke in front of
+        // the strip belongs to nothing that can be picked, and neither does
+        // the empty run after the last tab.
+        assert_eq!(hit_test(&t, &rects, 6, 0), Hit::None);
+        assert_eq!(hit_test(&t, &rects, 0, 0), Hit::None, "the stroke is not a tab");
+        assert_eq!(hit_test(&t, &rects, 1, 0), Hit::None, "nor the line into the first name");
         assert_eq!(hit_test(&t, &rects, 60, 0), Hit::None);
         // Below the strip is the visible tab's content.
         assert!(matches!(hit_test(&t, &rects, 45, 10), Hit::Leaf { .. }));

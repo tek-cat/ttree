@@ -266,7 +266,11 @@ fn assert_terminal_prepared(tile: &TileProcess) {
 /// How many pane frames are on screen: every leaf draws a full border box, so
 /// its top-left corner is one per pane.
 fn pane_count(contents: &str) -> usize {
-    contents.matches('┌').count()
+    // A pane outside every group opens its frame with a square corner; one
+    // inside a group opens it with the rounded corner of the stroke that
+    // wraps the group. The group's own stroke turns at that same glyph, so it
+    // is the space before a title that says which of the two is a pane.
+    contents.matches("┌ ").count() + contents.matches("╭ ").count()
 }
 
 /// Default sidebar width, so pane coordinates can be computed from it.
@@ -406,7 +410,7 @@ fn the_layout_keys_and_help_work_through_a_terminal() {
         tile.contents()
     );
     let top = tile.panes().lines().next().unwrap_or_default().to_string();
-    assert!(!top.contains('┌'), "the top row should be a tab strip: {top:?}");
+    assert_eq!(pane_count(&top), 0, "the top row should be a tab strip: {top:?}");
     assert!(top.split_whitespace().count() >= 2, "a label per pane: {top:?}");
     // And the sidebar shows the container as tabbed.
     assert!(tile.contents().contains("tabbed (2)"), "{}", tile.contents());
@@ -1290,7 +1294,7 @@ fn dragging_a_pane_onto_another_re_parents_it() {
         tile.contents()
     );
     let top = tile.panes().lines().next().unwrap_or_default().to_string();
-    assert!(!top.contains('┌'), "the top row should be the tab strip: {top:?}");
+    assert_eq!(pane_count(&top), 0, "the top row should be the tab strip: {top:?}");
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
     assert_eq!(windows.lines().count(), 2, "a re-parent must not kill a window: {windows}");
     tile.quit();
@@ -1701,7 +1705,7 @@ fn clicking_a_stack_title_shows_that_pane() {
     let row = tile
         .panes()
         .lines()
-        .position(|l| l.contains("beta") && !l.contains('┌'))
+        .position(|l| l.contains("beta") && pane_count(l) == 0)
         .expect("a title row for the hidden pane") as u16;
     tile.send(&press(SIDEBAR + 30, row));
     tile.send(&release(SIDEBAR + 30, row));
@@ -1715,8 +1719,8 @@ fn clicking_a_stack_title_shows_that_pane() {
     // Once the effect settles, the revealed pane is whole and both titles stay.
     std::thread::sleep(Duration::from_millis(400));
     let panes = tile.panes();
-    assert!(panes.contains("BETA-OK") && panes.contains("┌ beta"), "{panes}");
-    assert!(panes.lines().any(|l| l.contains("alpha") && !l.contains('┌')), "{panes}");
+    assert!(panes.contains("BETA-OK") && panes.contains("╭ beta"), "{panes}");
+    assert!(panes.lines().any(|l| l.contains("alpha") && pane_count(l) == 0), "{panes}");
     tile.quit();
 }
 

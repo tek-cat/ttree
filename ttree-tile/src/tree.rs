@@ -122,37 +122,45 @@ pub enum Band {
     Tabs { group: NodeId },
     /// One child of a stacked container, on a row of its own.
     Title { group: NodeId, index: usize },
-    /// The line closing the header off from the pane under it.
-    Rule,
 }
 
-/// What to draw in the two columns in front of a nested row, so the nesting
-/// is shown rather than counted out in spaces.
+/// The glyph the stroke makes where it passes a header row.
+///
+/// A group's rows hang off one vertical line, so each row says whether that
+/// line starts here, carries on past it, or ends with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Guide {
-    /// A row of the outermost group: nothing in front of it.
-    None,
-    /// A nested row with more of its own level below it.
+    /// The stroke starts here and turns down into the body: `\u{256d}`.
+    Corner,
+    /// The stroke drops off a top edge arriving from the left: `\u{252c}`.
+    Tee,
+    /// The line carries on below this row: `\u{251c}`.
     Branch,
-    /// The last row of its level.
-    Last,
+    /// The last row of a nested level, whose line ends with it: `\u{2514}`.
+    End,
 }
 
-/// A header row and the strip of screen it is drawn in.
+/// A header row: where the stroke passes it, and the columns its own text has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderLine {
     pub band: Band,
     pub guide: Guide,
-    /// The whole header's width at the top, and the tab that owns it once the
-    /// nesting goes deeper: a group's rows belong under the row that names
-    /// it, not across a width it does not own.
+    /// The column the branch glyph sits in. The row's text starts
+    /// [`HEADER_INDENT`] columns right of it, which is what leaves room for
+    /// the glyph and the `\u{2500}` that carries the eye into the name.
+    pub stroke: u16,
+    /// The row's own text: the marker and name, or the whole tab strip. A
+    /// click is tested against this, so the stroke in front of it picks
+    /// nothing, and a nested group's rows are kept inside the row that names
+    /// them rather than spreading across a width they do not own.
     pub rect: Rect,
 }
 
-/// How far a nested group's rows sit inside the row that names them.
+/// How far a row's text sits from the stroke that carries it, which is also
+/// how far a nested group's rows sit inside the row that names them.
 pub const HEADER_INDENT: u16 = 2;
 
-/// The `\u{b7}` between two tabs, with a space on each side.
+/// The `\u{2500}\u{2500}\u{2500}` joining two tabs.
 pub const TAB_SEPARATOR: u16 = 3;
 
 /// A tab is its marker, a space and its name.
@@ -604,29 +612,33 @@ impl Tree {
     }
 
     fn walk_header(&self, id: NodeId, rect: Rect, out: &mut dyn FnMut(HeaderLine)) {
+        let stroke = self.stroke_x(id, rect);
+        let x = stroke.saturating_add(HEADER_INDENT);
+        let width = rect.right().saturating_sub(x);
+        // Where this group's line comes from. A group with a column of its own
+        // opens the stroke; one hanging off a divider inside another group's
+        // body drops out of the top edge arriving at that column, and one
+        // sitting on a line that already runs down is a branch off it.
+        let first = if self.owns_stroke(id) {
+            Guide::Corner
+        } else if self.hangs_off_divider(id) {
+            Guide::Tee
+        } else {
+            Guide::Branch
+        };
         let mut y = rect.y;
-        let mut any = false;
-        self.push_header_lines(id, rect.x, rect.width, Guide::None, &mut y, &mut |line| {
-            any = true;
-            out(line);
-        });
-        // The header closes with a rule, so the chrome reads as one block
-        // against the pane under it without spending a blank row on it.
-        if any {
-            out(HeaderLine {
-                band: Band::Rule,
-                guide: Guide::None,
-                rect: Rect::new(rect.x, y, rect.width, 1),
-            });
-        }
+        self.push_header_lines(id, stroke, x, width, true, first, &mut y, out);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_header_lines(
         &self,
         id: NodeId,
+        stroke: u16,
         x: u16,
         width: u16,
-        guide: Guide,
+        outer: bool,
+        first: Guide,
         y: &mut u16,
         out: &mut dyn FnMut(HeaderLine),
     ) {
@@ -637,7 +649,10 @@ impl Tree {
         match c.layout {
             Layout::Tabbed => {
                 let line = Rect::new(x, *y, width, 1);
-                out(HeaderLine { band: Band::Tabs { group: id }, guide, rect: line });
+                // A strip is its group's only row, so a nested one ends the
+                // branch it hangs on.
+                let guide = if outer { first } else { Guide::End };
+                out(HeaderLine { band: Band::Tabs { group: id }, guide, stroke, rect: line });
                 *y = y.saturating_add(1);
                 let Some(visible) = self.visible_child(id) else { return };
                 let Some(index) = c.children.iter().position(|child| *child == visible) else {
@@ -647,9 +662,11 @@ impl Tree {
                 let Some(span) = self.tab_spans(id, line).get(index).copied() else { return };
                 self.push_header_lines(
                     visible,
+                    span.x,
                     span.x.saturating_add(HEADER_INDENT),
                     span.width.saturating_sub(HEADER_INDENT),
-                    Guide::Last,
+                    false,
+                    Guide::Branch,
                     y,
                     &mut *out,
                 );
@@ -658,27 +675,36 @@ impl Tree {
                 let visible = self.visible_child(id);
                 let last = c.children.len().saturating_sub(1);
                 for (index, child) in c.children.iter().enumerate() {
-                    // The outermost group's rows have nothing in front of
-                    // them; a nested one's hang off the row that names it.
-                    let guide = match guide {
-                        Guide::None => Guide::None,
-                        _ if index == last => Guide::Last,
-                        _ => Guide::Branch,
+                    // The outermost group's line carries on into its body, so
+                    // even its last row is a branch; a nested one's ends.
+                    let guide = if outer {
+                        if index == 0 {
+                            first
+                        } else {
+                            Guide::Branch
+                        }
+                    } else if index == last {
+                        Guide::End
+                    } else {
+                        Guide::Branch
                     };
                     out(HeaderLine {
                         band: Band::Title { group: id, index },
                         guide,
+                        stroke,
                         rect: Rect::new(x, *y, width, 1),
                     });
                     *y = y.saturating_add(1);
-                    // A title row owns the full width it was given, so its
-                    // nested rows only step in by the indent.
+                    // A nested group hangs off the row that names it: its own
+                    // line runs down the column that row's text starts in.
                     if visible == Some(*child) {
                         self.push_header_lines(
                             *child,
+                            x,
                             x.saturating_add(HEADER_INDENT),
                             width.saturating_sub(HEADER_INDENT),
-                            Guide::Last,
+                            false,
+                            Guide::Branch,
                             y,
                             &mut *out,
                         );
@@ -697,6 +723,64 @@ impl Tree {
         self.container(id).is_some_and(|c| c.layout.is_group())
             && self.container(parent).is_some_and(|p| p.layout.is_group())
             && self.visible_child(parent) == Some(id)
+    }
+
+    /// Whether any container above this node is a group, which is to say
+    /// whether it is drawn inside a stroke somebody else already owns.
+    fn inside_group(&self, id: NodeId) -> bool {
+        let mut cur = self.parent(id);
+        while let Some(node) = cur {
+            if self.container(node).is_some_and(|c| c.layout.is_group()) {
+                return true;
+            }
+            cur = self.parent(node);
+        }
+        false
+    }
+
+    /// Whether this group spends a column of its own rect on its stroke.
+    ///
+    /// A group inside another group's body never does: the line to its left is
+    /// already there, either the outer stroke or the right edge of the sibling
+    /// beside it, and drawing a second one would double every nested frame.
+    pub fn owns_stroke(&self, id: NodeId) -> bool {
+        self.container(id).is_some_and(|c| c.layout.is_group()) && !self.inside_group(id)
+    }
+
+    /// Whether the line this group hangs on arrives as a top edge from the
+    /// left, rather than running down from above.
+    fn hangs_off_divider(&self, id: NodeId) -> bool {
+        let Some(parent) = self.parent(id) else { return false };
+        self.container(parent)
+            .is_some_and(|c| c.layout == Layout::SplitH && c.children.first() != Some(&id))
+    }
+
+    /// The column this group's stroke runs down. Its own first column when it
+    /// owns one, otherwise the line already drawn beside it.
+    pub fn stroke_x(&self, id: NodeId, rect: Rect) -> u16 {
+        if self.container(id).is_some_and(|c| c.layout.is_group()) && !self.owns_stroke(id) {
+            rect.x.saturating_sub(1)
+        } else {
+            rect.x
+        }
+    }
+
+    /// Everything the stroke wraps: the group's rect less its header rows and
+    /// less the column the stroke runs down.
+    ///
+    /// The one column between the stroke and the body's own top edge is what
+    /// makes the line read as a spiral rather than a closed box, and it is
+    /// what both the layout and the renderer measure from, so a pane's tmux
+    /// window and the frame around it can never disagree.
+    pub fn group_body(&self, id: NodeId, rect: Rect) -> Rect {
+        let header = self.header_height(id, rect);
+        let x = self.stroke_x(id, rect).saturating_add(1);
+        Rect::new(
+            x,
+            rect.y.saturating_add(header),
+            rect.right().saturating_sub(x),
+            rect.height.saturating_sub(header),
+        )
     }
 
     /// The rows of chrome this container draws at the top of `rect`, which is
@@ -1707,14 +1791,9 @@ impl Tree {
                 }
             }
             Layout::Tabbed => {
-                // The strip, plus any nested group's rows folded under it.
-                let header = self.header_height(id, rect);
-                let body = Rect::new(
-                    rect.x,
-                    rect.y + header,
-                    rect.width,
-                    rect.height.saturating_sub(header),
-                );
+                // The strip, plus any nested group's rows folded under it, and
+                // then everything the stroke wraps.
+                let body = self.group_body(id, rect);
                 let visible = self.visible_child(id);
                 for child in &c.children {
                     let r = if Some(*child) == visible {
@@ -1728,13 +1807,7 @@ impl Tree {
             Layout::Stacked => {
                 // One title row per child, plus the rows of a group nested
                 // under the visible one, then that child below them all.
-                let header = self.header_height(id, rect);
-                let body = Rect::new(
-                    rect.x,
-                    rect.y + header,
-                    rect.width,
-                    rect.height.saturating_sub(header),
-                );
+                let body = self.group_body(id, rect);
                 let visible = self.visible_child(id);
                 for child in &c.children {
                     let r = if Some(*child) == visible {
@@ -2343,13 +2416,14 @@ mod tests {
         let b = t.split(a, Layout::SplitH, leaf("b")).unwrap();
         t.retype(a, Layout::Tabbed);
         t.focus(b);
-        // The strip, then the rule that closes the header off.
+        // The strip, and then everything the stroke wraps: the row below it,
+        // and every column but the one the stroke runs down.
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[b], Rect::new(0, 2, 80, 22), "focused tab fills the body");
+        assert_eq!(rects[b], Rect::new(1, 1, 79, 23), "focused tab fills the body");
         assert_eq!(rects[a].height, 0, "hidden tabs get no area");
         t.focus(a);
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[a], Rect::new(0, 2, 80, 22));
+        assert_eq!(rects[a], Rect::new(1, 1, 79, 23));
         assert_eq!(rects[b].height, 0);
     }
 
@@ -2403,9 +2477,10 @@ mod tests {
         let c = t.split(b, Layout::SplitH, leaf("c")).unwrap();
         t.retype(a, Layout::Stacked);
         t.focus(c);
-        // Three titles and the rule under them.
+        // Three titles, and the body starting on the row under the last of
+        // them: nothing is spent on a rule between the two any more.
         let rects = t.layout(Rect::new(0, 0, 80, 24));
-        assert_eq!(rects[c], Rect::new(0, 4, 80, 20));
+        assert_eq!(rects[c], Rect::new(1, 3, 79, 21));
         assert_eq!(rects[a].height, 0);
         assert_eq!(rects[b].height, 0);
     }
