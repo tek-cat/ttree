@@ -266,11 +266,12 @@ fn assert_terminal_prepared(tile: &TileProcess) {
 /// How many pane frames are on screen: every leaf draws a full border box, so
 /// its top-left corner is one per pane.
 fn pane_count(contents: &str) -> usize {
-    // A pane outside every group opens its frame with a square corner; one
-    // inside a group opens it with the rounded corner of the stroke that
-    // wraps the group. The group's own stroke turns at that same glyph, so it
-    // is the space before a title that says which of the two is a pane.
-    contents.matches("┌ ").count() + contents.matches("╭ ").count()
+    // Every pane has one top-right corner: `┐` on a pane of its own and on
+    // the loop that turns into the row naming a group's open pane, `┬` where
+    // a pane in a group meets a divider, and `┤` where one meets the group's
+    // right side. A group opening onto a split would count its loop as well,
+    // which none of these tests build.
+    contents.matches('┐').count() + contents.matches('┬').count() + contents.matches('┤').count()
 }
 
 /// Default sidebar width, so pane coordinates can be computed from it.
@@ -410,7 +411,7 @@ fn the_layout_keys_and_help_work_through_a_terminal() {
         tile.contents()
     );
     let top = tile.panes().lines().next().unwrap_or_default().to_string();
-    assert_eq!(pane_count(&top), 0, "the top row should be a tab strip: {top:?}");
+    assert!(top.contains('▾') && top.contains('▸'), "the top row should be a tab strip: {top:?}");
     assert!(top.split_whitespace().count() >= 2, "a label per pane: {top:?}");
     // And the sidebar shows the container as tabbed.
     assert!(tile.contents().contains("tabbed (2)"), "{}", tile.contents());
@@ -1294,7 +1295,7 @@ fn dragging_a_pane_onto_another_re_parents_it() {
         tile.contents()
     );
     let top = tile.panes().lines().next().unwrap_or_default().to_string();
-    assert_eq!(pane_count(&top), 0, "the top row should be the tab strip: {top:?}");
+    assert!(top.contains('▾') && top.contains('▸'), "the top row should be the tab strip: {top:?}");
     let windows = tmux.tmux(&["list-windows", "-t", "e2e", "-F", "#{window_id}"]);
     assert_eq!(windows.lines().count(), 2, "a re-parent must not kill a window: {windows}");
     tile.quit();
@@ -1719,7 +1720,7 @@ fn clicking_a_stack_title_shows_that_pane() {
     // Once the effect settles, the revealed pane is whole and both titles stay.
     std::thread::sleep(Duration::from_millis(400));
     let panes = tile.panes();
-    assert!(panes.contains("BETA-OK") && panes.contains("╭ beta"), "{panes}");
+    assert!(panes.contains("BETA-OK") && panes.contains("▾ beta ◂"), "{panes}");
     assert!(panes.lines().any(|l| l.contains("alpha") && pane_count(l) == 0), "{panes}");
     tile.quit();
 }
@@ -1779,7 +1780,9 @@ fn a_tab_steps_out_of_its_group_and_a_selected_group_moves_whole() {
     // The tab strip is on the left now and the other pane's frame is right of it.
     assert_eq!(pane_count(&tile.contents()), 2, "{}", tile.contents());
     let top = tile.panes().lines().next().unwrap_or_default().to_string();
-    let frame = top.chars().position(|c| c == '┌').unwrap_or(0);
+    // The strip opens its box with `┌` too, so the pane's own frame is the
+    // corner with a title right after it.
+    let frame = top.find("┌ ").map_or(0, |at| top[..at].chars().count());
     assert!(frame > 20, "the group's tab strip should come first: {top:?}");
     tile.quit();
 }

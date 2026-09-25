@@ -154,7 +154,7 @@ directly by tests without going through a command line at all.
 - **Chrome geometry lives in one function.** `tree::content_rect` is what both
   the engine (sizing tmux windows) and the renderer (drawing content) use; if
   they disagreed, every pane's content would be offset from its own frame.
-  `tree::group_body` is the same rule one level up, for what a group's stroke
+  `tree::group_body` is the same rule one level up, for what a group's header
   leaves its children.
 - **Deferred resize.** A border drag updates weights and draws frozen frames,
   and tmux hears one `resize-window` per pane on release. A frozen snapshot is
@@ -300,11 +300,18 @@ directly by tests without going through a command line at all.
   folding a nested group's rows in under its own row and indenting them by
   depth. Before that, a group's rows started at the top of its own rect, so a
   tabbed pair that was the second of three stacked panes drew its strip below
-  the third one's title, a gap away from its name. Only the child a group is
-  showing is opened out, in a stack as in a strip: the chrome on screen is the
-  chrome of what is on screen, and rows for a branch nobody can see would be a
-  list of somewhere else. The cost is that a stack holding groups changes
-  header height as the selection moves along it, which resizes the pane below.
+  the third one's title, a gap away from its name. **In a stack, every group
+  is expanded, open or closed**: a tabbed group's row *is* its strip
+  (`Tree::push_strip`), with no row naming the group above it and no indent,
+  since a name row with the strip hung under it said the same thing twice,
+  and a nested stack's rows hang under its name. Nothing inside a closed
+  group is marked open (`Tree::shows` is `▾` only when every group above is
+  showing that branch), and only the open row gets the loop's arrow. This
+  used to open out only the child on screen, which made the header change
+  height as the selection moved along a stack holding groups and resized
+  the pane below; now the rows are the same whichever is open, and any pane
+  in the list is one click away. Under a tab, only the open tab's rows are
+  shown, since a strip has one row to hang them under.
   `header_hoisted` says whose rows they are: a group whose
   rows were folded into the list above draws none of its own, so
   `Tree::header_height` gives it zero and its whole rect is content. The
@@ -340,46 +347,66 @@ directly by tests without going through a command line at all.
   is the child on screen, `▸` is one that is not, in the strip as in the
   list. The styles say it too, but a theme with little contrast, or a
   screenshot of one, leaves only the arrow.
-- **One stroke wraps a group.** A group's header rows and the frame around its
-  body are one continuous line: `╭` where its first row starts, down the left
-  past every row of the list, `╰` along the bottom, and back up the right to
-  the `╮` that closes the body's own top edge. `tree::group_body` is where the
-  inset lives, so the layout, the renderer and the hit test measure it once:
-  the body sits one column inside the stroke, and its top edge one column
-  inside that, which is the gap at the top left that makes the line read as a
-  spiral out of the list rather than as a closed box under it. Inset one, not
-  two: at two, a group beside another pane stacks three verticals inside four
-  columns (the neighbour's right side, the stroke, and the body's own left)
-  and none of them says anything the other two do not. The right side begins
-  at the row the content it wraps begins on, never at the top, which is why a
-  group nested in a split has its rows outside the loop and why there is no
-  `┤` anywhere in the stroke: a line running into the side of another would
-  claim the rows above it were inside something they are not. A pane under a
-  stroke draws only what the stroke does not (`render::draw_body_frame`): its
-  top edge, its right side, and the `┬` and `┴` where a divider meets the
-  edges it crosses. A group inside another group's body draws no loop at all
-  (`Tree::owns_stroke`): the line to its left is already there, the sibling's
-  right side or the outer stroke, and a second one would double every nested
-  frame. A pane with no group over it is untouched, square `┌ title ───┐` box
-  and all, because nothing is wrapping it to give its left and its bottom to.
+- **A group is one square box, and its loop points at the open row.** A
+  group's header rows and the frame around its body are one line: `┌` where
+  its first row starts, down the left past every row of the list, `└` along
+  the bottom, and up the right side, which climbs to the open row and turns
+  into it with `◂` (the same small triangle as the `▸`/`▾` markers). Rows
+  above the open one are outside the loop and rows below it inside, so moving
+  along a stack moves the loop with it. A strip that is the top of its box is
+  the top edge, `┌─▾ nvim ▾───▸ claude ◂──┐`: every name sits between two
+  arrows (its marker before it, the join's arrow after it), and both arrows
+  beside the open tab point down. A
+  strip nested in a list is a row like any other and gets
+  the arrow. The loop points at the innermost open row, which names what the
+  body shows. This replaced a rounded stroke that spiralled out of the list
+  into a body inset one column, with the pane drawing a titled edge of its
+  own inside it; the inset column and the title rule are both gone.
+  **The open row is the pane's top edge.** When the chain of groups a group
+  opens out into ends at a single pane (`Tree::merges_top`), the last header
+  row doubles as that pane's top, so `Tree::header_height` reserves one row
+  fewer than `Tree::header_extent` draws, and the pane draws no title of its
+  own (what its title adds to the name, such as `[history -N]`, goes at the
+  right end of that row). A group opening onto a split gives each
+  of its panes a box of its own with its own title,
+  `├ nvim ──┐┌ claude ──┤`, since the open row names the group and not them.
+  **Panes in a group are boxes, and the line breaks between them.** Two
+  panes meeting draw both their edges, a pane above closing with `└──┘` and
+  the one below opening with `┌ fish ┐`, as panes outside a group always
+  have; this replaced shared dividers (`┬`, `┴`, one rule between two panes),
+  which read as one seamless surface. A nested group is a box of its own too
+  (`Tree::draws_box`: every group but one folded into the list above it).
+  The group's box is only the header's line, the loop, and the box of a
+  single pane it opens onto; opening onto a split, its sides are the sides of
+  the panes along them. **Lines join by union.** A pane directly under a
+  header, or a nested box's first row there, takes the header's line into its
+  corner: `render::join` adds each piece's arms to whatever the cell holds
+  and `render::reaches_down` says whether the line above comes down into it,
+  so the corner comes out `├` or `┤` without the pane knowing what is above.
+  A pane with no group
+  over it is untouched, its own `┌ title ───┐` box and all.
 - **The header marks, it does not fill.** Nothing in a header carries a
   background of its own: the block is one flat `bar_bg`, the row on screen is
-  bold and heavy-branched, and everything else is the theme's own foreground
+  marked by its `▾` alone (never bold and never a heavy branch: a bold name,
+  or a `━` in front of it, on every open row made each level of nesting
+  shout), and everything else is the theme's own foreground
   made faint. Filled rows made three nested levels read as three equally loud
   bands, with the innermost the hardest to find, which is backwards. Faint
   rather than a grey of ttree-tile's own, because these colors are the user's
   tmux status colors and a fixed grey fights half of them. There is no `▌` in
-  front of the open row any more: the stroke runs down that column, and it is
-  what says where the keys are, taking the active color for its whole length
-  (header rows included) whenever focus is anywhere inside the group. Names
+  front of the open row any more: the box's left side runs down that column,
+  and the box is what says where the keys are, taking the active color for
+  its whole length (header rows and the arrow included) whenever focus is
+  anywhere inside the group. Names
   stay at full strength; structure does not.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
-  width of its own name (its marker, a space, the name) with three columns of
-  `───` between, rather than an equal share of the strip. The line joins the
-  tabs rather than a `·` separating them, because the strip hangs off the same
-  stroke everything else in a header does and a dot broke it into pieces;
-  `TAB_SEPARATOR` is still three columns wide, so only what is drawn there
-  changed and no hit box moved. Equal shares put a lake of columns between a
+  width of its own name (its marker, a space, the name) with the five columns
+  of `TAB_SEPARATOR` between, rather than an equal share of the strip. The
+  join is a space, an arrow back at the tab before it (`◂`, or `▾` after the
+  open tab), and `───` on to the next tab's own marker, so `◂───▸` reads as
+  arrows either side of each name; the arrow takes that tab's own style. A
+  line rather than a `·`, because the strip hangs off the same line
+  everything else in a header does and a dot broke it into pieces. Equal shares put a lake of columns between a
   tab and its name and threw the rows nested under a tab half a screen from
   it. When they do not all fit, the strip scrolls by exactly enough to keep
   the open tab whole, so the one in use is never the one cut off, and a tab
@@ -399,11 +426,11 @@ directly by tests without going through a command line at all.
   levels above it keep their own verticals through the rows in between
   (`render::draw_trunks`), or an indented row would hang off nothing. `Guide`
   is decided where the rows are built, since that is the only place that knows
-  whether a row opens its group's line (`╭`, or `┬` where it drops off a
-  divider arriving from the left), carries it on (`├`), or is the last of a
-  nested level and ends it (`└`). The row on screen takes the heavy form of
-  whichever it is (`┝`, `┕`, and `━` into the name) as well as its `▾` and its
-  bold, because a theme with little contrast leaves only the shape.
+  whether a row opens its group's line (`┌`, or `├` when it sits right under
+  another group's header and takes that line into its corner), carries it on (`├`), or is the last of a
+  nested level and ends it (`└`). Branches are light whichever row is open;
+  the `▾` is what says which one is, since a theme with little contrast
+  leaves only the shape.
 - **What is reserved and what is drawn are one walk.** `walk_header` emits
   the rows; `header_lines` collects them for the renderer and the hit test,
   `header_rows` counts them for the layout. Counting a second way drifted
@@ -412,7 +439,9 @@ directly by tests without going through a command line at all.
   indent draws nothing), which at phone widths reserved rows nobody drew and
   left a blank band above the pane. A drawing test cannot see a row that is
   not drawn, so the guard test compares the two directly, at ten sizes
-  including 1 and 2 columns wide and 1 and 2 rows tall.
+  including 1 and 2 columns wide and 1 and 2 rows tall. What it compares is
+  `header_extent`, the rows drawn; `header_height`, the rows reserved, is one
+  less when the last row is also the pane's top edge.
 - **A tab strip is not a pane.** Tabbed and stacked containers give the whole
   body to one child; hidden children get a zero-size rect, which is also why
   they cannot be clicked or resized.

@@ -3317,11 +3317,11 @@ mod tests {
         ws.asked.clear();
 
         // A tab strip, whose tabs start two columns in from the stroke they
-        // hang on: `▸ left` is 2..8, the join 8..11 and `▸ right` 11..18.
+        // hang on: `▸ left` is 2..8, the join 8..13 and `▸ right` 13..20.
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
-        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 12, 0));
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::ScrollUp, 14, 0));
         assert_eq!(wheel_went_to(&ws), Some(b), "got {:?}", ws.asked);
     }
 
@@ -3638,9 +3638,9 @@ mod tests {
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         // Tabs are packed from the left, two columns in from the stroke the
-        // strip hangs on: `▸ left` is columns 2..8, then the joining line,
-        // then `▸ right` from 11.
-        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 12, 0));
+        // strip hangs on: `▸ left` is columns 2..8, then the join, then
+        // `▸ right` from 13.
+        on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 14, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
     }
 
@@ -3651,13 +3651,13 @@ mod tests {
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
-        // `▸ left` is columns 2..8 and `▸ right` 11..18, packed from the left
+        // `▸ left` is columns 2..8 and `▸ right` 13..20, packed from the left
         // two columns in from the stroke the strip hangs on.
-        let (hidden, column) = if is_shown(&ui.rects, a) { (b, 12) } else { (a, 3) };
+        let (hidden, column) = if is_shown(&ui.rects, a) { (b, 14) } else { (a, 3) };
         let visible = if hidden == a { b } else { a };
 
         // The title already showing: nothing to animate.
-        let other_column = if column == 12 { 3 } else { 12 };
+        let other_column = if column == 14 { 3 } else { 14 };
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), other_column, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(visible)]);
         assert!(ui.switching.is_none());

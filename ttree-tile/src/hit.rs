@@ -176,7 +176,8 @@ fn node_at(tree: &Tree, rects: &SecondaryMap<NodeId, Rect>, id: NodeId, x: u16, 
     // that row: the rows of a nested group are drawn in this one's header,
     // under the row that names them.
     if container.layout.is_group() && !tree.header_hoisted(id) {
-        let height = tree.header_height(id, rect);
+        // Every row drawn, including one that doubles as the pane's top edge.
+        let height = tree.header_extent(id, rect);
         let header = Rect::new(rect.x, rect.y, rect.width, height);
         if contains(header, x, y) {
             for line in tree.header_lines(id, rect).into_iter().take(usize::from(height)) {
@@ -377,15 +378,16 @@ mod tests {
         let rects = t.layout(Rect::new(0, 0, 90, 30));
         // The strip starts where every header row's text does, two columns in
         // from the stroke it hangs on. Packed from the left, each tab as wide
-        // as its own name: `▸ a` is three columns, then three of joining line,
-        // so 2..5, 8..11, 14..17.
+        // as its own name: `▸ a` is three columns, then five of join (a space,
+        // an arrow and three of line), so 2..5, 10..13, 18..21.
         assert_eq!(hit_test(&t, &rects, 3, 0), Hit::Tab { container: t.root, index: 0 });
-        assert_eq!(hit_test(&t, &rects, 9, 0), Hit::Tab { container: t.root, index: 1 });
-        assert_eq!(hit_test(&t, &rects, 15, 0), Hit::Tab { container: t.root, index: 2 });
-        // The line joining two tabs belongs to neither, the stroke in front of
+        assert_eq!(hit_test(&t, &rects, 11, 0), Hit::Tab { container: t.root, index: 1 });
+        assert_eq!(hit_test(&t, &rects, 19, 0), Hit::Tab { container: t.root, index: 2 });
+        // The join between two tabs, arrow included, belongs to neither, the stroke in front of
         // the strip belongs to nothing that can be picked, and neither does
         // the empty run after the last tab.
         assert_eq!(hit_test(&t, &rects, 6, 0), Hit::None);
+        assert_eq!(hit_test(&t, &rects, 9, 0), Hit::None, "the join's last column");
         assert_eq!(hit_test(&t, &rects, 0, 0), Hit::None, "the stroke is not a tab");
         assert_eq!(hit_test(&t, &rects, 1, 0), Hit::None, "nor the line into the first name");
         assert_eq!(hit_test(&t, &rects, 60, 0), Hit::None);
@@ -435,11 +437,11 @@ mod tests {
         let root = t.root;
 
         // Room for all three: each is its name plus its marker and a space,
-        // with three columns of separator between them.
+        // with five columns of join between them.
         let line = Rect::new(0, 0, 80, 1);
         let spans = t.tab_spans(root, line);
         assert_eq!(spans.iter().map(|s| s.width).collect::<Vec<_>>(), vec![7, 6, 7]);
-        assert_eq!(spans.iter().map(|s| s.x).collect::<Vec<_>>(), vec![0, 10, 19]);
+        assert_eq!(spans.iter().map(|s| s.x).collect::<Vec<_>>(), vec![0, 12, 23]);
         // In order, no overlaps, nothing past the end.
         for pair in spans.windows(2) {
             assert!(pair[0].right() <= pair[1].x, "{spans:?}");
