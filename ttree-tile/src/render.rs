@@ -844,18 +844,24 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
         };
         let style = title_style(ctx, group, shown, focused_group);
         frame.render_widget(Paragraph::new(text).style(style), *span);
-        // The join belongs to neither tab, which is also why a click on it
-        // picks nothing: a space, an arrow back at this tab, and the line on
-        // to the next one's marker, so every name sits between two arrows.
-        // Both arrows beside the open tab point down, as its marker does.
-        let gap = Rect::new(span.right(), line.y, tree::TAB_SEPARATOR, 1);
-        if index + 1 < tabs.len() && tabs[index + 1].0.width > 0 && gap.right() <= line.right() {
-            put(frame, gap.x + 1, line.y, tab_arrow(shown), style);
-            let rule = "\u{2500}".repeat(usize::from(tree::TAB_SEPARATOR - 2));
-            frame.render_widget(
-                Paragraph::new(rule).style(faint(ctx)),
-                Rect::new(gap.x + 2, line.y, tree::TAB_SEPARATOR - 2, 1),
-            );
+    }
+    // The joins belong to neither tab, which is also why a click on one picks
+    // nothing: a space, an arrow back at the tab before it, and the line on
+    // to the next one's marker, so every name sits between two arrows. Both
+    // arrows beside the open tab point down, as its marker does. A join the
+    // scroll cut part way keeps its tail, as a cut tab does.
+    for (index, (join, cut)) in ctx.tree.tab_joins(group, line).into_iter().enumerate() {
+        let Some(child) = container.children.get(index).copied() else { continue };
+        let shown = ctx.tree.shows(group, child);
+        let arrow_style = title_style(ctx, group, shown, focused_group);
+        for column in 0..join.width {
+            let glyph = match cut + column {
+                0 => " ",
+                1 => tab_arrow(shown),
+                _ => "\u{2500}",
+            };
+            let style = if cut + column == 1 { arrow_style } else { faint(ctx) };
+            put(frame, join.x + column, line.y, glyph, style);
         }
     }
 }
@@ -1767,6 +1773,23 @@ mod tests {
         assert!(strip.contains("\u{25be} gamma"), "the open tab is not whole: {strip:?}");
         let head: String = strip.chars().skip(2).take(2).collect();
         assert_eq!(head, "ta", "a clipped tab drew its head where its tail belongs: {strip:?}");
+    }
+
+    #[test]
+    fn a_join_scrolled_off_on_the_left_shows_its_tail() {
+        // `alpha`, `beta` and an open `gamma` need 30 columns; in 11 the strip
+        // scrolls by 19, which cuts the join after `beta` one column in. The
+        // rest of it (`◂───`) is still on screen in front of `gamma`, as a
+        // partly scrolled tab keeps its tail.
+        let h = three_tabs();
+        let line = Rect::new(0, 0, 11, 1);
+        let spans = h.tree.tab_spans(h.tree.root, line);
+        assert_eq!((spans[2].x, spans[2].width), (4, 7), "{spans:?}");
+        // The strip starts two columns in and stops before the corner.
+        let out = draw(&h, Rect::new(0, 0, 14, 10), Mode::Normal, None, false);
+        let strip = out.lines().next().unwrap();
+        let text: String = strip.chars().skip(2).take(11).collect();
+        assert_eq!(text, "\u{25c2}\u{2500}\u{2500}\u{2500}\u{25be} gamma", "{strip:?}");
     }
 
     #[test]

@@ -417,7 +417,11 @@ directly by tests without going through a command line at all.
   wider than the span it was given and a click lands on its neighbour. And a
   tab clipped on the left keeps its *tail* columns, so `draw_tab_row` draws
   its tail there: its head in those columns read as a whole tab that was not
-  the one being pointed at.
+  the one being pointed at. A join cut part way does the same
+  (`Tree::tab_joins`, measured with the tabs' own scroll offset): before, a
+  join was drawn only after a tab still on screen, so a cut landing inside
+  one left its remaining columns blank. A sweep test checks that tabs and
+  joins tile the strip at every width with no gap, overlap or overrun.
 - **A nested row hangs off its own branch.** Every header row is a branch
   glyph, a `─` carrying the eye into the name, and then the name, which is the
   two columns of `tree::HEADER_INDENT` between the stroke and the text. A

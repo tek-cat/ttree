@@ -172,6 +172,38 @@ fn tab_width(label: &str) -> u16 {
     u16::try_from(columns.saturating_add(2)).unwrap_or(u16::MAX)
 }
 
+/// A strip before scrolling: where each tab starts and how wide it is, the
+/// offset that keeps the open one whole, and the labels the widths came from.
+struct TabGeometry {
+    starts: Vec<u16>,
+    widths: Vec<u16>,
+    offset: u16,
+    labels: Vec<String>,
+}
+
+/// The part of `[start, start + width)` in an unscrolled strip that is on
+/// screen once it is scrolled by `offset`, and how many columns were cut off
+/// its left.
+///
+/// Clipped at both ends: a piece scrolled off the left keeps no columns of its
+/// own, and one running off the right keeps whatever fits, so a name is
+/// truncated rather than lost.
+fn clip_span(line: Rect, start: u16, width: u16, offset: u16) -> (Rect, u16) {
+    let start = i32::from(start) - i32::from(offset);
+    let first = start.max(0);
+    let last = (start + i32::from(width)).min(i32::from(line.width));
+    if last <= first {
+        return (Rect::new(line.x, line.y, 0, 1), 0);
+    }
+    let span = Rect::new(
+        line.x.saturating_add(u16::try_from(first).unwrap_or(0)),
+        line.y,
+        u16::try_from(last - first).unwrap_or(0),
+        1,
+    );
+    (span, u16::try_from(first - start).unwrap_or(0))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Container {
     pub layout: Layout,
@@ -523,7 +555,40 @@ impl Tree {
     /// of the three it took to build the spans, build them again and then
     /// build every label a second time to draw.
     pub fn tab_layout(&self, group: NodeId, line: Rect) -> Vec<(Rect, String)> {
-        let Some(c) = self.container(group) else { return Vec::new() };
+        let Some(strip) = self.tab_geometry(group, line) else { return Vec::new() };
+        let offset = strip.offset;
+        strip
+            .starts
+            .iter()
+            .zip(&strip.widths)
+            .zip(strip.labels)
+            .map(|((start, width), label)| (clip_span(line, *start, *width, offset).0, label))
+            .collect()
+    }
+
+    /// Where each join between two tabs sits in the same strip, and how many
+    /// of its columns the scroll cut off on the left.
+    ///
+    /// Measured with the very offset the tabs are, so a join cut part way
+    /// shows its tail in front of the next tab, as a cut tab shows its own,
+    /// rather than leaving the columns it still has blank.
+    pub fn tab_joins(&self, group: NodeId, line: Rect) -> Vec<(Rect, u16)> {
+        let Some(strip) = self.tab_geometry(group, line) else { return Vec::new() };
+        strip
+            .starts
+            .iter()
+            .zip(&strip.widths)
+            .take(strip.starts.len().saturating_sub(1))
+            .map(|(start, width)| {
+                clip_span(line, start.saturating_add(*width), TAB_SEPARATOR, strip.offset)
+            })
+            .collect()
+    }
+
+    /// Every tab's start and width in the unscrolled strip, the offset that
+    /// keeps the open one whole, and the labels the widths came from.
+    fn tab_geometry(&self, group: NodeId, line: Rect) -> Option<TabGeometry> {
+        let c = self.container(group)?;
         let labels: Vec<String> = c.children.iter().map(|child| self.node_label(*child)).collect();
         let widths: Vec<u16> = labels.iter().map(|label| tab_width(label)).collect();
         let mut starts = Vec::with_capacity(widths.len());
@@ -547,29 +612,7 @@ impl Tree {
                 .saturating_add(widths.get(open).copied().unwrap_or(0));
             want.saturating_sub(line.width)
         };
-        starts
-            .iter()
-            .zip(&widths)
-            .zip(labels)
-            .map(|((start, width), label)| {
-                // Clipped at both ends: a tab scrolled off the left keeps no
-                // columns of its own, and one running off the right keeps
-                // whatever fits, so its name is truncated rather than lost.
-                let start = i32::from(*start) - i32::from(offset);
-                let first = start.max(0);
-                let last = (start + i32::from(*width)).min(i32::from(line.width));
-                if last <= first {
-                    return (Rect::new(line.x, line.y, 0, 1), label);
-                }
-                let span = Rect::new(
-                    line.x.saturating_add(u16::try_from(first).unwrap_or(0)),
-                    line.y,
-                    u16::try_from(last - first).unwrap_or(0),
-                    1,
-                );
-                (span, label)
-            })
-            .collect()
+        Some(TabGeometry { starts, widths, offset, labels })
     }
 
     /// The rows of chrome a group draws at the top of `rect`, in order, each
@@ -2461,6 +2504,47 @@ mod tests {
         let rects = t.layout(Rect::new(0, 0, 80, 24));
         assert_eq!(rects[a], Rect::new(0, 0, 80, 24));
         assert_eq!(rects[b].height, 0);
+    }
+
+    #[test]
+    fn tabs_and_joins_tile_the_strip_at_every_width() {
+        // What is drawn and what is clicked come from these spans, so at every
+        // width and whichever tab is open they must tile the strip from its
+        // left edge: no overlap, no gap (a join cut part way keeps its tail),
+        // nothing past the end. Names of one, two and wide chars, so a count
+        // of chars standing in for a count of columns would show.
+        let names = ["a", "beta", "\u{65e5}\u{672c}", "gamma-delta", "z"];
+        let (mut t, first) = Tree::with_leaf(leaf(names[0]));
+        let mut ids = vec![first];
+        for name in &names[1..] {
+            let last = *ids.last().unwrap();
+            ids.push(t.split(last, Layout::SplitH, leaf(name)).unwrap());
+        }
+        t.retype(first, Layout::Tabbed);
+        let root = t.root;
+        for open in &ids {
+            t.focus(*open);
+            for width in 1..60u16 {
+                let line = Rect::new(3, 0, width, 1);
+                let mut pieces: Vec<Rect> = t.tab_spans(root, line);
+                pieces.extend(t.tab_joins(root, line).into_iter().map(|(join, _)| join));
+                pieces.retain(|r| r.width > 0);
+                pieces.sort_by_key(|r| r.x);
+                let mut at = line.x;
+                for piece in &pieces {
+                    assert_eq!(piece.x, at, "width {width}, open {open:?}: {pieces:?}");
+                    at = piece.right();
+                }
+                assert!(at <= line.right(), "width {width}: past the end: {pieces:?}");
+                // And the open tab is always whole.
+                let index = ids.iter().position(|id| id == open).unwrap();
+                let span = t.tab_spans(root, line)[index];
+                let whole = tab_width(&t.node_label(*open));
+                if whole <= width {
+                    assert_eq!(span.width, whole, "width {width}: the open tab was cut");
+                }
+            }
+        }
     }
 
     #[test]
