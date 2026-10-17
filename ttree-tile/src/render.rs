@@ -367,9 +367,8 @@ fn arrow_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tre
 }
 
 /// The line from the end of the open row's text to the box's right side,
-/// pointing back at the row with `\u{25c2}`. A strip ends the same way after
-/// its last tab, unless that tab is the open one, whose `\u{25be}` already
-/// says it is on screen: then the line runs straight on.
+/// pointing back at the row with `\u{25c2}`. A strip has no arrow there: its
+/// open tab's `\u{25be}` already says which one is on screen.
 fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right: u16) {
     let group = band_group(line.band);
     let style = header_stroke_style(ctx, group);
@@ -381,16 +380,12 @@ fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right:
             (line.rect.x.saturating_add(width), "\u{25c2}", style)
         }
         Band::Tabs { group } => {
-            // The last tab's arrow, drawn the way every join draws its own.
+            // After the last tab the line just runs on: the open tab's own
+            // marker already says which one is on screen.
             let spans = ctx.tree.tab_spans(group, line.rect);
-            let last = spans.iter().enumerate().rfind(|(_, span)| span.width > 0);
-            let end = last.map_or(line.rect.x, |(_, span)| span.right());
-            let child = last.and_then(|(index, _)| {
-                ctx.tree.container(group).and_then(|c| c.children.get(index).copied())
-            });
-            let shown = child.is_some_and(|child| ctx.tree.shows(group, child));
-            let focused_group = on_focus_path(ctx.tree, group);
-            (end, tab_arrow(shown), title_style(ctx, group, shown, focused_group))
+            let end =
+                spans.iter().rfind(|span| span.width > 0).map_or(line.rect.x, |span| span.right());
+            (end, "\u{2500}", style)
         }
     };
     let mut x = end;
@@ -846,33 +841,14 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
         frame.render_widget(Paragraph::new(text).style(style), *span);
     }
     // The joins belong to neither tab, which is also why a click on one picks
-    // nothing: a space, an arrow back at the tab before it, and the line on
-    // to the next one's marker, so every closed name sits between two arrows.
-    // The open tab has only its own `\u{25be}`, and the line runs on past it. A join the
-    // scroll cut part way keeps its tail, as a cut tab does.
-    for (index, (join, cut)) in ctx.tree.tab_joins(group, line).into_iter().enumerate() {
-        let Some(child) = container.children.get(index).copied() else { continue };
-        let shown = ctx.tree.shows(group, child);
-        let arrow_style = title_style(ctx, group, shown, focused_group);
+    // nothing: a space and the line on to the next one's marker. The marker
+    // is a tab's only arrow; one after the name as well said it twice. A join
+    // the scroll cut part way keeps its tail, as a cut tab does.
+    for (join, cut) in ctx.tree.tab_joins(group, line) {
         for column in 0..join.width {
-            let glyph = match cut + column {
-                0 => " ",
-                1 => tab_arrow(shown),
-                _ => "\u{2500}",
-            };
-            let style = if cut + column == 1 { arrow_style } else { faint(ctx) };
-            put(frame, join.x + column, line.y, glyph, style);
+            let glyph = if cut + column == 0 { " " } else { "\u{2500}" };
+            put(frame, join.x + column, line.y, glyph, faint(ctx));
         }
-    }
-}
-
-/// The arrow after a tab: back at it, or none beside the open one, whose
-/// marker already points down, so the line just runs on.
-fn tab_arrow(shown: bool) -> &'static str {
-    if shown {
-        "\u{2500}"
-    } else {
-        "\u{25c2}"
     }
 }
 
@@ -1625,7 +1601,7 @@ mod tests {
         let rows: Vec<&str> = out.lines().collect();
         assert_eq!(rows[0], "┌─▸ left", "{out}");
         assert!(
-            rows[1].starts_with("├─▸ right ◂───▾ tab-b ──") && rows[1].ends_with('┐'),
+            rows[1].starts_with("├─▸ right ────▾ tab-b ──") && rows[1].ends_with('┐'),
             "the strip is the group's row:\n{out}"
         );
         assert_eq!(rows[2], format!("├─▸ gamma{}│", " ".repeat(70)), "{out}");
@@ -1637,7 +1613,7 @@ mod tests {
         let closed = picture(&h, 80, 5);
         let rows: Vec<&str> = closed.lines().collect();
         assert_eq!(rows[0].trim_end_matches(['─', '┐']), "┌─▾ left ◂", "{closed}");
-        assert!(rows[1].starts_with("├─▸ right ◂───▸ tab-b "), "{closed}");
+        assert!(rows[1].starts_with("├─▸ right ────▸ tab-b "), "{closed}");
         assert!(!rows[1].contains('▾'), "a closed strip marked a tab open:\n{closed}");
         assert!(rows[2].starts_with("├─▸ gamma"), "{closed}");
         h.tree.focus(c);
@@ -1681,7 +1657,7 @@ mod tests {
         let out = picture(&h, 40, 8);
         let rows: Vec<&str> = out.lines().collect();
         assert!(rows[0].starts_with("┌─▾ left ◂─") && rows[0].ends_with('┐'), "{out}");
-        assert_eq!(rows[1], format!("├─▸ right ◂───▸ tab-b{}│", " ".repeat(18)), "{out}");
+        assert_eq!(rows[1], format!("├─▸ right ────▸ tab-b{}│", " ".repeat(18)), "{out}");
         assert!(rows[2].starts_with("├─▸ agents (2) "), "{out}");
         assert!(rows[3].starts_with("│ ├─▸ claude "), "{out}");
         assert!(rows[4].starts_with("│ └─▸ htop "), "{out}");
@@ -1780,7 +1756,7 @@ mod tests {
     fn a_join_scrolled_off_on_the_left_shows_its_tail() {
         // `alpha`, `beta` and an open `gamma` need 30 columns; in 11 the strip
         // scrolls by 19, which cuts the join after `beta` one column in. The
-        // rest of it (`◂───`) is still on screen in front of `gamma`, as a
+        // rest of it (`────`) is still on screen in front of `gamma`, as a
         // partly scrolled tab keeps its tail.
         let h = three_tabs();
         let line = Rect::new(0, 0, 11, 1);
@@ -1790,7 +1766,7 @@ mod tests {
         let out = draw(&h, Rect::new(0, 0, 14, 10), Mode::Normal, None, false);
         let strip = out.lines().next().unwrap();
         let text: String = strip.chars().skip(2).take(11).collect();
-        assert_eq!(text, "\u{25c2}\u{2500}\u{2500}\u{2500}\u{25be} gamma", "{strip:?}");
+        assert_eq!(text, "\u{2500}\u{2500}\u{2500}\u{2500}\u{25be} gamma", "{strip:?}");
     }
 
     #[test]
@@ -1821,9 +1797,10 @@ mod tests {
         assert_eq!(at(0), Some('\u{25b8}'), "{strip:?}");
         assert_eq!(at(2), Some('\u{65e5}'), "{strip:?}");
         assert_eq!(at(6), Some('\u{8a9e}'), "the name is drawn narrower than it is: {strip:?}");
-        // The join sits in its own five columns after the tab (a space, the
-        // arrow, three of line), and the next tab starts where its span says.
-        assert_eq!(at(9), Some('\u{25c2}'), "the join landed inside a tab: {strip:?}");
+        // The join sits in its own five columns after the tab (a space, four
+        // of line), and the next tab starts where its span says.
+        assert_eq!(at(8), Some(' '), "the join landed inside a tab: {strip:?}");
+        assert_eq!(at(9), Some('\u{2500}'), "the join landed inside a tab: {strip:?}");
         assert_eq!(at(10), Some('\u{2500}'), "{strip:?}");
         assert_eq!(at(13), Some('\u{25be}'), "the next tab is not at its span: {strip:?}");
     }
@@ -1879,7 +1856,6 @@ mod tests {
             assert!(rows[0].contains("\u{25be} tabbed (2)"), "{out}");
             assert!(rows[0].contains("ttree") && rows[0].contains("python"), "{out}");
             assert!(rows[1].contains("waymux") && rows[1].contains("fish"), "{out}");
-            assert!(rows[1].contains('\u{25c2}'), "the loop points at the open strip:\n{out}");
         }
     }
 
@@ -2093,13 +2069,12 @@ mod tests {
         tree.retype(a, Layout::Tabbed);
         tree.focus(a);
         let mut h = Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None };
-        // Three columns of line between two tabs, and the loop meeting the
-        // strip after its last tab the way it meets a stack's open row. The
-        // arrow ends the strip unless the open tab is last: its `▾` is enough.
+        // A space and four columns of line between two tabs, and the line
+        // running on after the last one: a tab's marker is its only arrow.
         assert_eq!(
             picture(&h, 58, 5),
             [
-                "┌─▾ nvim ────▸ claude ◂───▸ cargo ◂──────────────────────┐",
+                "┌─▾ nvim ────▸ claude ────▸ cargo ───────────────────────┐",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2109,7 +2084,7 @@ mod tests {
         );
         h.tree.focus(h.tree.container(h.tree.root).unwrap().children[2]);
         let out = picture(&h, 58, 5);
-        assert!(out.starts_with("┌─▸ nvim ◂───▸ claude ◂───▾ cargo ──"), "{out}");
+        assert!(out.starts_with("┌─▸ nvim ────▸ claude ────▾ cargo ──"), "{out}");
     }
 
     #[test]
@@ -2166,7 +2141,7 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─▾ claude (2) ────▸ htop ◂───▸ wide ◂───────────────────┐",
+                "┌─▾ claude (2) ────▸ htop ────▸ wide ────────────────────┐",
                 "├─▸ fish                                                 │",
                 "├ claude ───────────────────┐┌ cargo ────────────────────┤",
                 "│                           ││                           │",

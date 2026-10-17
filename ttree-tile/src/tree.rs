@@ -157,8 +157,8 @@ pub struct HeaderLine {
 /// how far a nested group's rows sit inside the row that names them.
 pub const HEADER_INDENT: u16 = 2;
 
-/// The ` \u{25c2}\u{2500}\u{2500}\u{2500}` joining two tabs: a space, an arrow
-/// back at the tab before it, and the line on to the next tab's own marker.
+/// The ` \u{2500}\u{2500}\u{2500}\u{2500}` joining two tabs: a space and the
+/// line on to the next tab's own marker, which is a tab's only arrow.
 pub const TAB_SEPARATOR: u16 = 5;
 
 /// A tab is its marker, a space and its name.
