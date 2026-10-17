@@ -629,8 +629,8 @@ impl Tree {
     ///
     /// In a stack every group is expanded, open or closed, so the rows are
     /// the same whichever of them is open and the pane under them keeps its
-    /// size. Under a tab only the open tab's rows are shown, since a strip
-    /// has one row to hang them under.
+    /// size. Under a strip it is the same: every tab that is a group hangs
+    /// its rows under its own name, the lists side by side.
     pub fn header_lines(&self, id: NodeId, rect: Rect) -> Vec<HeaderLine> {
         let mut out = Vec::new();
         self.walk_header(id, rect, &mut |line| out.push(line));
@@ -647,9 +647,11 @@ impl Tree {
     /// but never drawn showed up as a blank band above the pane that no
     /// drawing test could see.
     fn header_rows(&self, id: NodeId, rect: Rect) -> usize {
-        let mut rows = 0usize;
-        self.walk_header(id, rect, &mut |_| rows += 1);
-        rows
+        // Down to the deepest row rather than one per line: the lists under a
+        // strip sit side by side, sharing rows.
+        let mut bottom = rect.y;
+        self.walk_header(id, rect, &mut |line| bottom = bottom.max(line.rect.y.saturating_add(1)));
+        usize::from(bottom - rect.y)
     }
 
     fn walk_header(&self, id: NodeId, rect: Rect, out: &mut dyn FnMut(HeaderLine)) {
@@ -739,8 +741,8 @@ impl Tree {
         }
     }
 
-    /// A tabbed group's strip, and the rows of whatever its open tab opens
-    /// out into, under that tab.
+    /// A tabbed group's strip, and under it the rows of every tab that is a
+    /// group itself, each list under the tab that names it, side by side.
     #[allow(clippy::too_many_arguments)]
     fn push_strip(
         &self,
@@ -756,26 +758,39 @@ impl Tree {
         let line = Rect::new(x, *y, width, 1);
         out(HeaderLine { band: Band::Tabs { group: id }, guide, stroke, rect: line });
         *y = y.saturating_add(1);
-        let Some(visible) = self.visible_child(id) else { return };
-        let Some(index) = c.children.iter().position(|child| *child == visible) else {
-            return;
-        };
-        // Under the tab that names it, and on across the rest of the
-        // strip: held to that tab's own columns, a short name left the
-        // rows under it room for one tab or one title, so a nested
-        // pair showed whichever was open and scrolled the other off.
-        let Some(span) = self.tab_spans(id, line).get(index).copied() else { return };
-        let x = span.x.saturating_add(HEADER_INDENT);
-        self.push_header_lines(
-            visible,
-            span.x,
-            x,
-            line.right().saturating_sub(x),
-            false,
-            Guide::Branch,
-            y,
-            &mut *out,
-        );
+        // Every group's list, open or closed, as a stack shows every group:
+        // only the open tab's used to hang here, so moving along the strip
+        // swapped one list for another and the closed one's panes were a
+        // click and a look away. Each list runs from its own tab to one
+        // column short of the next list's, and the last on to the strip's
+        // end; the strip is as tall as its longest list.
+        let spans = self.tab_spans(id, line);
+        let lists: Vec<(NodeId, Rect)> = c
+            .children
+            .iter()
+            .zip(&spans)
+            .filter(|(child, span)| {
+                span.width > 0 && self.container(**child).is_some_and(|g| g.layout.is_group())
+            })
+            .map(|(child, span)| (*child, *span))
+            .collect();
+        let top = *y;
+        for (k, (child, span)) in lists.iter().enumerate() {
+            let x = span.x.saturating_add(HEADER_INDENT);
+            let end = lists.get(k + 1).map_or(line.right(), |(_, next)| next.x.saturating_sub(1));
+            let mut row = top;
+            self.push_header_lines(
+                *child,
+                span.x,
+                x,
+                end.saturating_sub(x),
+                false,
+                Guide::Branch,
+                &mut row,
+                &mut *out,
+            );
+            *y = (*y).max(row);
+        }
     }
 
     /// Whether `child` is the one `group` shows, and `group` is itself on

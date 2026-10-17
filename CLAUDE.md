@@ -310,8 +310,18 @@ directly by tests without going through a command line at all.
   used to open out only the child on screen, which made the header change
   height as the selection moved along a stack holding groups and resized
   the pane below; now the rows are the same whichever is open, and any pane
-  in the list is one click away. Under a tab, only the open tab's rows are
-  shown, since a strip has one row to hang them under.
+  in the list is one click away. A strip does the same: every tab that is a
+  group hangs its rows under its own name, the lists side by side, each
+  running to one column short of the next and the last to the strip's end,
+  and the strip is as tall as its longest list (`Tree::push_strip`). Only
+  the open tab's used to hang there, so moving along the strip swapped one
+  list for another. Because the lists share rows, the header's height is
+  its deepest row rather than its count of lines, and anything that cut the
+  lines to the rows drawn filters on `y` instead of taking the first few.
+  When the open row hangs under a strip, the loop meets the strip row
+  (`render::open_line`): a line out of one list to the box's side would run
+  through the lists beside it, so the open row is marked by its name's
+  strength alone.
   `header_hoisted` says whose rows they are: a group whose
   rows were folded into the list above draws none of its own, so
   `Tree::header_height` gives it zero and its whole rect is content. The

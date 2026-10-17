@@ -347,7 +347,7 @@ fn draw_loop(
     if !merged || bottom <= rect.y {
         return;
     }
-    let below = rect.y.saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+    let below = lines.iter().map(|line| line.rect.y.saturating_add(1)).max().unwrap_or(rect.y);
     for y in below..bottom {
         join(frame, rect.x, y, UP | DOWN, style);
     }
@@ -358,12 +358,30 @@ fn draw_loop(
     join(frame, right, bottom, UP | LEFT, style);
 }
 
-/// The open row of the deepest group this one opens out into: the row naming
-/// what the body shows, which is where the loop points.
+/// The row the loop turns into: the open row of the deepest group this one
+/// opens out into, which names what the body shows, unless that row hangs
+/// under a strip. The lists under a strip sit side by side, so a line from a
+/// row in one of them out to the box's side would run through the others;
+/// the loop meets the strip instead, and the open row is its name at full
+/// strength.
 fn open_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tree::HeaderLine> {
     let end = tree.chain_end(id);
     let deepest = if end == id { id } else { tree.parent(end)? };
-    lines.iter().copied().find(|line| band_group(line.band) == deepest && row_shown(tree, *line))
+    let row = lines
+        .iter()
+        .copied()
+        .find(|line| band_group(line.band) == deepest && row_shown(tree, *line))?;
+    // The outermost strip between this group and the open row, if any.
+    let mut strip = None;
+    let mut cur = deepest;
+    while cur != id {
+        let Some(parent) = tree.parent(cur) else { break };
+        if let Some(line) = lines.iter().find(|l| l.band == Band::Tabs { group: parent }) {
+            strip = Some(*line);
+        }
+        cur = parent;
+    }
+    Some(strip.unwrap_or(row))
 }
 
 /// The line from the end of the open row's text to the box's right side,
@@ -712,8 +730,13 @@ fn draw_header(
     let stroke = rect.x;
     let header = Rect::new(stroke, rect.y, rect.right().saturating_sub(stroke), height);
     frame.render_widget(Paragraph::new("").style(Style::default().bg(ctx.theme.bar_bg)), header);
-    let lines: Vec<tree::HeaderLine> =
-        ctx.tree.header_lines(id, rect).into_iter().take(usize::from(height)).collect();
+    let lines: Vec<tree::HeaderLine> = ctx
+        .tree
+        .header_lines(id, rect)
+        .into_iter()
+        .filter(|line| line.rect.y < header.bottom())
+        .collect();
+    let open = open_line(ctx.tree, id, &lines);
     draw_trunks(frame, ctx, id, stroke, &lines);
     for line in &lines {
         if line.rect.width == 0 {
@@ -722,7 +745,9 @@ fn draw_header(
         draw_row_stroke(frame, ctx, *line);
         match line.band {
             Band::Tabs { group } => draw_tab_row(frame, ctx, group, line.rect),
-            Band::Title { group, index } => draw_stack_row(frame, ctx, group, index, *line),
+            Band::Title { group, index } => {
+                draw_stack_row(frame, ctx, group, index, *line, open == Some(*line));
+            }
         }
     }
     lines
@@ -854,17 +879,14 @@ fn draw_stack_row(
     group: NodeId,
     index: usize,
     line: crate::tree::HeaderLine,
+    open: bool,
 ) {
     let Some(container) = ctx.tree.container(group) else { return };
     let Some(child) = container.children.get(index).copied() else { return };
     let selected = ctx.tree.shows(group, child);
     let label = stack_label(ctx.tree, group, index);
-    // The row the loop points at leaves room for the line after it.
-    let room = if open_line(ctx.tree, group, &[line]).is_some() {
-        line.rect.width.saturating_sub(3)
-    } else {
-        line.rect.width
-    };
+    // The row the loop turns into leaves room for the line after it.
+    let room = if open { line.rect.width.saturating_sub(3) } else { line.rect.width };
     frame.render_widget(
         Paragraph::new(truncate(&label, usize::from(room))).style(title_style(
             ctx,
@@ -1800,8 +1822,8 @@ mod tests {
 
     #[test]
     fn a_stack_inside_a_tab_opens_under_the_strip() {
-        // The other nesting: only the tab on screen is opened out, so the
-        // rows underneath can only belong to it.
+        // The other nesting: a stack that is a tab hangs its rows under its
+        // own name in the strip.
         let (mut h, a, b) = harness();
         h.tree.retype(a, Layout::Tabbed);
         let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("deep")).unwrap();
@@ -1821,10 +1843,46 @@ mod tests {
         assert_eq!(name, 15, "the rows sit under the wrong tab: {second:?}");
         assert!(second.contains("right") && out.lines().nth(2).unwrap().contains("deep"), "{out}");
 
-        // The tab that is not open keeps its rows to itself.
+        // Closed, the rows stay where they were, as a closed group's do in a
+        // stack, so the pane under them keeps its size.
         h.tree.focus(a);
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
-        assert!(!out.lines().nth(1).unwrap().contains("right"), "{out}");
+        let closed = out.lines().nth(1).unwrap();
+        assert_eq!(closed[..closed.find("right").unwrap()].chars().count(), 15, "{out}");
+    }
+
+    #[test]
+    fn every_stack_in_a_strip_hangs_its_rows_side_by_side() {
+        // `fish`, then two stacks of two as tabs: both lists hang under their
+        // own names, side by side, open or not, and the loop meets the strip
+        // rather than running a line out of one list through the other.
+        let (mut tree, fish) = Tree::with_leaf(Leaf::new("@1", "%1").with_title("fish"));
+        let a = tree.split(fish, Layout::SplitH, Leaf::new("@2", "%2").with_title("a1")).unwrap();
+        let b = tree.split(a, Layout::SplitH, Leaf::new("@4", "%4").with_title("b1")).unwrap();
+        let a2 = tree.split(a, Layout::SplitV, Leaf::new("@3", "%3").with_title("a2")).unwrap();
+        tree.retype(a, Layout::Stacked);
+        let b2 = tree.split(b, Layout::SplitV, Leaf::new("@5", "%5").with_title("b2")).unwrap();
+        tree.retype(b, Layout::Stacked);
+        tree.retype(fish, Layout::Tabbed);
+        let first = tree.parent(a).unwrap();
+        let second = tree.parent(b).unwrap();
+        assert_eq!(tree.container(tree.root).unwrap().children, vec![fish, first, second]);
+        let panes = ["%1", "%2", "%3", "%4", "%5"];
+        let mut h = Harness { tree, terms: terms_for(&panes), selection: None };
+        for open in [a2, b2, fish] {
+            h.tree.focus(open);
+            let out = picture(&h, 58, 8);
+            let rows: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                rows[..3],
+                [
+                    "┌─ fish ──── stacked (2) ──── stacked (2) ───────────────┐",
+                    "│           ├─ a1            ├─ b1                       │",
+                    "│           └─ a2            └─ b2                       │",
+                ],
+                "{out}"
+            );
+        }
     }
 
     #[test]

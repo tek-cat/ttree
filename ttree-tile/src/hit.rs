@@ -180,7 +180,10 @@ fn node_at(tree: &Tree, rects: &SecondaryMap<NodeId, Rect>, id: NodeId, x: u16, 
         let height = tree.header_extent(id, rect);
         let header = Rect::new(rect.x, rect.y, rect.width, height);
         if contains(header, x, y) {
-            for line in tree.header_lines(id, rect).into_iter().take(usize::from(height)) {
+            for line in tree.header_lines(id, rect) {
+                if line.rect.y >= header.bottom() {
+                    continue;
+                }
                 if !contains(line.rect, x, y) {
                     continue;
                 }
