@@ -354,9 +354,10 @@ directly by tests without going through a command line at all.
   into it with `◂` (the same small triangle as the `▸`/`▾` markers). Rows
   above the open one are outside the loop and rows below it inside, so moving
   along a stack moves the loop with it. A strip that is the top of its box is
-  the top edge, `┌─▾ nvim ▾───▸ claude ◂──┐`: every name sits between two
-  arrows (its marker before it, the join's arrow after it), and both arrows
-  beside the open tab point down. A
+  the top edge, `┌─▾ nvim ────▸ claude ◂──┐`: every closed name sits
+  between two arrows (its marker before it, the join's arrow after it), and
+  the open tab has only its own `▾`, the line running straight on after it,
+  since a second `▾` said the same thing twice. A
   strip nested in a list is a row like any other and gets
   the arrow. The loop points at the innermost open row, which names what the
   body shows. This replaced a rounded stroke that spiralled out of the list
@@ -402,7 +403,7 @@ directly by tests without going through a command line at all.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
   width of its own name (its marker, a space, the name) with the five columns
   of `TAB_SEPARATOR` between, rather than an equal share of the strip. The
-  join is a space, an arrow back at the tab before it (`◂`, or `▾` after the
+  join is a space, an arrow back at the tab before it (`◂`, or more line after the
   open tab), and `───` on to the next tab's own marker, so `◂───▸` reads as
   arrows either side of each name; the arrow takes that tab's own style. A
   line rather than a `·`, because the strip hangs off the same line

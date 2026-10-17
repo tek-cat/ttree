@@ -368,8 +368,8 @@ fn arrow_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tre
 
 /// The line from the end of the open row's text to the box's right side,
 /// pointing back at the row with `\u{25c2}`. A strip ends the same way after
-/// its last tab, whichever tab is open: the arrow says where the loop meets
-/// the strip, and `\u{25be}` says which tab is the one on screen.
+/// its last tab, unless that tab is the open one, whose `\u{25be}` already
+/// says it is on screen: then the line runs straight on.
 fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right: u16) {
     let group = band_group(line.band);
     let style = header_stroke_style(ctx, group);
@@ -847,8 +847,8 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
     }
     // The joins belong to neither tab, which is also why a click on one picks
     // nothing: a space, an arrow back at the tab before it, and the line on
-    // to the next one's marker, so every name sits between two arrows. Both
-    // arrows beside the open tab point down, as its marker does. A join the
+    // to the next one's marker, so every closed name sits between two arrows.
+    // The open tab has only its own `\u{25be}`, and the line runs on past it. A join the
     // scroll cut part way keeps its tail, as a cut tab does.
     for (index, (join, cut)) in ctx.tree.tab_joins(group, line).into_iter().enumerate() {
         let Some(child) = container.children.get(index).copied() else { continue };
@@ -866,10 +866,11 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
     }
 }
 
-/// The arrow after a tab: back at it, or down beside the open one.
+/// The arrow after a tab: back at it, or none beside the open one, whose
+/// marker already points down, so the line just runs on.
 fn tab_arrow(shown: bool) -> &'static str {
     if shown {
-        "\u{25be}"
+        "\u{2500}"
     } else {
         "\u{25c2}"
     }
@@ -1624,7 +1625,7 @@ mod tests {
         let rows: Vec<&str> = out.lines().collect();
         assert_eq!(rows[0], "┌─▸ left", "{out}");
         assert!(
-            rows[1].starts_with("├─▸ right ◂───▾ tab-b ▾─") && rows[1].ends_with('┐'),
+            rows[1].starts_with("├─▸ right ◂───▾ tab-b ──") && rows[1].ends_with('┐'),
             "the strip is the group's row:\n{out}"
         );
         assert_eq!(rows[2], format!("├─▸ gamma{}│", " ".repeat(70)), "{out}");
@@ -2094,11 +2095,11 @@ mod tests {
         let mut h = Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None };
         // Three columns of line between two tabs, and the loop meeting the
         // strip after its last tab the way it meets a stack's open row. The
-        // arrow ends the strip wherever the open tab is: `▾` marks that one.
+        // arrow ends the strip unless the open tab is last: its `▾` is enough.
         assert_eq!(
             picture(&h, 58, 5),
             [
-                "┌─▾ nvim ▾───▸ claude ◂───▸ cargo ◂──────────────────────┐",
+                "┌─▾ nvim ────▸ claude ◂───▸ cargo ◂──────────────────────┐",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2108,7 +2109,7 @@ mod tests {
         );
         h.tree.focus(h.tree.container(h.tree.root).unwrap().children[2]);
         let out = picture(&h, 58, 5);
-        assert!(out.starts_with("┌─▸ nvim ◂───▸ claude ◂───▾ cargo ▾─"), "{out}");
+        assert!(out.starts_with("┌─▸ nvim ◂───▸ claude ◂───▾ cargo ──"), "{out}");
     }
 
     #[test]
@@ -2165,7 +2166,7 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─▾ claude (2) ▾───▸ htop ◂───▸ wide ◂───────────────────┐",
+                "┌─▾ claude (2) ────▸ htop ◂───▸ wide ◂───────────────────┐",
                 "├─▸ fish                                                 │",
                 "├ claude ───────────────────┐┌ cargo ────────────────────┤",
                 "│                           ││                           │",
