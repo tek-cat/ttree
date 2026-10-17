@@ -367,8 +367,8 @@ fn arrow_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tre
 }
 
 /// The line from the end of the open row's text to the box's right side,
-/// pointing back at the row with `\u{25c2}`. A strip has no arrow there: its
-/// open tab's `\u{25be}` already says which one is on screen.
+/// pointing back at the row with `\u{25c2}`. A strip has no arrow there: the
+/// open tab's name is the one at full strength.
 fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right: u16) {
     let group = band_group(line.band);
     let style = header_stroke_style(ctx, group);
@@ -380,8 +380,8 @@ fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right:
             (line.rect.x.saturating_add(width), "\u{25c2}", style)
         }
         Band::Tabs { group } => {
-            // After the last tab the line just runs on: the open tab's own
-            // marker already says which one is on screen.
+            // After the last tab the line just runs on: the open tab's name
+            // already says which one is on screen.
             let spans = ctx.tree.tab_spans(group, line.rect);
             let end =
                 spans.iter().rfind(|span| span.width > 0).map_or(line.rect.x, |span| span.right());
@@ -441,9 +441,9 @@ fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
 /// way the sidebar shows a selected row, beside its outline.
 fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool) -> Style {
     let base = Style::default().bg(ctx.theme.bar_bg);
-    // No bold anywhere in a header: the open row already has its `▾`, and a
-    // bold name on every open row, focused or not, made each level of
-    // nesting shout.
+    // No bold anywhere in a header: the open row is the one at full
+    // strength, and a bold name on every open row, focused or not, made each
+    // level of nesting shout.
     if shown && focused_group {
         // The one row the keys are going to: the only coloured name in here.
         base.fg(ctx.theme.active)
@@ -744,7 +744,8 @@ fn band_group(band: Band) -> NodeId {
     }
 }
 
-/// Whether a row is the one its group is showing, which is what its `▾` says.
+/// Whether a row is the one its group is showing, the one whose name is not
+/// faint.
 fn row_shown(tree: &Tree, line: tree::HeaderLine) -> bool {
     match line.band {
         Band::Tabs { .. } => true,
@@ -792,8 +793,8 @@ fn draw_row_stroke(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine) {
     // A box opening right under another group's header takes that header's
     // line into its corner, as a pane there does.
     let joined = reaches_down(frame, line.stroke, line.rect.y);
-    // Light throughout: the open row is marked by its `\u{25be}`, and a heavy
-    // branch in front of it read as a bold line.
+    // Light throughout: the open row is marked by its name's strength, and a
+    // heavy branch in front of it read as a bold line.
     let glyph = match line.guide {
         Guide::Corner if joined => "\u{251c}",
         Guide::Corner => "\u{250c}",
@@ -827,7 +828,7 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
             continue;
         }
         let shown = ctx.tree.shows(group, child);
-        let label = format!("{} {name}", marker(shown));
+        let label = format!(" {name}");
         // A tab the strip has scrolled off on its left keeps its tail columns,
         // so it has to show its tail: its head there reads as a whole tab that
         // is not the one being pointed at.
@@ -841,9 +842,10 @@ fn draw_tab_row(frame: &mut Frame, ctx: &RenderCtx, group: NodeId, line: Rect) {
         frame.render_widget(Paragraph::new(text).style(style), *span);
     }
     // The joins belong to neither tab, which is also why a click on one picks
-    // nothing: a space and the line on to the next one's marker. The marker
-    // is a tab's only arrow; one after the name as well said it twice. A join
-    // the scroll cut part way keeps its tail, as a cut tab does.
+    // nothing: a space and the line on to the next tab. No arrow on either
+    // side of a name: the one after it said what the marker before it did,
+    // and the marker said what the name's own strength does. A join the
+    // scroll cut part way keeps its tail, as a cut tab does.
     for (join, cut) in ctx.tree.tab_joins(group, line) {
         for column in 0..join.width {
             let glyph = if cut + column == 0 { " " } else { "\u{2500}" };
@@ -883,24 +885,14 @@ fn draw_stack_row(
     );
 }
 
-/// A stack row's text: its marker and the name of the child it stands for.
+/// A stack row's text: a space off the branch, and the name of the child it
+/// stands for. There is no marker in front of it any more: the open row is
+/// the name at full strength, and in a stack the loop's `\u{25c2}` points at it.
 fn stack_label(tree: &Tree, group: NodeId, index: usize) -> String {
     let Some(child) = tree.container(group).and_then(|c| c.children.get(index).copied()) else {
         return String::new();
     };
-    let shown = tree.shows(group, child);
-    format!("{} {}", marker(shown), tree.node_label(child))
-}
-
-/// Every header row says the same thing the same way: pointing down is the
-/// one on screen, pointing right is one that is not. Colour says it too, but
-/// only this survives a theme with little contrast, or a screenshot of one.
-fn marker(shown: bool) -> &'static str {
-    if shown {
-        "\u{25be}"
-    } else {
-        "\u{25b8}"
-    }
+    format!(" {}", tree.node_label(child))
 }
 
 fn draw_drop_preview(
@@ -1258,7 +1250,7 @@ fn columns(s: &str) -> usize {
 
 /// The last `width` columns of a string, for a tab the strip has scrolled off
 /// on its left: the columns it keeps are its tail, so drawing its head there
-/// showed a marker and the start of a name where the end of another name
+/// showed the start of a name where the end of another name
 /// belonged, and every partly scrolled tab read as a different tab.
 fn tail(s: &str, width: usize) -> String {
     if width == 0 {
@@ -1437,7 +1429,7 @@ mod tests {
         // The strip is the top of the box and of the pane, so the pane's own
         // lines are the box's right side, and the open tab is its title.
         let (corner_at, side, bottom_right, open_tab, hidden_tab) =
-            ((0, 0), (79, 5), (79, 22), (15, 0), (2, 0));
+            ((0, 0), (79, 5), (79, 22), (13, 0), (3, 0));
 
         let pane = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
         let edge = cell(&pane, side.0, side.1);
@@ -1446,11 +1438,12 @@ mod tests {
         assert!(edge.modifier.contains(Modifier::BOLD), "a focused pane's frame is bold");
         assert_eq!(cell(&pane, open_tab.0, open_tab.1).symbol(), "r");
         assert_eq!(cell(&pane, open_tab.0, open_tab.1).fg, theme.active);
-        // Every tab is marked as a stack row is: this one is not the one
-        // showing, so it points right, and its name follows the marker.
-        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).symbol(), "\u{25b8}");
-        assert_eq!(cell(&pane, hidden_tab.0 + 2, hidden_tab.1).symbol(), "l");
+        // A tab that is not the one showing has no marker in front of it,
+        // only a space off the line, and its name is faint.
+        assert_eq!(cell(&pane, hidden_tab.0 - 1, hidden_tab.1).symbol(), " ");
+        assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).symbol(), "l");
         assert_eq!(cell(&pane, hidden_tab.0, hidden_tab.1).fg, theme.bar_fg);
+        assert!(cell(&pane, hidden_tab.0, hidden_tab.1).modifier.contains(Modifier::DIM));
 
         h.tree.focus(h.tree.root);
         let group = render_to(&h, area, Mode::Normal, None, false, hidden.clone(), &[], None, None);
@@ -1564,20 +1557,20 @@ mod tests {
         );
 
         let out = draw(&h, Rect::new(0, 0, 80, 24), Mode::Normal, None, false);
-        let marker_column = |needle: &str| -> usize {
+        let name_column = |needle: &str| -> usize {
             let line = out
                 .lines()
                 .find(|l| l.contains(needle))
                 .unwrap_or_else(|| panic!("{needle} missing:\n{out}"));
-            line.chars().position(|ch| ch == '▾' || ch == '▸').unwrap()
+            line[..line.find(needle).unwrap()].chars().count()
         };
-        // Every row's text starts two columns past the branch it hangs on, and
-        // a nested level's branch sits where its parent row's text began, so
-        // the two lists never read as one.
-        assert_eq!(marker_column("left"), 2, "{out}");
-        assert_eq!(marker_column("stacked (2)"), 2, "{out}");
-        assert_eq!(marker_column("right"), 4, "{out}");
-        assert_eq!(marker_column("deep"), 4, "{out}");
+        // Every row's text (a space, then the name) starts two columns past
+        // the branch it hangs on, and a nested level's branch sits where its
+        // parent row's text began, so the two lists never read as one.
+        assert_eq!(name_column("left"), 3, "{out}");
+        assert_eq!(name_column("stacked (2)"), 3, "{out}");
+        assert_eq!(name_column("right"), 5, "{out}");
+        assert_eq!(name_column("deep"), 5, "{out}");
     }
 
     #[test]
@@ -1599,23 +1592,30 @@ mod tests {
 
         let out = picture(&h, 80, 5);
         let rows: Vec<&str> = out.lines().collect();
-        assert_eq!(rows[0], "┌─▸ left", "{out}");
+        assert_eq!(rows[0], "┌─ left", "{out}");
         assert!(
-            rows[1].starts_with("├─▸ right ────▾ tab-b ──") && rows[1].ends_with('┐'),
+            rows[1].starts_with("├─ right ──── tab-b ──") && rows[1].ends_with('┐'),
             "the strip is the group's row:\n{out}"
         );
-        assert_eq!(rows[2], format!("├─▸ gamma{}│", " ".repeat(70)), "{out}");
+        assert_eq!(rows[2], format!("├─ gamma{}│", " ".repeat(71)), "{out}");
         assert!(!out.contains("tabbed (2)"), "the group's name row came back:\n{out}");
 
         // Closed, the strip stays, with nothing in it marked open: the list is
-        // the same rows whichever of them is open.
+        // the same rows whichever of them is open, and every name in a closed
+        // strip is faint.
         h.tree.focus(a);
         let closed = picture(&h, 80, 5);
         let rows: Vec<&str> = closed.lines().collect();
-        assert_eq!(rows[0].trim_end_matches(['─', '┐']), "┌─▾ left ◂", "{closed}");
-        assert!(rows[1].starts_with("├─▸ right ────▸ tab-b "), "{closed}");
-        assert!(!rows[1].contains('▾'), "a closed strip marked a tab open:\n{closed}");
-        assert!(rows[2].starts_with("├─▸ gamma"), "{closed}");
+        assert_eq!(rows[0].trim_end_matches(['─', '┐']), "┌─ left ◂", "{closed}");
+        assert!(rows[1].starts_with("├─ right ──── tab-b "), "{closed}");
+        assert!(rows[2].starts_with("├─ gamma"), "{closed}");
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let area = Rect::new(0, 0, 80, 6);
+        let term = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        for x in [3, 13] {
+            let cell = &term.backend().buffer()[(x, 1)];
+            assert!(cell.modifier.contains(Modifier::DIM), "a closed strip marked a tab open");
+        }
         h.tree.focus(c);
 
         // A click on the strip picks that tab, and the rows around it are the
@@ -1656,12 +1656,12 @@ mod tests {
         let mut h = Harness { tree, terms: terms_for(&panes), selection: None };
         let out = picture(&h, 40, 8);
         let rows: Vec<&str> = out.lines().collect();
-        assert!(rows[0].starts_with("┌─▾ left ◂─") && rows[0].ends_with('┐'), "{out}");
-        assert_eq!(rows[1], format!("├─▸ right ────▸ tab-b{}│", " ".repeat(18)), "{out}");
-        assert!(rows[2].starts_with("├─▸ agents (2) "), "{out}");
-        assert!(rows[3].starts_with("│ ├─▸ claude "), "{out}");
-        assert!(rows[4].starts_with("│ └─▸ htop "), "{out}");
-        assert!(rows[5].starts_with("├─▸ gamma "), "{out}");
+        assert!(rows[0].starts_with("┌─ left ◂─") && rows[0].ends_with('┐'), "{out}");
+        assert_eq!(rows[1], format!("├─ right ──── tab-b{}│", " ".repeat(20)), "{out}");
+        assert!(rows[2].starts_with("├─ agents (2) "), "{out}");
+        assert!(rows[3].starts_with("│ ├─ claude "), "{out}");
+        assert!(rows[4].starts_with("│ └─ htop "), "{out}");
+        assert!(rows[5].starts_with("├─ gamma "), "{out}");
         assert!(rows[7].starts_with('└'), "{out}");
 
         // Moving the open row does not change how many rows there are, so the
@@ -1732,41 +1732,42 @@ mod tests {
     #[test]
     fn a_tab_scrolled_off_on_the_left_shows_its_tail() {
         // The strip scrolls to keep the open tab whole, so a tab before it
-        // keeps only its last columns. Drawing its first columns there put a
-        // marker and the start of a name where the end of another name
-        // belonged, and every partly scrolled tab read as a different tab.
+        // keeps only its last columns. Drawing its first columns there put
+        // the start of a name where the end of another name belonged, and
+        // every partly scrolled tab read as a different tab.
         let h = three_tabs();
         let root = h.tree.root;
         let line = Rect::new(0, 0, 14, 1);
         let spans = h.tree.tab_spans(root, line);
         assert_eq!(spans[0].width, 0, "alpha is scrolled off entirely: {spans:?}");
-        assert_eq!((spans[1].x, spans[1].width), (0, 2), "beta keeps two columns: {spans:?}");
+        assert_eq!((spans[1].x, spans[1].width), (0, 3), "beta keeps three columns: {spans:?}");
 
         // Drawn, the strip is the row's text, so it starts two columns past
         // the branch the row hangs on and stops before the corner: a terminal
         // of 17 gives it the 14 the spans above were measured against.
         let out = draw(&h, Rect::new(0, 0, 17, 10), Mode::Normal, None, false);
         let strip = out.lines().next().unwrap();
-        assert!(strip.contains("\u{25be} gamma"), "the open tab is not whole: {strip:?}");
-        let head: String = strip.chars().skip(2).take(2).collect();
-        assert_eq!(head, "ta", "a clipped tab drew its head where its tail belongs: {strip:?}");
+        let text: String = strip.chars().skip(2).take(14).collect();
+        // `eta`, not `be`: a clipped tab draws its tail where its tail belongs,
+        // and the open tab after the join is whole.
+        assert_eq!(text, "eta \u{2500}\u{2500}\u{2500}\u{2500} gamma", "{strip:?}");
     }
 
     #[test]
     fn a_join_scrolled_off_on_the_left_shows_its_tail() {
-        // `alpha`, `beta` and an open `gamma` need 30 columns; in 11 the strip
-        // scrolls by 19, which cuts the join after `beta` one column in. The
+        // `alpha`, `beta` and an open `gamma` need 27 columns; in 10 the strip
+        // scrolls by 17, which cuts the join after `beta` one column in. The
         // rest of it (`────`) is still on screen in front of `gamma`, as a
         // partly scrolled tab keeps its tail.
         let h = three_tabs();
-        let line = Rect::new(0, 0, 11, 1);
+        let line = Rect::new(0, 0, 10, 1);
         let spans = h.tree.tab_spans(h.tree.root, line);
-        assert_eq!((spans[2].x, spans[2].width), (4, 7), "{spans:?}");
+        assert_eq!((spans[2].x, spans[2].width), (4, 6), "{spans:?}");
         // The strip starts two columns in and stops before the corner.
-        let out = draw(&h, Rect::new(0, 0, 14, 10), Mode::Normal, None, false);
+        let out = draw(&h, Rect::new(0, 0, 13, 10), Mode::Normal, None, false);
         let strip = out.lines().next().unwrap();
-        let text: String = strip.chars().skip(2).take(11).collect();
-        assert_eq!(text, "\u{2500}\u{2500}\u{2500}\u{2500}\u{25be} gamma", "{strip:?}");
+        let text: String = strip.chars().skip(2).take(10).collect();
+        assert_eq!(text, "\u{2500}\u{2500}\u{2500}\u{2500} gamma", "{strip:?}");
     }
 
     #[test]
@@ -1784,9 +1785,9 @@ mod tests {
         let h = Harness { tree, terms, selection: None };
 
         let spans = h.tree.tab_spans(h.tree.root, Rect::new(0, 0, 80, 1));
-        // A marker, a space, and six columns of name.
-        assert_eq!(spans[0].width, 8, "a CJK name is two columns per char");
-        assert_eq!(spans[1].x, 13, "the next tab starts after the join: {spans:?}");
+        // A space and six columns of name.
+        assert_eq!(spans[0].width, 7, "a CJK name is two columns per char");
+        assert_eq!(spans[1].x, 12, "the next tab starts after the join: {spans:?}");
         // Drawn, the name takes those same columns: the dump gives one char
         // per cell, so a wide char is followed by the empty cell it covers.
         let out = draw(&h, Rect::new(0, 0, 80, 10), Mode::Normal, None, false);
@@ -1794,15 +1795,16 @@ mod tests {
         // Drawn two columns past the branch the strip hangs on, so every span
         // above lands at its own column plus two.
         let at = |col: usize| strip.chars().nth(col + 2);
-        assert_eq!(at(0), Some('\u{25b8}'), "{strip:?}");
-        assert_eq!(at(2), Some('\u{65e5}'), "{strip:?}");
-        assert_eq!(at(6), Some('\u{8a9e}'), "the name is drawn narrower than it is: {strip:?}");
+        assert_eq!(at(0), Some(' '), "{strip:?}");
+        assert_eq!(at(1), Some('\u{65e5}'), "{strip:?}");
+        assert_eq!(at(5), Some('\u{8a9e}'), "the name is drawn narrower than it is: {strip:?}");
         // The join sits in its own five columns after the tab (a space, four
         // of line), and the next tab starts where its span says.
-        assert_eq!(at(8), Some(' '), "the join landed inside a tab: {strip:?}");
-        assert_eq!(at(9), Some('\u{2500}'), "the join landed inside a tab: {strip:?}");
-        assert_eq!(at(10), Some('\u{2500}'), "{strip:?}");
-        assert_eq!(at(13), Some('\u{25be}'), "the next tab is not at its span: {strip:?}");
+        assert_eq!(at(7), Some(' '), "the join landed inside a tab: {strip:?}");
+        assert_eq!(at(8), Some('\u{2500}'), "the join landed inside a tab: {strip:?}");
+        assert_eq!(at(11), Some('\u{2500}'), "{strip:?}");
+        assert_eq!(at(12), Some(' '), "the next tab is not at its span: {strip:?}");
+        assert_eq!(at(13), Some('b'), "the next tab is not at its span: {strip:?}");
     }
 
     #[test]
@@ -1820,12 +1822,12 @@ mod tests {
         let first = out.lines().next().unwrap();
         assert!(first.contains("left") && first.contains("stacked (2)"), "strip: {first}");
         // The stack is the second tab, so its rows sit in that tab's columns:
-        // the strip starts at 2, `▸ left` takes 2..8 and the join 8..13, so
-        // the tab starts at 13 and its rows two columns inside that, not
-        // stranded under the first tab.
+        // the strip starts at 2, ` left` takes 2..7 and the join 7..12, so
+        // the tab starts at 12 and its rows' text two columns inside that,
+        // with the name after its space, not stranded under the first tab.
         let second = out.lines().nth(1).unwrap();
-        let marker = second.chars().position(|ch| ch == '\u{25be}' || ch == '\u{25b8}').unwrap();
-        assert_eq!(marker, 15, "the rows sit under the wrong tab: {second:?}");
+        let name = second[..second.find("right").unwrap()].chars().count();
+        assert_eq!(name, 15, "the rows sit under the wrong tab: {second:?}");
         assert!(second.contains("right") && out.lines().nth(2).unwrap().contains("deep"), "{out}");
 
         // The tab that is not open keeps its rows to itself.
@@ -1853,7 +1855,7 @@ mod tests {
             h.tree.focus(open);
             let out = picture(&h, 58, 5);
             let rows: Vec<&str> = out.lines().collect();
-            assert!(rows[0].contains("\u{25be} tabbed (2)"), "{out}");
+            assert!(rows[0].contains(" tabbed (2)"), "{out}");
             assert!(rows[0].contains("ttree") && rows[0].contains("python"), "{out}");
             assert!(rows[1].contains("waymux") && rows[1].contains("fish"), "{out}");
         }
@@ -1885,14 +1887,14 @@ mod tests {
         let lines = h.tree.header_lines(h.tree.root, area);
         assert!(matches!(lines[0].band, Band::Tabs { .. }), "{lines:?}");
         assert_eq!(lines[0].rect, Rect::new(2, 0, 77, 1));
-        // In the strip's own columns `▸ left` is 0..6 and the join 6..11, so
-        // the stack's tab starts at 11, which is column 13 on screen; its rows
+        // In the strip's own columns ` left` is 0..5 and the join 5..10, so
+        // the stack's tab starts at 10, which is column 12 on screen; its rows
         // hang off that column two columns in and run on to the strip's end,
         // so a short tab name never cuts off the names under it.
         let nested: Vec<_> = lines[1..].iter().collect();
         assert_eq!(nested.len(), 2, "{lines:?}");
-        assert!(nested.iter().all(|l| l.stroke == 13), "{nested:?}");
-        assert!(nested.iter().all(|l| l.rect.x == 15 && l.rect.width == 64), "{nested:?}");
+        assert!(nested.iter().all(|l| l.stroke == 12), "{nested:?}");
+        assert!(nested.iter().all(|l| l.rect.x == 14 && l.rect.width == 65), "{nested:?}");
         assert!(h.tree.header_hoisted(stack), "the stack's rows are the strip's now");
     }
 
@@ -2004,8 +2006,8 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌─▾ ttree ◂──────────────────────────────────────────────┐",
-                "├─▸ fish                                                 │",
+                "┌─ ttree ◂───────────────────────────────────────────────┐",
+                "├─ fish                                                  │",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2017,8 +2019,8 @@ mod tests {
         assert_eq!(
             picture(&h, 34, 5),
             [
-                "┌─▾ ttree ◂──────────────────────┐",
-                "├─▸ fish                         │",
+                "┌─ ttree ◂───────────────────────┐",
+                "├─ fish                          │",
                 "│                                │",
                 "│                                │",
                 "└────────────────────────────────┘",
@@ -2040,9 +2042,9 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌─▸ ttree",
-                "├─▾ fish ◂───────────────────────────────────────────────┐",
-                "├─▸ claude                                               │",
+                "┌─ ttree",
+                "├─ fish ◂────────────────────────────────────────────────┐",
+                "├─ claude                                                │",
                 "│                                                        │",
                 "│                                                        │",
                 "└────────────────────────────────────────────────────────┘",
@@ -2055,9 +2057,9 @@ mod tests {
         h.tree.focus(c);
         let out = picture(&h, 58, 6);
         let rows: Vec<&str> = out.lines().collect();
-        assert_eq!(rows[0], "┌─▸ ttree", "{out}");
-        assert_eq!(rows[1], "├─▸ fish", "{out}");
-        assert!(rows[2].starts_with("├─▾ claude ◂─") && rows[2].ends_with('┐'), "{out}");
+        assert_eq!(rows[0], "┌─ ttree", "{out}");
+        assert_eq!(rows[1], "├─ fish", "{out}");
+        assert!(rows[2].starts_with("├─ claude ◂─") && rows[2].ends_with('┐'), "{out}");
         assert_eq!(h.tree.layout(Rect::new(0, 0, 58, 6))[c], before);
     }
 
@@ -2070,11 +2072,11 @@ mod tests {
         tree.focus(a);
         let mut h = Harness { tree, terms: terms_for(&["%1", "%2", "%3"]), selection: None };
         // A space and four columns of line between two tabs, and the line
-        // running on after the last one: a tab's marker is its only arrow.
+        // running on after the last one: a tab has no arrow on either side.
         assert_eq!(
             picture(&h, 58, 5),
             [
-                "┌─▾ nvim ────▸ claude ────▸ cargo ───────────────────────┐",
+                "┌─ nvim ──── claude ──── cargo ──────────────────────────┐",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2084,7 +2086,7 @@ mod tests {
         );
         h.tree.focus(h.tree.container(h.tree.root).unwrap().children[2]);
         let out = picture(&h, 58, 5);
-        assert!(out.starts_with("┌─▸ nvim ────▸ claude ────▾ cargo ──"), "{out}");
+        assert!(out.starts_with("┌─ nvim ──── claude ──── cargo ──"), "{out}");
     }
 
     #[test]
@@ -2097,11 +2099,11 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 9),
             [
-                "┌─▸ ttree",
-                "├─▸ fish",
-                "├─▾ agents (2)",
-                "│ ├─▸ claude",
-                "│ └─▾ htop ◂─────────────────────────────────────────────┐",
+                "┌─ ttree",
+                "├─ fish",
+                "├─ agents (2)",
+                "│ ├─ claude",
+                "│ └─ htop ◂──────────────────────────────────────────────┐",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2121,8 +2123,8 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌─▾ ttree (2) ◂──────────────────────────────────────────┐",
-                "├─▸ fish                                                 │",
+                "┌─ ttree (2) ◂───────────────────────────────────────────┐",
+                "├─ fish                                                  │",
                 "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2141,8 +2143,8 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─▾ claude (2) ────▸ htop ────▸ wide ────────────────────┐",
-                "├─▸ fish                                                 │",
+                "┌─ claude (2) ──── htop ──── wide ───────────────────────┐",
+                "├─ fish                                                  │",
                 "├ claude ───────────────────┐┌ cargo ────────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2163,10 +2165,10 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─▾ ttree (2) ◂──────────────────────────────────────────┐",
-                "├─▸ fish                                                 │",
-                "├ nvim ─────────────────────┐┌─▾ claude ◂────────────────┤",
-                "│                           │├─▸ cargo                   │",
+                "┌─ ttree (2) ◂───────────────────────────────────────────┐",
+                "├─ fish                                                  │",
+                "├ nvim ─────────────────────┐┌─ claude ◂─────────────────┤",
+                "│                           │├─ cargo                    │",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2194,10 +2196,10 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─▾ splith (2) ◂─────────────────────────────────────────┐",
-                "├─▸ fish                                                 │",
-                "├─▸ claude                   ┌ nvim ─────────────────────┤",
-                "├─▾ cargo ◂─────────────────┐│                           │",
+                "┌─ splith (2) ◂──────────────────────────────────────────┐",
+                "├─ fish                                                  │",
+                "├─ claude                    ┌ nvim ─────────────────────┤",
+                "├─ cargo ◂──────────────────┐│                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2224,8 +2226,8 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 9),
             [
-                "┌─▾ splith (2) ◂─────────────────────────────────────────┐",
-                "├─▸ fish                                                 │",
+                "┌─ splith (2) ◂──────────────────────────────────────────┐",
+                "├─ fish                                                  │",
                 "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2261,8 +2263,8 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌ user@dev ─────────────────┐┌─▾ ttree ◂─────────────────┐",
-                "│                           │├─▸ fish                    │",
+                "┌ user@dev ─────────────────┐┌─ ttree ◂──────────────────┐",
+                "│                           │├─ fish                     │",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2284,8 +2286,8 @@ mod tests {
         for (x, y, glyph) in [
             (0, 0, "┌"),
             (1, 0, "─"),
-            (10, 0, "◂"),
-            (11, 0, "─"),
+            (9, 0, "◂"),
+            (10, 0, "─"),
             (57, 0, "┐"),
             (0, 1, "├"),
             (0, 4, "│"),
@@ -2297,11 +2299,12 @@ mod tests {
             assert_eq!(c.symbol(), glyph, "at {x},{y}");
             assert_eq!(c.fg, theme.active, "at {x},{y} the box is not lit");
         }
-        assert_eq!(cell(2, 0).symbol(), "▾");
-        // The open row's name is coloured, never bold: nothing in a header is.
-        assert_eq!(cell(4, 0).symbol(), "t");
-        assert_eq!(cell(4, 0).fg, theme.active);
-        assert!(!cell(4, 0).modifier.contains(Modifier::BOLD), "the open row is bold");
+        // No marker in front of the open row: its name is coloured, and never
+        // bold, since nothing in a header is.
+        assert_eq!(cell(2, 0).symbol(), " ");
+        assert_eq!(cell(3, 0).symbol(), "t");
+        assert_eq!(cell(3, 0).fg, theme.active);
+        assert!(!cell(3, 0).modifier.contains(Modifier::BOLD), "the open row is bold");
         let curves = (0..area.height)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .filter(|(x, y)| {

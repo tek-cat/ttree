@@ -378,16 +378,16 @@ mod tests {
         let rects = t.layout(Rect::new(0, 0, 90, 30));
         // The strip starts where every header row's text does, two columns in
         // from the stroke it hangs on. Packed from the left, each tab as wide
-        // as its own name: `▸ a` is three columns, then five of join (a space,
-        // an arrow and three of line), so 2..5, 10..13, 18..21.
+        // as its own name: ` a` is two columns, then five of join (a space
+        // and four of line), so 2..4, 9..11, 16..18.
         assert_eq!(hit_test(&t, &rects, 3, 0), Hit::Tab { container: t.root, index: 0 });
-        assert_eq!(hit_test(&t, &rects, 11, 0), Hit::Tab { container: t.root, index: 1 });
-        assert_eq!(hit_test(&t, &rects, 19, 0), Hit::Tab { container: t.root, index: 2 });
-        // The join between two tabs, arrow included, belongs to neither, the stroke in front of
+        assert_eq!(hit_test(&t, &rects, 10, 0), Hit::Tab { container: t.root, index: 1 });
+        assert_eq!(hit_test(&t, &rects, 17, 0), Hit::Tab { container: t.root, index: 2 });
+        // The join between two tabs belongs to neither, the stroke in front of
         // the strip belongs to nothing that can be picked, and neither does
         // the empty run after the last tab.
-        assert_eq!(hit_test(&t, &rects, 6, 0), Hit::None);
-        assert_eq!(hit_test(&t, &rects, 9, 0), Hit::None, "the join's last column");
+        assert_eq!(hit_test(&t, &rects, 5, 0), Hit::None);
+        assert_eq!(hit_test(&t, &rects, 8, 0), Hit::None, "the join's last column");
         assert_eq!(hit_test(&t, &rects, 0, 0), Hit::None, "the stroke is not a tab");
         assert_eq!(hit_test(&t, &rects, 1, 0), Hit::None, "nor the line into the first name");
         assert_eq!(hit_test(&t, &rects, 60, 0), Hit::None);
@@ -436,12 +436,12 @@ mod tests {
         t.retype(a, Layout::Tabbed);
         let root = t.root;
 
-        // Room for all three: each is its name plus its marker and a space,
+        // Room for all three: each is its name plus a space in front of it,
         // with five columns of join between them.
         let line = Rect::new(0, 0, 80, 1);
         let spans = t.tab_spans(root, line);
-        assert_eq!(spans.iter().map(|s| s.width).collect::<Vec<_>>(), vec![7, 6, 7]);
-        assert_eq!(spans.iter().map(|s| s.x).collect::<Vec<_>>(), vec![0, 12, 23]);
+        assert_eq!(spans.iter().map(|s| s.width).collect::<Vec<_>>(), vec![6, 5, 6]);
+        assert_eq!(spans.iter().map(|s| s.x).collect::<Vec<_>>(), vec![0, 11, 21]);
         // In order, no overlaps, nothing past the end.
         for pair in spans.windows(2) {
             assert!(pair[0].right() <= pair[1].x, "{spans:?}");
@@ -453,7 +453,7 @@ mod tests {
         t.focus(c);
         let narrow = Rect::new(0, 0, 12, 1);
         let spans = t.tab_spans(root, narrow);
-        assert_eq!(spans[2].width, 7, "the open tab is never the one cut: {spans:?}");
+        assert_eq!(spans[2].width, 6, "the open tab is never the one cut: {spans:?}");
         assert!(spans[2].right() <= narrow.right(), "{spans:?}");
         assert_eq!(spans[0].width, 0, "the one scrolled off keeps no columns");
     }

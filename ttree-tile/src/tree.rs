@@ -147,7 +147,7 @@ pub struct HeaderLine {
     /// [`HEADER_INDENT`] columns right of it, which is what leaves room for
     /// the glyph and the `\u{2500}` that carries the eye into the name.
     pub stroke: u16,
-    /// The row's own text: the marker and name, or the whole tab strip. A
+    /// The row's own text: a space and the name, or the whole tab strip. A
     /// click is tested against this, so the stroke in front of it picks
     /// nothing. A nested group's rows start under the row that names them.
     pub rect: Rect,
@@ -158,10 +158,11 @@ pub struct HeaderLine {
 pub const HEADER_INDENT: u16 = 2;
 
 /// The ` \u{2500}\u{2500}\u{2500}\u{2500}` joining two tabs: a space and the
-/// line on to the next tab's own marker, which is a tab's only arrow.
+/// line on to the next tab.
 pub const TAB_SEPARATOR: u16 = 5;
 
-/// A tab is its marker, a space and its name.
+/// A tab is a space and its name. The space is the column a marker used to
+/// sit in before it, kept so the name does not run into the line.
 ///
 /// Measured in columns, not chars: a CJK window name is two columns per char,
 /// and this width is what the strip is packed with *and* what a click is
@@ -169,7 +170,7 @@ pub const TAB_SEPARATOR: u16 = 5;
 /// put the columns of one tab in the next tab's hit box.
 fn tab_width(label: &str) -> u16 {
     let columns = unicode_width::UnicodeWidthStr::width(label);
-    u16::try_from(columns.saturating_add(2)).unwrap_or(u16::MAX)
+    u16::try_from(columns.saturating_add(1)).unwrap_or(u16::MAX)
 }
 
 /// A strip before scrolling: where each tab starts and how wide it is, the
@@ -778,8 +779,9 @@ impl Tree {
     }
 
     /// Whether `child` is the one `group` shows, and `group` is itself on
-    /// screen: what a `\u{25be}` says. A closed group's rows are drawn too, but
-    /// nothing in them is on screen, so every marker there is `\u{25b8}`.
+    /// screen: what a name at full strength says. A closed group's rows are
+    /// drawn too, but nothing in them is on screen, so every name there is
+    /// faint.
     pub fn shows(&self, group: NodeId, child: NodeId) -> bool {
         if self.visible_child(group) != Some(child) {
             return false;

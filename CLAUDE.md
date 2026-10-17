@@ -305,7 +305,7 @@ directly by tests without going through a command line at all.
   (`Tree::push_strip`), with no row naming the group above it and no indent,
   since a name row with the strip hung under it said the same thing twice,
   and a nested stack's rows hang under its name. Nothing inside a closed
-  group is marked open (`Tree::shows` is `▾` only when every group above is
+  group is marked open (`Tree::shows` is true only when every group above is
   showing that branch), and only the open row gets the loop's arrow. This
   used to open out only the child on screen, which made the header change
   height as the selection moved along a stack holding groups and resized
@@ -343,20 +343,25 @@ directly by tests without going through a command line at all.
   own user and forwards the same `RunCommand` on a yes. The session ending is
   still handled the way any other ending is: `%exit` arrives, the layout is
   saved, and ttree-tile says the workspace is over.
-- **One marker for every header row.** A tab reads like a stack row: `▾`
-  is the child on screen, `▸` is one that is not, in the strip as in the
-  list. The styles say it too, but a theme with little contrast, or a
-  screenshot of one, leaves only the arrow.
+- **No marker in front of a header row.** A tab reads like a stack row: a
+  space off the line and then the name, with the child on screen at full
+  strength (in the active color when focus is in the group) and the rest
+  faint. Every row used to start with `▾` for the child on screen and `▸`
+  for one that was not, which put an arrow in front of every name in every
+  header and said again what the name's own style says. In a stack the
+  loop's `◂` still points at the open row; a strip has only the style,
+  which a theme with little contrast, or a screenshot of one, can lose.
 - **A group is one square box, and its loop points at the open row.** A
   group's header rows and the frame around its body are one line: `┌` where
   its first row starts, down the left past every row of the list, `└` along
   the bottom, and up the right side, which climbs to the open row and turns
-  into it with `◂` (the same small triangle as the `▸`/`▾` markers). Rows
+  into it with `◂`, the one arrow left in a header. Rows
   above the open one are outside the loop and rows below it inside, so moving
   along a stack moves the loop with it. A strip that is the top of its box is
-  the top edge, `┌─▾ nvim ────▸ claude ─────┐`: a tab's marker is its only
-  arrow, and the line runs straight on after every name, since an arrow
-  after the name as well said the same thing twice. A
+  the top edge, `┌─ nvim ──── claude ─────┐`: no arrow on either side of a
+  name, the line running straight on after every one, since an arrow after
+  the name said what the marker before it did, and the marker said what the
+  name's style does. A
   strip nested in a list is a row like any other and gets
   the arrow. The loop points at the innermost open row, which names what the
   body shows. This replaced a rounded stroke that spiralled out of the list
@@ -387,7 +392,7 @@ directly by tests without going through a command line at all.
   over it is untouched, its own `┌ title ───┐` box and all.
 - **The header marks, it does not fill.** Nothing in a header carries a
   background of its own: the block is one flat `bar_bg`, the row on screen is
-  marked by its `▾` alone (never bold and never a heavy branch: a bold name,
+  marked by its name's strength alone (never bold and never a heavy branch: a bold name,
   or a `━` in front of it, on every open row made each level of nesting
   shout), and everything else is the theme's own foreground
   made faint. Filled rows made three nested levels read as three equally loud
@@ -400,11 +405,11 @@ directly by tests without going through a command line at all.
   anywhere inside the group. Names
   stay at full strength; structure does not.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
-  width of its own name (its marker, a space, the name) with the five columns
+  width of its own name (a space, then the name) with the five columns
   of `TAB_SEPARATOR` between, rather than an equal share of the strip. The
-  join is a space and `────` on to the next tab's own marker, with no arrow
+  join is a space and `────` on to the next tab's own space, with no arrow
   back at the tab before it (there was one, `◂`, and it doubled every
-  marker). A
+  marker, which went too). A
   line rather than a `·`, because the strip hangs off the same line
   everything else in a header does and a dot broke it into pieces. Equal shares put a lake of columns between a
   tab and its name and threw the rows nested under a tab half a screen from
@@ -423,8 +428,9 @@ directly by tests without going through a command line at all.
   one left its remaining columns blank. A sweep test checks that tabs and
   joins tile the strip at every width with no gap, overlap or overrun.
 - **A nested row hangs off its own branch.** Every header row is a branch
-  glyph, a `─` carrying the eye into the name, and then the name, which is the
-  two columns of `tree::HEADER_INDENT` between the stroke and the text. A
+  glyph, a `─` carrying the eye into the name, and then the text, a space and
+  the name, which is the two columns of `tree::HEADER_INDENT` between the
+  stroke and the text. A
   nested group's branch sits in the column its parent row's text began in, so
   the nesting is drawn rather than counted out in blank columns, and the
   levels above it keep their own verticals through the rows in between
@@ -433,8 +439,7 @@ directly by tests without going through a command line at all.
   whether a row opens its group's line (`┌`, or `├` when it sits right under
   another group's header and takes that line into its corner), carries it on (`├`), or is the last of a
   nested level and ends it (`└`). Branches are light whichever row is open;
-  the `▾` is what says which one is, since a theme with little contrast
-  leaves only the shape.
+  the name's strength, and the loop's `◂`, are what say which one is.
 - **What is reserved and what is drawn are one walk.** `walk_header` emits
   the rows; `header_lines` collects them for the renderer and the hit test,
   `header_rows` counts them for the layout. Counting a second way drifted

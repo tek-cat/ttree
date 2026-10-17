@@ -3317,7 +3317,7 @@ mod tests {
         ws.asked.clear();
 
         // A tab strip, whose tabs start two columns in from the stroke they
-        // hang on: `▸ left` is 2..8, the join 8..13 and `▸ right` 13..20.
+        // hang on: ` left` is 2..7, the join 7..12 and ` right` 12..18.
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
@@ -3638,8 +3638,8 @@ mod tests {
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
         // Tabs are packed from the left, two columns in from the stroke the
-        // strip hangs on: `▸ left` is columns 2..8, then the join, then
-        // `▸ right` from 13.
+        // strip hangs on: ` left` is columns 2..7, then the join, then
+        // ` right` from 12.
         on_mouse(&mut ws, &mut ui, mouse(MouseEventKind::Down(MouseButton::Left), 14, 0));
         assert_eq!(ws.asked, vec![Action::FocusNode(b)]);
     }
@@ -3651,7 +3651,7 @@ mod tests {
         ws.tree.retype(a, Layout::Tabbed);
         ui.rects.clear();
         ws.tree.layout_into(ui.areas.body, &mut ui.rects);
-        // `▸ left` is columns 2..8 and `▸ right` 13..20, packed from the left
+        // ` left` is columns 2..7 and ` right` 12..18, packed from the left
         // two columns in from the stroke the strip hangs on.
         let (hidden, column) = if is_shown(&ui.rects, a) { (b, 14) } else { (a, 3) };
         let visible = if hidden == a { b } else { a };
