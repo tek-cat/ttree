@@ -348,14 +348,16 @@ directly by tests without going through a command line at all.
   strength (in the active color when focus is in the group) and the rest
   faint. Every row used to start with `▾` for the child on screen and `▸`
   for one that was not, which put an arrow in front of every name in every
-  header and said again what the name's own style says. In a stack the
-  loop's `◂` still points at the open row; a strip has only the style,
-  which a theme with little contrast, or a screenshot of one, can lose.
-- **A group is one square box, and its loop points at the open row.** A
+  header and said again what the name's own style says. A header has no
+  arrows at all now: in a stack the loop's line runs into the open row, and
+  otherwise the style is all there is, which a theme with little contrast,
+  or a screenshot of one, can lose.
+- **A group is one square box, and its loop runs into the open row.** A
   group's header rows and the frame around its body are one line: `┌` where
   its first row starts, down the left past every row of the list, `└` along
   the bottom, and up the right side, which climbs to the open row and turns
-  into it with `◂`, the one arrow left in a header. Rows
+  into it as a plain line (it ended in a `◂` once, the last arrow in a
+  header, and went with the markers). Rows
   above the open one are outside the loop and rows below it inside, so moving
   along a stack moves the loop with it. A strip that is the top of its box is
   the top edge, `┌─ nvim ──── claude ─────┐`: no arrow on either side of a
@@ -363,7 +365,7 @@ directly by tests without going through a command line at all.
   the name said what the marker before it did, and the marker said what the
   name's style does. A
   strip nested in a list is a row like any other and gets
-  the arrow. The loop points at the innermost open row, which names what the
+  the loop. The loop runs into the innermost open row, which names what the
   body shows. This replaced a rounded stroke that spiralled out of the list
   into a body inset one column, with the pane drawing a titled edge of its
   own inside it; the inset column and the title rule are both gone.
@@ -401,7 +403,7 @@ directly by tests without going through a command line at all.
   tmux status colors and a fixed grey fights half of them. There is no `▌` in
   front of the open row any more: the box's left side runs down that column,
   and the box is what says where the keys are, taking the active color for
-  its whole length (header rows and the arrow included) whenever focus is
+  its whole length (header rows included) whenever focus is
   anywhere inside the group. Names
   stay at full strength; structure does not.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
@@ -439,7 +441,7 @@ directly by tests without going through a command line at all.
   whether a row opens its group's line (`┌`, or `├` when it sits right under
   another group's header and takes that line into its corner), carries it on (`├`), or is the last of a
   nested level and ends it (`└`). Branches are light whichever row is open;
-  the name's strength, and the loop's `◂`, are what say which one is.
+  the name's strength, and the loop's line running into it, say which one is.
 - **What is reserved and what is drawn are one walk.** `walk_header` emits
   the rows; `header_lines` collects them for the renderer and the hit test,
   `header_rows` counts them for the layout. Counting a second way drifted

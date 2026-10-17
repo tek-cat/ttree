@@ -1728,7 +1728,7 @@ fn clicking_a_stack_title_shows_that_pane() {
     // Once the effect settles, the revealed pane is whole and both titles stay.
     std::thread::sleep(Duration::from_millis(400));
     let panes = tile.panes();
-    assert!(panes.contains("BETA-OK") && panes.contains(" beta ◂"), "{panes}");
+    assert!(panes.contains("BETA-OK") && panes.contains(" beta ─"), "{panes}");
     assert!(panes.lines().any(|l| l.contains("alpha") && pane_count(l) == 0), "{panes}");
     tile.quit();
 }

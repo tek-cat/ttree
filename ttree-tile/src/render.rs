@@ -308,7 +308,7 @@ fn reaches_down(frame: &mut Frame, x: u16, y: u16) -> bool {
 }
 
 /// A group's box: the right side, which climbs to the row that is open and
-/// turns into it with an arrow, and, when the box is its one pane's frame,
+/// turns into it, and, when the box is its one pane's frame,
 /// the left side and the bottom.
 ///
 /// The right side begins at that row rather than at the top, so the rows
@@ -331,9 +331,9 @@ fn draw_loop(
     let bottom = rect.bottom() - 1;
     let body_top = rect.y.saturating_add(ctx.tree.header_height(id, rect));
     let merged = ctx.tree.merges_top(id);
-    let arrow = arrow_line(ctx.tree, id, lines);
-    if let Some(line) = arrow {
-        draw_arrow(frame, ctx, line, right);
+    let open = open_line(ctx.tree, id, lines);
+    if let Some(line) = open {
+        draw_open_line(frame, ctx, line, right);
         let end = if merged { bottom } else { body_top };
         let top = line.rect.y;
         if top < end {
@@ -360,41 +360,32 @@ fn draw_loop(
 
 /// The open row of the deepest group this one opens out into: the row naming
 /// what the body shows, which is where the loop points.
-fn arrow_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tree::HeaderLine> {
+fn open_line(tree: &Tree, id: NodeId, lines: &[tree::HeaderLine]) -> Option<tree::HeaderLine> {
     let end = tree.chain_end(id);
     let deepest = if end == id { id } else { tree.parent(end)? };
     lines.iter().copied().find(|line| band_group(line.band) == deepest && row_shown(tree, *line))
 }
 
 /// The line from the end of the open row's text to the box's right side,
-/// pointing back at the row with `\u{25c2}`. A strip has no arrow there: the
-/// open tab's name is the one at full strength.
-fn draw_arrow(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right: u16) {
-    let group = band_group(line.band);
-    let style = header_stroke_style(ctx, group);
-    let (end, glyph, arrow_style) = match line.band {
+/// where the box's right side turns into it. No arrow: the open row is the
+/// name at full strength, and the line reaching it is what says it is open.
+fn draw_open_line(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine, right: u16) {
+    let style = header_stroke_style(ctx, band_group(line.band));
+    let end = match line.band {
         Band::Title { group, index } => {
             let label = stack_label(ctx.tree, group, index);
             let room = usize::from(line.rect.width.saturating_sub(3));
-            let width = u16::try_from(columns(&truncate(&label, room))).unwrap_or(0);
-            (line.rect.x.saturating_add(width), "\u{25c2}", style)
+            line.rect.x.saturating_add(u16::try_from(columns(&truncate(&label, room))).unwrap_or(0))
         }
         Band::Tabs { group } => {
-            // After the last tab the line just runs on: the open tab's name
-            // already says which one is on screen.
             let spans = ctx.tree.tab_spans(group, line.rect);
-            let end =
-                spans.iter().rfind(|span| span.width > 0).map_or(line.rect.x, |span| span.right());
-            (end, "\u{2500}", style)
+            spans.iter().rfind(|span| span.width > 0).map_or(line.rect.x, |span| span.right())
         }
     };
-    let mut x = end;
-    if end.saturating_add(2) < right {
-        put(frame, end.saturating_add(1), line.rect.y, glyph, arrow_style);
-        x = end.saturating_add(2);
-    }
-    for cx in x..right {
-        put(frame, cx, line.rect.y, "\u{2500}", style);
+    // A space after the name, when there is room for one and some line.
+    let start = if end.saturating_add(2) < right { end.saturating_add(1) } else { end };
+    for x in start..right {
+        put(frame, x, line.rect.y, "\u{2500}", style);
     }
 }
 
@@ -868,8 +859,8 @@ fn draw_stack_row(
     let Some(child) = container.children.get(index).copied() else { return };
     let selected = ctx.tree.shows(group, child);
     let label = stack_label(ctx.tree, group, index);
-    // The row the loop points at leaves room for the arrow after it.
-    let room = if arrow_line(ctx.tree, group, &[line]).is_some() {
+    // The row the loop points at leaves room for the line after it.
+    let room = if open_line(ctx.tree, group, &[line]).is_some() {
         line.rect.width.saturating_sub(3)
     } else {
         line.rect.width
@@ -887,7 +878,7 @@ fn draw_stack_row(
 
 /// A stack row's text: a space off the branch, and the name of the child it
 /// stands for. There is no marker in front of it any more: the open row is
-/// the name at full strength, and in a stack the loop's `\u{25c2}` points at it.
+/// the name at full strength, with the loop's line running into it.
 fn stack_label(tree: &Tree, group: NodeId, index: usize) -> String {
     let Some(child) = tree.container(group).and_then(|c| c.children.get(index).copied()) else {
         return String::new();
@@ -1606,7 +1597,7 @@ mod tests {
         h.tree.focus(a);
         let closed = picture(&h, 80, 5);
         let rows: Vec<&str> = closed.lines().collect();
-        assert_eq!(rows[0].trim_end_matches(['─', '┐']), "┌─ left ◂", "{closed}");
+        assert_eq!(rows[0].trim_end_matches(['─', '┐', ' ']), "┌─ left", "{closed}");
         assert!(rows[1].starts_with("├─ right ──── tab-b "), "{closed}");
         assert!(rows[2].starts_with("├─ gamma"), "{closed}");
         let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
@@ -1656,7 +1647,7 @@ mod tests {
         let mut h = Harness { tree, terms: terms_for(&panes), selection: None };
         let out = picture(&h, 40, 8);
         let rows: Vec<&str> = out.lines().collect();
-        assert!(rows[0].starts_with("┌─ left ◂─") && rows[0].ends_with('┐'), "{out}");
+        assert!(rows[0].starts_with("┌─ left ──") && rows[0].ends_with('┐'), "{out}");
         assert_eq!(rows[1], format!("├─ right ──── tab-b{}│", " ".repeat(20)), "{out}");
         assert!(rows[2].starts_with("├─ agents (2) "), "{out}");
         assert!(rows[3].starts_with("│ ├─ claude "), "{out}");
@@ -2000,13 +1991,13 @@ mod tests {
     fn a_group_is_one_square_box_whose_open_row_is_the_panes_top() {
         // The box opens at the first row, carries down past the rest of the
         // list, along the bottom and up the right, which climbs to the open
-        // row and turns into it with an arrow. The pane has no title rule of
-        // its own: the row the arrow points at already names it.
+        // row and turns into it. The pane has no title rule of
+        // its own: the row the line turns into already names it.
         let h = stack_of_two();
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌─ ttree ◂───────────────────────────────────────────────┐",
+                "┌─ ttree ────────────────────────────────────────────────┐",
                 "├─ fish                                                  │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2019,7 +2010,7 @@ mod tests {
         assert_eq!(
             picture(&h, 34, 5),
             [
-                "┌─ ttree ◂───────────────────────┐",
+                "┌─ ttree ────────────────────────┐",
                 "├─ fish                          │",
                 "│                                │",
                 "│                                │",
@@ -2043,7 +2034,7 @@ mod tests {
             picture(&h, 58, 6),
             [
                 "┌─ ttree",
-                "├─ fish ◂────────────────────────────────────────────────┐",
+                "├─ fish ─────────────────────────────────────────────────┐",
                 "├─ claude                                                │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2059,7 +2050,7 @@ mod tests {
         let rows: Vec<&str> = out.lines().collect();
         assert_eq!(rows[0], "┌─ ttree", "{out}");
         assert_eq!(rows[1], "├─ fish", "{out}");
-        assert!(rows[2].starts_with("├─ claude ◂─") && rows[2].ends_with('┐'), "{out}");
+        assert!(rows[2].starts_with("├─ claude ──") && rows[2].ends_with('┐'), "{out}");
         assert_eq!(h.tree.layout(Rect::new(0, 0, 58, 6))[c], before);
     }
 
@@ -2103,7 +2094,7 @@ mod tests {
                 "├─ fish",
                 "├─ agents (2)",
                 "│ ├─ claude",
-                "│ └─ htop ◂──────────────────────────────────────────────┐",
+                "│ └─ htop ───────────────────────────────────────────────┐",
                 "│                                                        │",
                 "│                                                        │",
                 "│                                                        │",
@@ -2123,7 +2114,7 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌─ ttree (2) ◂───────────────────────────────────────────┐",
+                "┌─ ttree (2) ────────────────────────────────────────────┐",
                 "├─ fish                                                  │",
                 "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
                 "│                           ││                           │",
@@ -2165,9 +2156,9 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─ ttree (2) ◂───────────────────────────────────────────┐",
+                "┌─ ttree (2) ────────────────────────────────────────────┐",
                 "├─ fish                                                  │",
-                "├ nvim ─────────────────────┐┌─ claude ◂─────────────────┤",
+                "├ nvim ─────────────────────┐┌─ claude ──────────────────┤",
                 "│                           │├─ cargo                    │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2196,10 +2187,10 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 8),
             [
-                "┌─ splith (2) ◂──────────────────────────────────────────┐",
+                "┌─ splith (2) ───────────────────────────────────────────┐",
                 "├─ fish                                                  │",
                 "├─ claude                    ┌ nvim ─────────────────────┤",
-                "├─ cargo ◂──────────────────┐│                           │",
+                "├─ cargo ───────────────────┐│                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2226,7 +2217,7 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 9),
             [
-                "┌─ splith (2) ◂──────────────────────────────────────────┐",
+                "┌─ splith (2) ───────────────────────────────────────────┐",
                 "├─ fish                                                  │",
                 "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
                 "│                           ││                           │",
@@ -2263,7 +2254,7 @@ mod tests {
         assert_eq!(
             picture(&h, 58, 6),
             [
-                "┌ user@dev ─────────────────┐┌─ ttree ◂──────────────────┐",
+                "┌ user@dev ─────────────────┐┌─ ttree ───────────────────┐",
                 "│                           │├─ fish                     │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2276,7 +2267,7 @@ mod tests {
 
     #[test]
     fn the_whole_box_takes_the_active_colour_when_focus_is_inside_it() {
-        // One line is the group's frame, header rows and the arrow included.
+        // One line is the group's frame, header rows included.
         let h = stack_of_two();
         let area = Rect::new(0, 0, 58, 7);
         let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
@@ -2286,7 +2277,7 @@ mod tests {
         for (x, y, glyph) in [
             (0, 0, "┌"),
             (1, 0, "─"),
-            (9, 0, "◂"),
+            (9, 0, "─"),
             (10, 0, "─"),
             (57, 0, "┐"),
             (0, 1, "├"),
