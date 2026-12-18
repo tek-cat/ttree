@@ -32,6 +32,10 @@ fake workspace, so clicks and keys are tested without a terminal).
 **Live-tmux tests** in `ttree-tile/tests/live_tmux.rs`, which drive the engine
 against a real tmux server.
 
+CI also runs the whole suite against tmux 3.2a through 3.8a, each built from
+source (`test:tmux` in `.gitlab-ci.yml`), with no UTF-8 locale. New tmux
+formats or output parsing should hold on the oldest of them.
+
 **PTY tests** in `tests/pty_e2e.rs`, which run the real binary inside a
 `portable-pty` pair and read its screen back through a vt100 parser. This is
 the only way to check the compositor, the mouse, and multi-instance following.

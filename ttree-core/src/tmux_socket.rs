@@ -56,7 +56,16 @@ impl TmuxSocket {
             other => other,
         }
     }
+}
 
+/// Every tmux client ttree starts says it handles UTF-8. Without a UTF-8
+/// locale (`LANG` unset, as in some SSH sessions, cron and containers) tmux
+/// otherwise prints control characters in format output as `_`, which turns
+/// the U+001F field separator every query uses into nothing parseable and
+/// leaves the workspace showing no panes.
+const UTF8: &str = "-u";
+
+impl TmuxSocket {
     /// The leading arguments every `tmux` invocation for this server needs.
     pub fn args(&self) -> Vec<OsString> {
         match self {
@@ -69,7 +78,7 @@ impl TmuxSocket {
     /// A `tokio` command with the socket flags already applied.
     pub fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("tmux");
-        cmd.args(self.args());
+        cmd.arg(UTF8).args(self.args());
         cmd
     }
 
@@ -77,7 +86,7 @@ impl TmuxSocket {
     /// panic/exit paths that cannot await.
     pub fn std_command(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new("tmux");
-        cmd.args(self.args());
+        cmd.arg(UTF8).args(self.args());
         cmd
     }
 

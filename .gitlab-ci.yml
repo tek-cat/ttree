@@ -2,6 +2,7 @@
 #   test    - test:fmt         : cargo fmt --check (formatting gate)
 #           - test:clippy      : cargo clippy -D warnings (lint gate)
 #           - test:cargo       : cargo test (compiles + runs the unit tests)
+#           - test:tmux        : the same suite against tmux 3.2a to 3.8a, built from source
 #   build   - build:linux      : native x86_64-unknown-linux-gnu (glibc) release binary
 #           - build:musl       : x86_64-unknown-linux-musl, statically linked, runs on any distro
 #           - build:linux-arm64: aarch64-unknown-linux-gnu, cross-compiled release binary
@@ -84,6 +85,28 @@ test:cargo:
     # The live-tmux and pty tests start their own private tmux server, so
     # the image needs tmux itself.
     - apt-get update && apt-get install -y --no-install-recommends tmux
+    - cargo test --workspace --locked
+
+# The whole suite against tmux releases built from source, oldest supported
+# (Ubuntu 22.04's 3.2a) to newest. tmux's output changes between releases
+# (3.5 escaped the field separator, older ones lack format variables), and
+# CI's image has no UTF-8 locale, which is how 3.2a to 3.8a were found to turn
+# it into `_`. A failure here holds back the build and release jobs.
+test:tmux:
+  stage: test
+  image: rust:1.94
+  cache: *cargo_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG'
+  parallel:
+    matrix:
+      - TMUX_VERSION: ["3.2a", "3.3a", "3.4", "3.5a", "3.6b", "3.7c", "3.8a"]
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends libevent-dev libncurses-dev bison pkg-config
+    - curl -sSL "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz" | tar xz -C /tmp
+    - (cd "/tmp/tmux-${TMUX_VERSION}" && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install) > /tmp/tmux-build.log 2>&1 || (tail -40 /tmp/tmux-build.log; exit 1)
+    - tmux -V
     - cargo test --workspace --locked
 
 build:linux:
