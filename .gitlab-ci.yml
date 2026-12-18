@@ -80,6 +80,9 @@ test:cargo:
     - if: '$CI_COMMIT_BRANCH'
     - if: '$CI_COMMIT_TAG'
   script:
+    # The live-tmux and pty tests start their own private tmux server, so
+    # the image needs tmux itself.
+    - apt-get update && apt-get install -y --no-install-recommends tmux
     - cargo test --workspace --locked
 
 build:linux:
