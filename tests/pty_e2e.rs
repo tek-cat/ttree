@@ -611,7 +611,11 @@ fn capital_w_lists_workspaces_and_switching_takes_the_tiling_and_the_socket_alon
         true
     };
     let socket_file = |session: &str| {
-        isolate_config().join("ttree").join(format!("tile-L-{}-{session}.sock", tmux.name))
+        ttree_tile::ipc::socket_path_in(
+            &isolate_config().join("ttree"),
+            session,
+            &format!("L-{}", tmux.name),
+        )
     };
 
     let mut tile = TileProcess::spawn(&tmux, "e2e", 110, 30, &["--fresh"]);

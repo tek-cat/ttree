@@ -171,13 +171,35 @@ pub fn decode(buf: &mut Vec<u8>) -> Result<Option<Frame>> {
 
 /// Where the coordination socket for a session lives.
 pub fn socket_path(session: &str, socket_slug: &str) -> Option<PathBuf> {
-    let dir = ttree_core::config::config_dir()?;
+    Some(socket_path_in(&ttree_core::config::config_dir()?, session, socket_slug))
+}
+
+/// A socket path can be at most 103 bytes on macOS (107 on Linux). Past this,
+/// the readable name gives way to a hash of it.
+const MAX_SOCKET_PATH: usize = 100;
+
+/// [`socket_path`] inside a given directory. The name is readable when it
+/// fits, and a hash of that name when the whole path would be too long to
+/// bind, which every instance computes the same way.
+pub fn socket_path_in(dir: &std::path::Path, session: &str, socket_slug: &str) -> PathBuf {
     let name = if socket_slug == "default" {
         format!("tile-{}.sock", sanitize(session))
     } else {
         format!("tile-{}-{}.sock", sanitize(socket_slug), sanitize(session))
     };
-    Some(dir.join(name))
+    let path = dir.join(&name);
+    if path.as_os_str().len() <= MAX_SOCKET_PATH {
+        return path;
+    }
+    dir.join(format!("tile-{:016x}.sock", fnv1a(name.as_bytes())))
+}
+
+/// FNV-1a, 64-bit: stable across builds and Rust versions, unlike std's
+/// hasher, so two ttree builds still agree on a socket's name.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn sanitize(s: &str) -> String {
@@ -375,6 +397,28 @@ mod tests {
             }
             other => panic!("expected a focus action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_socket_path_too_long_to_bind_is_shortened_the_same_way_every_time() {
+        let dir = std::path::Path::new("/Users/someone/Library/Application Support/com.tek.ttree");
+        let long =
+            socket_path_in(dir, "a-fairly-long-session-name", "L-ttree-tile-e2e-2912-syncupdate-0");
+        assert!(long.as_os_str().len() <= MAX_SOCKET_PATH, "{}", long.display());
+        assert_eq!(
+            long,
+            socket_path_in(dir, "a-fairly-long-session-name", "L-ttree-tile-e2e-2912-syncupdate-0")
+        );
+        assert_ne!(
+            long,
+            socket_path_in(
+                dir,
+                "another-fairly-long-session",
+                "L-ttree-tile-e2e-2912-syncupdate-0"
+            )
+        );
+        let short = socket_path_in(std::path::Path::new("/h/.config/ttree"), "work", "default");
+        assert!(short.ends_with("tile-work.sock"));
     }
 
     #[test]
