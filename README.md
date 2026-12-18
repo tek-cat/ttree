@@ -189,7 +189,13 @@ re-fit every window. `-L name` / `-S /path` point it at another server.
 ## Install
 
 ```bash
-git clone git@gitlab.com:tek.cat/ttree.git
+cargo install --git https://gitlab.com/tek.cat/ttree
+```
+
+or from a checkout:
+
+```bash
+git clone https://gitlab.com/tek.cat/ttree.git
 cd ttree
 cargo install --path .
 ```
@@ -197,7 +203,7 @@ cargo install --path .
 The binary lands in `~/.cargo/bin/ttree`, and it is the only one. Requires
 Rust and tmux.
 
-Prefer a prebuilt binary? Every tagged release publishes stripped binaries for **x86_64 Linux (glibc)** and **aarch64 Android/Termux** on the [Releases page](https://gitlab.com/tek.cat/ttree/-/releases), built by CI.
+Prefer a prebuilt binary? Every tagged release publishes stripped binaries for **x86_64 Linux** (glibc, and a static musl build that runs on any distro), **aarch64 Linux**, and **aarch64 Android/Termux** on the [Releases page](https://gitlab.com/tek.cat/ttree/-/releases), built by CI.
 
 ## Run on Android / Termux
 
@@ -223,7 +229,7 @@ Two ways to get the binary onto the phone:
 
 In Termux, the install prefix is `$PREFIX/bin` (`/data/data/com.termux/files/usr/bin`). You also need `tmux` on the phone (`pkg install tmux`).
 
-**Low-memory caveat:** ttree spawns a PTY + vt100 parser per visible pane, so on a memory-starved phone, pointing it at a busy tmux server can trip Android's low-memory killer (it can even take down `sshd`). Free RAM first, keep the visible pane count modest, and prefer `mosh` over plain SSH so the session survives a reconnect.
+**Low-memory caveat:** ttree keeps a parsed vt100 screen for every pane it tiles, so on a memory-starved phone, tiling many busy panes can trip Android's low-memory killer (it can even take down `sshd`). Free RAM first, keep the pane count modest, and prefer `mosh` over plain SSH so the session survives a reconnect.
 
 Full rationale, toolchain details, and the approaches that don't work (notably static musl): [`docs/android-termux-build.md`](docs/android-termux-build.md).
 

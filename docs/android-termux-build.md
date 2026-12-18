@@ -88,10 +88,9 @@ Termux" section.
 
 ## Runtime caveat on low-memory devices
 
-ttree's live preview spawns a PTY + vt100 parser per visible pane. On a
-memory-starved phone (Pixel 3a, <600 MB free, swap full) launching ttree against a
-busy tmux server can spike memory enough for Android's low-memory killer to take down
-processes, including `sshd`, which shows up as `client_loop: send disconnect: Broken
+ttree keeps a parsed vt100 screen for every pane it tiles. On a
+memory-starved phone (Pixel 3a, <600 MB free, swap full) tiling many busy panes
+can spike memory enough for Android's low-memory killer to take down processes, including `sshd`, which shows up as `client_loop: send disconnect: Broken
 pipe`. Mitigations: free RAM first (close apps), keep the pane count modest, and use
 `mosh` instead of plain SSH so the session survives the kill/reconnect. See also the
 swap discussion: more swap does not help here; RAM is the constraint.
