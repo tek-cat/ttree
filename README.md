@@ -2,6 +2,8 @@
 
 **Homepage:** [ttree.tek.cat](https://ttree.tek.cat/)
 
+![ttree tiling four live tmux windows: an editor beside a tabbed group of an agent log and a test run, above a git log, with the container tree in the sidebar](docs/screenshot.png)
+
 A terminal UI for tmux, written in Rust on [Ratatui](https://ratatui.rs). It tiles **live tmux windows** the way i3 tiles application windows: arbitrarily nested splits, tabs and stacks, all on one screen, with tmux still doing the actual terminal work. The panes are real tmux windows, so they outlive ttree and any plain tmux client can still attach to one.
 
 Built to solve a specific problem: driving many concurrent AI agent sessions running on a laptop from a phone, over Termux and a WireGuard VPN. Switching tmux contexts by hand to check on each one is slow and easy to get wrong. ttree puts them on one screen at once, so a glance replaces a context switch.
