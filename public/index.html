@@ -30,7 +30,7 @@
     "url": "https://ttree.tek.cat/",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, Android (Termux)",
-    "softwareVersion": "0.3.1",
+    "softwareVersion": "0.3.2",
     "description": "An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.",
     "programmingLanguage": "Rust",
     "license": "https://opensource.org/licenses/MIT",
@@ -538,7 +538,7 @@
       <li><a href="#install">install</a></li>
     </ul>
     <div class="foot">
-      <p style="margin:0 0 .3rem">v0.3.1, MIT</p>
+      <p style="margin:0 0 .3rem">v0.3.2, MIT</p>
       <a href="https://gitlab.com/tek.cat/ttree">GitLab</a> &nbsp; <a href="https://github.com/tek-cat/ttree">GitHub</a>
     </div>
   </nav>
@@ -810,7 +810,7 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
 <span class="f">cargo</span> install --path .</pre>
 
         <h3>Prebuilt binaries</h3>
-        <p>Every tagged release publishes stripped binaries, built by CI, on the <a href="https://gitlab.com/tek.cat/ttree/-/releases">releases page</a>.</p>
+        <p>Every tagged release publishes stripped binaries, built by CI, on the <a href="https://gitlab.com/tek.cat/ttree/-/releases">releases page</a>. macOS binaries are attached to the <a href="https://github.com/tek-cat/ttree/releases">GitHub releases</a>.</p>
         <table class="targets">
           <thead><tr><th scope="col">Platform</th><th scope="col">Notes</th></tr></thead>
           <tbody>
@@ -818,8 +818,13 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
             <tr><th scope="row">x86_64 Linux, musl</th><td>Static, runs on any distribution</td></tr>
             <tr><th scope="row">aarch64 Linux</th><td>ARM boards and servers</td></tr>
             <tr><th scope="row">aarch64 Android</th><td>Termux on a phone</td></tr>
+            <tr><th scope="row">Debian, Ubuntu</th><td><code>ttree_amd64.deb</code>, the static build packaged; pulls in tmux</td></tr>
+            <tr><th scope="row">macOS</th><td>Apple Silicon and Intel, on GitHub</td></tr>
           </tbody>
         </table>
+<pre class="code"><span class="f">curl</span> -sSLO https://gitlab.com/tek.cat/ttree/-/releases/permalink/latest/downloads/ttree_amd64.deb
+<span class="f">sudo</span> apt install ./ttree_amd64.deb</pre>
+        <p>The macOS binaries are not signed, so macOS refuses the first run. Clear the download flag once: <code>xattr -d com.apple.quarantine ttree</code>.</p>
 
         <h3>On a phone, in Termux</h3>
         <p>Building the whole dependency tree on a phone tends to run out of memory or disk, so pull the prebuilt Android binary instead:</p>

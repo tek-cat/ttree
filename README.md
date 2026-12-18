@@ -207,6 +207,15 @@ Rust and tmux.
 
 Prefer a prebuilt binary? Every tagged release publishes stripped binaries for **x86_64 Linux** (glibc, and a static musl build that runs on any distro), **aarch64 Linux**, and **aarch64 Android/Termux** on the [Releases page](https://gitlab.com/tek.cat/ttree/-/releases), built by CI.
 
+**Debian and Ubuntu:** each release also carries `ttree_amd64.deb`, the static build packaged, which pulls in tmux:
+
+```bash
+curl -sSLO https://gitlab.com/tek.cat/ttree/-/releases/permalink/latest/downloads/ttree_amd64.deb
+sudo apt install ./ttree_amd64.deb
+```
+
+**macOS:** Apple Silicon and Intel binaries are attached to the [GitHub releases](https://github.com/tek-cat/ttree/releases), built on GitHub's macOS runners. They are not signed, so macOS refuses the first run; clear the download flag once with `xattr -d com.apple.quarantine ttree`, or build with `cargo install` instead. On macOS, as on Linux, ttree keeps its files in `~/.config/ttree`.
+
 ## Run on Android / Termux
 
 ttree is meant to be driven from a phone, so it runs natively on Android under Termux (`aarch64`). Building the full dependency tree on a phone tends to run out of RAM or disk, so the supported path is a cross-build on a laptop.

@@ -6,6 +6,7 @@
 #           - build:musl       : x86_64-unknown-linux-musl, statically linked, runs on any distro
 #           - build:linux-arm64: aarch64-unknown-linux-gnu, cross-compiled release binary
 #           - build:android    : aarch64-linux-android (Bionic PIE) release binary for Termux
+#           - build:deb        : ttree_amd64.deb, the static musl binary packaged for Debian/Ubuntu
 #   deploy  - pages            : publish the static landing site (main only)
 #           - release          : on a version tag, publish all binaries as a GitLab Release
 #
@@ -136,6 +137,34 @@ build:musl:
       - target/x86_64-unknown-linux-musl/release/ttree
     expire_in: 30 days
 
+build:deb:
+  stage: build
+  image: rust:1.94
+  cache: *cargo_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG'
+  script:
+    # The static musl binary, packaged: installs on any Debian or Ubuntu
+    # regardless of its glibc, and depends on nothing but tmux.
+    - apt-get update && apt-get install -y musl-tools
+    - rustup target add x86_64-unknown-linux-musl
+    - cargo install cargo-deb --locked
+    - cargo deb --locked --target x86_64-unknown-linux-musl --output target/ttree_amd64.deb
+    - dpkg-deb --info target/ttree_amd64.deb
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        echo "Uploading ttree_amd64.deb to the package registry for $CI_COMMIT_TAG"
+        curl --fail --silent --show-error \
+          --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --upload-file target/ttree_amd64.deb \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/ttree/${CI_COMMIT_TAG}/ttree_amd64.deb"
+      fi
+  artifacts:
+    name: "ttree_amd64.deb"
+    paths:
+      - target/ttree_amd64.deb
+
 build:linux-arm64:
   stage: build
   image: rust:1.94
@@ -244,6 +273,8 @@ release:
       artifacts: false
     - job: build:android
       artifacts: false
+    - job: build:deb
+      artifacts: false
   script:
     - echo "Publishing release $CI_COMMIT_TAG"
   release:
@@ -267,4 +298,8 @@ release:
         - name: 'ttree-aarch64-linux-android (Termux)'
           url: '${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/ttree/${CI_COMMIT_TAG}/ttree-aarch64-linux-android'
           filepath: '/ttree-aarch64-linux-android'
+          link_type: 'package'
+        - name: 'ttree_amd64.deb (Debian/Ubuntu, x86_64)'
+          url: '${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/ttree/${CI_COMMIT_TAG}/ttree_amd64.deb'
+          filepath: '/ttree_amd64.deb'
           link_type: 'package'
