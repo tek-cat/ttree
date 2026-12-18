@@ -506,7 +506,12 @@
       .pane { margin-top: 3.2rem; }
       .shot { margin-top: 2.2rem; }
       .cmd { font-size: 0.85rem; }
-      .kt th { white-space: normal; }
+      .pane { padding-left: 0.9rem; padding-right: 0.9rem; }
+      .cmd pre { white-space: pre-wrap; word-break: break-all; }
+      .code { font-size: 0.85rem; }
+      .codewrap .copy { position: static; display: block; margin-left: auto; }
+      .codewrap .code { padding-right: 1.1rem; margin-top: 0; }
+      .kt th { padding-right: 0.9rem; }
       .keys { grid-template-columns: minmax(0, 1fr); }
       .fgroups { grid-template-columns: minmax(0, 1fr); }
     }
@@ -563,7 +568,7 @@
                    alt="ttree tiling four live tmux windows: an editor on the left, a tabbed group of an agent log and a test run on the right above a git log, the container tree in the sidebar and the normal-mode key hints along the bottom">
             </picture>
           </div>
-          <figcaption>An editor beside a tabbed pair (an agent and its tests) above a git log. Four tmux windows, one screen. The sidebar is the container tree.</figcaption>
+          <figcaption>An editor beside a tabbed pair (an agent and its tests) above a git log. Four tmux windows, one screen. The sidebar is the container tree. <a href="screenshot.png">Open it full size.</a></figcaption>
         </figure>
       </header>
 
