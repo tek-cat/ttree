@@ -108,6 +108,13 @@ impl TileProcess {
             "-g",
             "default-shell",
             "/bin/sh",
+            ";",
+            // A short prompt: a CI runner's hostname can be long enough that
+            // its prompt wraps whatever a test prints after it.
+            "set-environment",
+            "-g",
+            "PS1",
+            "$ ",
         ]);
         let pty = native_pty_system();
         let pair = pty
@@ -1857,12 +1864,13 @@ fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
 fn a_half_drawn_synchronized_frame_never_reaches_the_screen() {
     let (tmux, mut tile) = two_panes("syncupdate");
     // Each pass opens an update, draws half a frame, waits well inside the
-    // timeout, then finishes it. `exec cat` keeps the pane open afterwards.
+    // timeout (50 ms of 150, leaving room for a slow runner to fork `sleep`),
+    // then finishes it. `exec cat` keeps the pane open afterwards.
     let window = newest_window(&tmux, "e2e");
     run_in_window(
         &tmux,
         &window,
-        "sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf \"\\033[?2026h\\rSYNC-HALF\"; sleep 0.08; printf \"\\r\\033[2KSYNC-DONE\\033[?2026l\"; sleep 0.03; done; printf \"\\nSYNC-END\\n\"; exec cat'",
+        "sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf \"\\033[?2026h\\rSYNC-HALF\"; sleep 0.05; printf \"\\r\\033[2KSYNC-DONE\\033[?2026l\"; sleep 0.03; done; printf \"\\nSYNC-END\\n\"; exec cat'",
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut samples = 0;
