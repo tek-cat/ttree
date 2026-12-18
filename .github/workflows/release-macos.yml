@@ -21,6 +21,11 @@ name: Release macOS
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing tag to build and attach binaries to (e.g. v0.3.1). Empty: build the branch only."
+        required: false
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +42,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          # A manual run with a tag builds that tag's source, using this
+          # branch's copy of the workflow.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Add target ${{ matrix.target }}
         run: rustup target add ${{ matrix.target }}
@@ -61,6 +70,11 @@ jobs:
       # binary. This always runs against the host (arm64) target, since the
       # cross target below has no runnable test host here; that matches
       # GitLab, which also only runs the test suite on its native target.
+      # The end-to-end tests start a private tmux server, and the macOS
+      # runner image has no tmux.
+      - name: Install tmux
+        run: brew install tmux
+
       - name: Run tests
         run: cargo test --locked
 
@@ -90,9 +104,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     # Only publish on an actual tag push, or a workflow_dispatch run picked
-    # against a tag ref. A workflow_dispatch run against a branch just
-    # exercises the build above, since there is no tag to attach binaries to.
-    if: startsWith(github.ref, 'refs/tags/')
+    # against a tag ref or given a tag. A workflow_dispatch run against a
+    # branch with no tag just exercises the build above.
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     # Needed because publishing (or creating) a release writes to the repo;
     # GITHUB_TOKEN is otherwise read-only by default.
     permissions:
@@ -112,7 +126,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
@@ -124,7 +138,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           gh release upload "$TAG" \
             dist/ttree-aarch64-apple-darwin \
             dist/ttree-x86_64-apple-darwin \
