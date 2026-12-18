@@ -7,6 +7,9 @@
   <meta name="description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <meta name="theme-color" content="#191724">
   <link rel="canonical" href="https://ttree.tek.cat/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ttree">
   <meta property="og:url" content="https://ttree.tek.cat/">
@@ -283,7 +286,7 @@
     }
     .codewrap .code { padding-right: 5rem; }
 
-    /* ── why: the route from phone to laptop ── */
+    /* ── why: the workspace diagram ── */
     .route {
       font-size: clamp(0.72rem, 2.6vw, 1rem);
       line-height: 1.45;
@@ -547,7 +550,7 @@
     <div class="col">
 
       <header class="hero" id="top" data-sec>
-        <h1>ttree tiles live tmux windows the way i3 tiles windows<span class="cursor" aria-hidden="true"></span></h1>
+        <h1>ttree tiles tmux windows the way i3 tiles windows<span class="cursor" aria-hidden="true"></span></h1>
         <p class="lede">Nested splits, tabs and stacks over one tmux session, drawn through one control-mode connection. Every pane is a real tmux window, so it keeps running after ttree exits.</p>
 
         <div class="cmd">
@@ -574,26 +577,25 @@
 
       <section class="pane" id="why" data-sec aria-labelledby="why-h">
         <h2 id="why-h">why</h2>
-        <p class="big">Built for one job: keeping an eye on many AI agent sessions running on a laptop, from a phone.</p>
-        <p>The phone reaches the laptop over Termux and a WireGuard VPN. With plain tmux, checking on each agent means switching to its window, reading, switching to the next. That is slow, and on a small screen it is easy to get wrong. ttree puts them all on one screen, so a glance replaces a context switch.</p>
+        <p class="big">Built for running many things at once: agent sessions, builds, tests and logs, side by side in one tmux session.</p>
+        <p>With plain tmux, checking on each agent or build means switching to its window, reading, and switching to the next. ttree tiles them all on one screen, so a glance replaces a context switch. The panes are ordinary tmux windows, so closing ttree loses nothing, and the same workspace can be picked up from another terminal, including one on your phone.</p>
 
-<pre class="route" aria-label="Diagram: a phone running Termux connects over WireGuard with ssh or mosh to a laptop, where ttree tiles the agent windows of one tmux session.">
-<span class="d">phone</span>  Termux
-  │
-  │  <span class="f">ssh</span> or <span class="f">mosh</span>, over WireGuard
-  ▼
-<span class="d">laptop</span>  ttree
+<pre class="route" aria-label="Diagram: on a desktop or laptop, ttree tiles the agent, test and git windows of one tmux session; a phone running Termux can open the same workspace over ssh or mosh.">
+<span class="d">desktop or laptop</span>  ttree
   └─ tmux session <span class="w">ttree-tile</span>
      ├─ <span class="a">agent</span>    <span class="w">writing a fix</span>
      ├─ <span class="a">agent</span>    <span class="w">waiting for review</span>
      ├─ <span class="a">tests</span>    <span class="w">12 passed</span>
      └─ <span class="a">git</span>      <span class="w">log</span>
+
+<span class="d">phone</span>, if you like  Termux, <span class="f">ssh</span> or <span class="f">mosh</span>
+  └─ the same workspace, at the phone's size
 </pre>
 
         <div class="notes">
-          <p><b>A flick is one step</b>A touch scroll sends wheel notches faster than they can be drawn. ttree takes a burst as one step through the pane's tmux history.</p>
-          <p><b>Copy works over SSH</b>Drag to select text in a pane and it is copied as OSC 52, which reaches your clipboard through SSH and tmux.</p>
           <p><b>Two screens, one layout</b>Start ttree again in another terminal and it follows the first, drawing the same tree at its own size instead of fighting over window sizes.</p>
+          <p><b>Copy works over SSH</b>Drag to select text in a pane and it is copied as OSC 52, which reaches your clipboard through SSH and tmux.</p>
+          <p><b>Works by touch too</b>A flick on a phone sends wheel notches faster than they can be drawn. ttree takes a burst as one step through the pane's tmux history.</p>
         </div>
       </section>
 

@@ -6,7 +6,7 @@
 
 A terminal UI for tmux, written in Rust on [Ratatui](https://ratatui.rs). It tiles **live tmux windows** the way i3 tiles application windows: arbitrarily nested splits, tabs and stacks, all on one screen, with tmux still doing the actual terminal work. The panes are real tmux windows, so they outlive ttree and any plain tmux client can still attach to one.
 
-Built to solve a specific problem: driving many concurrent AI agent sessions running on a laptop from a phone, over Termux and a WireGuard VPN. Switching tmux contexts by hand to check on each one is slow and easy to get wrong. ttree puts them on one screen at once, so a glance replaces a context switch.
+Built for running many things at once: AI agent sessions, builds, tests and logs. Switching tmux windows by hand to check on each one is slow and easy to get wrong. ttree puts them on one screen at once, so a glance replaces a context switch. It is used mostly on a desktop or laptop, and the same workspace can be opened from another terminal, a phone running Termux included.
 
 ## Tiling live tmux windows
 
@@ -218,7 +218,7 @@ sudo apt install ./ttree_amd64.deb
 
 ## Run on Android / Termux
 
-ttree is meant to be driven from a phone, so it runs natively on Android under Termux (`aarch64`). Building the full dependency tree on a phone tends to run out of RAM or disk, so the supported path is a cross-build on a laptop.
+ttree also runs natively on Android under Termux (`aarch64`), which is handy for checking on a workspace from a phone. Building the full dependency tree on a phone tends to run out of RAM or disk, so the supported path is a cross-build on a laptop.
 
 Two ways to get the binary onto the phone:
 
