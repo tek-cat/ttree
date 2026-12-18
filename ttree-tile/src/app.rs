@@ -2153,10 +2153,6 @@ async fn run_server(
     sock_path: &mut PathBuf,
     signals: &mut Signals,
 ) -> Result<Option<u8>> {
-    let theme = Theme::from_socket(&socket).await;
-    let prefix =
-        Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
-
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let size = terminal.size()?;
@@ -2185,6 +2181,14 @@ async fn run_server(
     .await?;
     engine.notifications.set_wake(wake.clone());
     engine.own_pane = own_pane.clone();
+
+    // Read only now that the session exists. When ttree is what starts the
+    // tmux server (straight after a reboot, say), there is no server to ask
+    // before this, and the colors and prefix fell back to tmux's defaults
+    // until the next run.
+    let theme = Theme::from_socket(&socket).await;
+    let prefix =
+        Prefix::parse(tmux_socket::run(&socket, &["show-options", "-gv", "prefix"]).await.ok());
 
     // Put the session's options and window sizes back even if we panic: the
     // session being tiled when it happens, which a switch changes, so it is
