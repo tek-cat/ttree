@@ -1391,7 +1391,12 @@ fn clicks_reach_a_program_that_asked_for_the_mouse() {
         "a mouse click never reached the program in the pane\ntmux: {pane}\n{}",
         tile.contents()
     );
-    tile.quit();
+    // Ctrl-C ended the session's only window, so ttree-tile exits by itself;
+    // sending `q` after that raced its exit.
+    assert!(
+        tile.wait_for_exit(Duration::from_secs(10)),
+        "ttree-tile did not exit with its last pane"
+    );
 }
 
 #[test]
