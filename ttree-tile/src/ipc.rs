@@ -191,7 +191,30 @@ pub fn socket_path_in(dir: &std::path::Path, session: &str, socket_slug: &str) -
     if path.as_os_str().len() <= MAX_SOCKET_PATH {
         return path;
     }
-    dir.join(format!("tile-{:016x}.sock", fnv1a(name.as_bytes())))
+    let hashed = dir.join(format!("tile-{:016x}.sock", fnv1a(name.as_bytes())));
+    if hashed.as_os_str().len() <= MAX_SOCKET_PATH {
+        return hashed;
+    }
+    // The directory alone is too deep (macOS's per-user temp folders are):
+    // a private directory under /tmp, keyed by the full path so different
+    // config directories never share a socket.
+    let key = fnv1a(path.as_os_str().as_encoded_bytes());
+    short_socket_dir().join(format!("tile-{key:016x}.sock"))
+}
+
+/// `/tmp/ttree-<uid>`: where a socket goes when its own path is too long.
+/// [`bind`] creates it readable by its owner only, and refuses one somebody
+/// else owns.
+fn short_socket_dir() -> PathBuf {
+    PathBuf::from(format!("/tmp/ttree-{}", current_uid()))
+}
+
+fn current_uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid takes no arguments, cannot fail and touches no memory.
+    unsafe { getuid() }
 }
 
 /// FNV-1a, 64-bit: stable across builds and Rust versions, unlike std's
@@ -238,6 +261,14 @@ pub async fn claim_or_connect(path: &Path) -> Result<Role> {
 fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if dir == short_socket_dir() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::metadata(dir)?;
+            if meta.uid() != current_uid() {
+                anyhow::bail!("{} belongs to another user", dir.display());
+            }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))
 }
@@ -419,6 +450,15 @@ mod tests {
         );
         let short = socket_path_in(std::path::Path::new("/h/.config/ttree"), "work", "default");
         assert!(short.ends_with("tile-work.sock"));
+
+        // Too deep for even a hashed name: a private directory under /tmp.
+        let deep = std::path::Path::new(
+            "/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/ttree-tile-e2e-cfg-2848/ttree",
+        );
+        let moved = socket_path_in(deep, "e2e", "L-ttree-tile-e2e-2848-syncupdate-0");
+        assert!(moved.starts_with(short_socket_dir()), "{}", moved.display());
+        assert!(moved.as_os_str().len() <= MAX_SOCKET_PATH);
+        assert_ne!(moved, socket_path_in(deep, "other", "L-ttree-tile-e2e-2848-syncupdate-0"));
     }
 
     #[test]
