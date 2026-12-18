@@ -219,7 +219,7 @@ pub struct Window {
     pub panes: Vec<String>,
 }
 
-const FIELD: char = '\u{001f}';
+use ttree_core::fields::{self, FIELD};
 
 /// Arguments for one tmux invocation that lists every session and window.
 ///
@@ -246,7 +246,7 @@ pub fn parse_server(text: &str) -> Vec<Session> {
     let mut windows: Vec<(String, Window)> = Vec::new();
     for line in text.lines() {
         let Some(tag) = line.chars().next() else { continue };
-        let parts: Vec<&str> = line[tag.len_utf8()..].split(FIELD).collect();
+        let parts: Vec<&str> = fields::split(&line[tag.len_utf8()..]);
         match (tag, parts.as_slice()) {
             ('S', [id, name, ..]) if !name.starts_with(MIRROR_SESSION_PREFIX) => {
                 sessions.push(Session {

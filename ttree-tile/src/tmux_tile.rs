@@ -152,8 +152,12 @@ pub struct Seed {
 }
 
 /// Size, cursor and input modes, in the order [`parse_seed`] reads them.
+///
+/// `bracket_paste_flag` is asked for as a conditional because tmux before 3.6
+/// does not have it and would print nothing, leaving one number short and the
+/// whole seed refused; a conditional on an unknown variable reads `0`.
 const SEED_FORMAT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} \
-     #{alternate_on} #{alternate_saved_x} #{alternate_saved_y} #{bracket_paste_flag} \
+     #{alternate_on} #{alternate_saved_x} #{alternate_saved_y} #{?bracket_paste_flag,1,0} \
      #{mouse_standard_flag} #{mouse_button_flag} #{mouse_any_flag} #{mouse_sgr_flag} \
      #{mouse_utf8_flag} #{keypad_cursor_flag} #{keypad_flag}";
 
@@ -237,7 +241,7 @@ pub fn parse_seed(replies: &[Reply]) -> Option<Seed> {
     Some(Seed { rows, cols, bytes })
 }
 
-const FIELD: char = '\u{001f}';
+use ttree_core::fields::{self, FIELD};
 
 /// Field-separated `list-windows`, matching the separator convention
 /// `ttree-core`'s snapshot query already uses.
@@ -253,7 +257,7 @@ pub fn list_windows_cmd(session: &str) -> String {
 pub fn parse_window_list(text: &str) -> Vec<WindowInfo> {
     text.lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.trim_end_matches('\r').split(FIELD).collect();
+            let parts: Vec<&str> = fields::split(line.trim_end_matches('\r'));
             if parts.len() < 5 || !parts[0].starts_with('@') {
                 return None;
             }
@@ -317,7 +321,7 @@ impl Session {
         .await
         .unwrap_or_default();
         let found = existing.lines().find_map(|l| {
-            let (id, n) = l.split_once('\u{001f}')?;
+            let [id, n] = fields::split(l)[..] else { return None };
             (n == name).then(|| id.to_string())
         });
 

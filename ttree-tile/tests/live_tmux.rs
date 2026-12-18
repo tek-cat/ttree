@@ -1394,9 +1394,19 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
     engine.relayout(area);
     let leaf = first_leaf(&engine);
     let window = engine.tree.leaf(leaf).unwrap().window.clone();
-    // Started by tmux in that directory, as if typed there.
-    tmux.run(&["respawn-pane", "-k", "-c", &dir_str, "-t", &window, &format!("{probe_str} 600")])
-        .await;
+    // Started by tmux in that directory, as if typed there. `exec`, because
+    // tmux runs it with `sh -c` and a dash that does not exec its last
+    // command would be the foreground program the snapshot reads.
+    tmux.run(&[
+        "respawn-pane",
+        "-k",
+        "-c",
+        &dir_str,
+        "-t",
+        &window,
+        &format!("exec {probe_str} 600"),
+    ])
+    .await;
     // Saving a snapshot reads what is running now; keep saving until the probe
     // has started.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1442,10 +1452,11 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
                 "-p",
                 "-t",
                 &window,
-                "#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}",
+                // `|`, not a tab: tmux before 3.7 prints a tab as `_`.
+                "#{pane_current_command}|#{pane_current_path}|#{pane_pid}",
             ])
             .await;
-        let mut parts = out.trim().split('\t');
+        let mut parts = out.trim().split('|');
         command = parts.next().unwrap_or_default().to_string();
         path = parts.next().unwrap_or_default().to_string();
         pid = parts.next().unwrap_or_default().to_string();

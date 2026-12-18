@@ -22,7 +22,7 @@ pub struct Workspace {
     pub windows: usize,
 }
 
-const FIELD: char = '\u{001f}';
+use ttree_core::fields::{self, FIELD};
 
 /// Arguments for the one tmux invocation that lists every session with its
 /// marker.
@@ -41,7 +41,7 @@ pub fn parse(text: &str) -> Vec<Workspace> {
     let mut list: Vec<Workspace> = text
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.trim_end_matches('\r').split(FIELD).collect();
+            let parts: Vec<&str> = fields::split(line.trim_end_matches('\r'));
             let [id, name, windows, marker] = parts[..] else { return None };
             (id.starts_with('$') && marker == "1").then(|| Workspace {
                 id: id.to_string(),

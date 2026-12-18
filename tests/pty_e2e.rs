@@ -1044,7 +1044,11 @@ fn widths(tmux: &TestTmux, session: &str) -> Vec<(String, u16)> {
 /// still initializing drops them, which showed up as the typed line echoed but
 /// never run, with tmux still reporting `bash` as the pane's command.
 fn run_in_window(tmux: &TestTmux, window: &str, command: &str) {
-    tmux.tmux(&["respawn-pane", "-k", "-t", window, command]);
+    // `exec`, because tmux runs the command with `sh -c`, and a dash that
+    // does not exec its last command stays in front and is what
+    // `#{pane_current_command}` reports.
+    let command = format!("exec {command}");
+    tmux.tmux(&["respawn-pane", "-k", "-t", window, &command]);
 }
 
 /// The session's newest window: the pane a split just made, which is the one
@@ -1821,7 +1825,10 @@ fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
     let (tmux, mut tile) = two_panes("paste");
     let window = newest_window(&tmux, "e2e");
     run_in_window(&tmux, &window, "sh -c 'printf \"\\033[?2004h\"; exec cat -v'");
-    assert!(wait_tmux(&tmux, &window, "#{bracket_paste_flag}", "1", Duration::from_secs(20)));
+    // Waits for `cat` rather than `#{bracket_paste_flag}`, which tmux before
+    // 3.6 does not have; the paste below is repeated until the markers show
+    // anyway.
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
     tile.send(ENTER);
     assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
 
