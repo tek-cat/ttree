@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ttree: i3-style tiling for tmux</title>
   <meta name="description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
+  <meta name="theme-color" content="#191724">
   <link rel="canonical" href="https://ttree.tek.cat/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ttree">
@@ -12,12 +13,15 @@
   <meta property="og:title" content="ttree: i3-style tiling for tmux">
   <meta property="og:description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <meta property="og:image" content="https://ttree.tek.cat/screenshot.png">
-  <meta property="og:image:width" content="1040">
-  <meta property="og:image:height" content="820">
+  <meta property="og:image:width" content="2910">
+  <meta property="og:image:height" content="1614">
+  <meta property="og:image:alt" content="ttree tiling four live tmux windows: an editor beside a tabbed agent log and test run, above a git log, with the container tree in the sidebar">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ttree: i3-style tiling for tmux">
   <meta name="twitter:description" content="An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.">
   <meta name="twitter:image" content="https://ttree.tek.cat/screenshot.png">
+  <link rel="preload" href="fonts/fantasque-bold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/sourceserif4-400.woff2" as="font" type="font/woff2" crossorigin>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -25,396 +29,1195 @@
     "name": "ttree",
     "url": "https://ttree.tek.cat/",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "Linux, macOS",
+    "operatingSystem": "Linux, Android (Termux)",
+    "softwareVersion": "0.3.1",
     "description": "An i3-style tiling manager for live tmux windows, in Rust. Nested splits, tabs and stacks on one screen, with tmux still doing the terminal work.",
     "programmingLanguage": "Rust",
     "license": "https://opensource.org/licenses/MIT",
     "codeRepository": "https://gitlab.com/tek.cat/ttree",
+    "screenshot": "https://ttree.tek.cat/screenshot.png",
     "author": { "@type": "Organization", "name": "tek.cat", "url": "https://tek.cat/" },
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
   }
   </script>
   <style>
+    @font-face { font-family: "Fantasque"; src: url(fonts/fantasque-regular.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+    @font-face { font-family: "Fantasque"; src: url(fonts/fantasque-bold.woff2) format("woff2"); font-weight: 700; font-display: swap; }
+    @font-face { font-family: "Fantasque"; src: url(fonts/glyphs.woff2) format("woff2"); font-weight: 400 700; unicode-range: U+25B4-25C2, U+21B5; font-display: swap; }
+    @font-face { font-family: "Source Serif"; src: url(fonts/sourceserif4-400.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+    @font-face { font-family: "Source Serif"; src: url(fonts/sourceserif4-600.woff2) format("woff2"); font-weight: 600 700; font-display: swap; }
+
+    /* Rose Pine, the palette ttree's own screenshot uses.
+       Roles: iris is structure that has focus, gold is names and keys,
+       foam is commands, love is what kills something. */
     :root {
-      --bg:       #0d1117;
-      --surface:  #161b22;
-      --border:   #30363d;
-      --green:    #3fb950;
-      --green-dim:#2ea043;
-      --cyan:     #58a6ff;
-      --text:     #e6edf3;
-      --muted:    #8b949e;
-      --yellow:   #d29922;
+      --base: #191724;
+      --surface: #1f1d2e;
+      --overlay: #26233a;
+      --hl: #403d52;
+      --muted: #6e6a86;
+      --subtle: #908caa;
+      --text: #e0def4;
+      --love: #eb6f92;
+      --gold: #f6c177;
+      --rose: #ebbcba;
+      --pine: #31748f;
+      --foam: #9ccfd8;
+      --iris: #c4a7e7;
+      --line: #403d52;
+
+      --mono: "Fantasque", ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace;
+      --serif: "Source Serif", "Source Serif 4", Charter, "Iowan Old Style", Georgia, serif;
+
+      --side: 15.5rem;
+      --measure: 40rem;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; scroll-padding-top: 1.5rem; }
+    @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 
     body {
-      background: var(--bg);
+      margin: 0;
+      background: var(--base);
       color: var(--text);
-      font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+      font-family: var(--serif);
+      font-size: 1.125rem;
       line-height: 1.6;
+      text-rendering: optimizeLegibility;
     }
 
-    a { color: var(--cyan); text-decoration: none; }
-    a:hover { text-decoration: underline; }
+    a { color: var(--foam); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+    a:hover { color: var(--text); }
+    :focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; border-radius: 2px; }
 
-    /* ── Layout ── */
-    header {
-      border-bottom: 1px solid var(--border);
-      padding: 2rem 0;
+    p { margin: 0 0 1em; max-width: var(--measure); }
+    strong { font-weight: 600; color: var(--text); }
+
+    code, kbd, pre, .mono { font-family: var(--mono); }
+    code { font-size: 0.92em; color: var(--rose); white-space: nowrap; }
+    kbd {
+      font-size: 0.92em;
+      color: var(--gold);
+      font-weight: 700;
+      white-space: nowrap;
     }
-    .container {
-      max-width: 860px;
-      margin: 0 auto;
-      padding: 0 2rem;
+    pre { margin: 0; }
+
+    .skip {
+      position: absolute; left: 1rem; top: -4rem;
+      background: var(--gold); color: var(--base); padding: 0.4rem 0.8rem;
+      font-family: var(--mono); z-index: 10;
     }
+    .skip:focus { top: 1rem; }
+
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+    }
+
+    /* ── Shell: the page is laid out like ttree itself, a container tree on
+       the left and the tiles to the right. ── */
+    .shell {
+      display: grid;
+      grid-template-columns: var(--side) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .tree {
+      position: sticky; top: 0; align-self: start;
+      height: 100vh;
+      border-right: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 1rem;
+      line-height: 1.55;
+      padding: 1.1rem 0 1rem;
+      display: flex; flex-direction: column;
+    }
+    .tree .ws { color: var(--gold); font-weight: 700; padding: 0 1rem; }
+    .tree ul { list-style: none; margin: 0; padding: 0; }
+    .tree .grp { color: var(--gold); padding: 0 1rem; }
+    .tree li a {
+      display: block;
+      padding: 0 1rem 0 2.35rem;
+      color: var(--text);
+      text-decoration: none;
+      position: relative;
+    }
+    .tree li a::before { content: "•"; position: absolute; left: 1.45rem; color: var(--subtle); }
+    .tree li a:hover { background: var(--overlay); }
+    .tree li a[aria-current="true"] { background: var(--hl); color: var(--gold); font-weight: 700; }
+    .tree li a[aria-current="true"]::before { color: var(--gold); }
+    .tree .tri { display: inline-block; width: 1ch; margin-right: 1ch; }
+    .tree .foot {
+      margin-top: auto; padding: 0 1rem;
+      color: var(--subtle); font-size: 0.9rem; line-height: 1.5;
+    }
+    .tree .foot a { color: var(--subtle); }
+    .tree .foot a:hover { color: var(--text); }
+
+    main { min-width: 0; padding: 0 clamp(1rem, 4vw, 4rem) 3rem; }
+    .col { max-width: 62rem; }
 
     /* ── Hero ── */
-    .hero { padding: 4rem 0 3rem; }
-
+    .hero { padding: clamp(2.5rem, 7vh, 5rem) 0 2.5rem; }
     .hero h1 {
-      font-size: 3rem;
+      font-family: var(--mono);
       font-weight: 700;
-      color: var(--green);
+      font-size: clamp(2.3rem, 5.2vw, 4.4rem);
+      line-height: 1.02;
       letter-spacing: -0.02em;
+      margin: 0 0 1.4rem;
+      max-width: 21ch;
+      text-wrap: balance;
     }
-
-    .hero .tagline {
-      font-size: 1.15rem;
-      color: var(--muted);
-      margin: 0.75rem 0 2rem;
-      max-width: 560px;
+    .hero h1 .cursor {
+      display: inline-block; width: 0.55em; height: 0.9em;
+      background: var(--iris); vertical-align: -0.08em; margin-left: 0.12em;
     }
-
-    .badge-row {
-      display: flex;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-      margin-bottom: 2.5rem;
+    @media (prefers-reduced-motion: no-preference) {
+      .hero h1 .cursor { animation: blink 1.1s steps(1) 6 forwards; }
+      @keyframes blink { 50% { opacity: 0; } }
     }
+    .lede { font-size: 1.3rem; line-height: 1.5; color: var(--text); max-width: 36rem; margin-bottom: 1.8rem; }
 
-    .badge {
+    .cmd {
+      display: flex; align-items: stretch;
+      max-width: 40rem;
+      border: 1px solid var(--line);
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 0.2rem 0.6rem;
-      font-size: 0.78rem;
-      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 1rem;
     }
-
-    .badge.green { color: var(--green); border-color: var(--green-dim); }
-    .badge.cyan  { color: var(--cyan);  border-color: #1f6feb; }
-
-    /* ── Install block ── */
-    .install-block {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 1rem 1.25rem;
-      display: flex;
-      align-items: center;
-      gap: 1rem;
-      max-width: 520px;
-    }
-
-    .install-block .prompt { color: var(--green); user-select: none; }
-
-    .install-block code {
+    .cmd pre {
+      flex: 1; min-width: 0;
+      padding: 0.75rem 1rem;
+      overflow-x: auto;
       color: var(--text);
-      font-size: 0.9rem;
-      flex: 1;
+      line-height: 1.5;
+    }
+    .cmd pre .p { color: var(--iris); user-select: none; }
+    .cmd pre .c { color: var(--subtle); }
+    .copy {
+      font: inherit; font-size: 0.95rem;
+      background: var(--overlay); color: var(--gold);
+      border: 0; border-left: 1px solid var(--line);
+      padding: 0 1rem; cursor: pointer; min-width: 5.5rem;
+    }
+    .copy:hover { background: var(--hl); }
+    .copy[data-done] { color: var(--foam); }
+
+    .hero .after { margin-top: 1.1rem; font-size: 1rem; color: var(--subtle); }
+    .hero .after a { margin-right: 1.4rem; }
+
+    /* The real screenshot, in a frame titled like a ttree pane. */
+    .shot { margin: 3rem 0 0; }
+    .frame {
+      position: relative;
+      border: 1px solid var(--line);
+      padding: 0.45rem;
+      background: var(--base);
+    }
+    .frame > .t {
+      position: absolute; top: 0; left: 1rem; transform: translateY(-55%);
+      background: var(--base); padding: 0 0.6ch;
+      font-family: var(--mono); font-size: 0.95rem; color: var(--subtle);
+    }
+    .shot img { display: block; width: 100%; height: auto; }
+    .shot figcaption { margin-top: 0.7rem; font-size: 0.95rem; color: var(--subtle); max-width: 48rem; }
+
+    /* ── Sections drawn as panes: the title sits in the top border, and the
+       stroke takes the active color while the section is in view, the way
+       ttree colors the frame that has focus. ── */
+    .pane {
+      position: relative;
+      border: 1px solid var(--line);
+      padding: 2.6rem clamp(1rem, 3vw, 2.6rem) 2.2rem;
+      margin-top: 4rem;
+      transition: border-color 0.25s;
+    }
+    .pane.on { border-color: var(--iris); }
+    .pane > h2 {
+      position: absolute; top: 0; left: clamp(0.6rem, 2vw, 1.6rem);
+      transform: translateY(-55%);
+      margin: 0; padding: 0 0.6ch;
+      background: var(--base);
+      font-family: var(--mono); font-weight: 700;
+      font-size: 1.35rem; line-height: 1;
+      color: var(--text);
+    }
+    .pane.on > h2 { color: var(--iris); }
+    .pane > h2 .n { color: var(--subtle); font-weight: 400; }
+    .pane h3 {
+      font-family: var(--mono); font-weight: 700; font-size: 1.1rem;
+      color: var(--gold); margin: 2rem 0 0.6rem;
+    }
+    .big {
+      font-size: clamp(1.3rem, 2.3vw, 1.6rem);
+      line-height: 1.4;
+      max-width: 34rem;
+      margin-bottom: 1.2em;
     }
 
-    .copy-btn {
-      background: none;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      border-radius: 4px;
-      padding: 0.2rem 0.5rem;
-      cursor: pointer;
-      font-family: inherit;
-      font-size: 0.75rem;
+    /* Code blocks */
+    .code {
+      background: var(--surface);
+      border-left: 2px solid var(--muted);
+      padding: 0.9rem 1.1rem;
+      font-size: 0.95rem;
+      line-height: 1.55;
+      overflow-x: auto;
+      max-width: 46rem;
+      margin: 0.2rem 0 1.3rem;
+      color: var(--text);
+    }
+    .code .c { color: var(--subtle); }
+    .code .k { color: var(--iris); }
+    .code .s { color: var(--gold); }
+    .code .f { color: var(--foam); }
+    .codewrap { position: relative; max-width: 46rem; }
+    .codewrap .copy {
+      position: absolute; top: 0; right: 0;
+      padding: 0.35rem 0.7rem; min-width: 0; border: 0;
+      font-size: 0.85rem;
+    }
+    .codewrap .code { padding-right: 5rem; }
+
+    /* ── why: the route from phone to laptop ── */
+    .route {
+      font-size: clamp(0.72rem, 2.6vw, 1rem);
+      line-height: 1.45;
+      color: var(--subtle);
+      overflow-x: auto;
+      margin: 1.8rem 0 1.6rem;
+    }
+    .route .d { color: var(--gold); font-weight: 700; }
+    .route .a { color: var(--iris); }
+    .route .w { color: var(--text); }
+    .route .f { color: var(--foam); }
+
+    .notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1.4rem 2.4rem; margin-top: 1.6rem; }
+    .notes p { margin: 0; font-size: 1.02rem; }
+    .notes b { display: block; font-family: var(--mono); color: var(--gold); font-weight: 700; margin-bottom: 0.2rem; }
+
+    /* ── try it: the playground ── */
+    .play-intro { margin-bottom: 1.4rem; }
+    .play {
+      font-family: var(--mono);
+      font-size: 0.95rem;
+      line-height: 1.35;
+      background: var(--base);
+      border: 1px solid var(--line);
+      display: grid;
+      grid-template-columns: 12.5rem minmax(0, 1fr);
+      grid-template-rows: 25rem auto;
+      user-select: none;
+      outline: none;
+    }
+    .play:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+    .play .side {
+      border-right: 1px solid var(--line);
+      padding: 0.35rem 0;
+      overflow: hidden;
       white-space: nowrap;
     }
-    .copy-btn:hover { color: var(--text); border-color: var(--muted); }
-
-    /* ── Demo area ── */
-    .demo-section { padding: 3rem 0; }
-
-    .demo-section h2 {
-      font-size: 1.1rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      margin-bottom: 1.25rem;
+    .play .side .h { color: var(--gold); font-weight: 700; padding: 0 0.6rem; }
+    .play .row { padding: 0 0.6rem; cursor: pointer; color: var(--gold); white-space: pre; }
+    .play .row.lf { color: var(--text); }
+    .play .row.f { background: var(--hl); color: var(--gold); font-weight: 700; }
+    .play .tiles { display: flex; padding: 0.7rem 0.35rem 0.35rem; min-width: 0; min-height: 0; overflow: hidden; }
+    .play .bar {
+      grid-column: 1 / -1;
+      display: flex; gap: 1.4ch; align-items: baseline;
+      white-space: nowrap; overflow: hidden;
+      border-top: 1px solid var(--line);
+      padding: 0.1rem 0;
+      color: var(--text);
     }
+    .play .mode { background: var(--iris); color: var(--base); font-weight: 700; padding: 0 1ch; cursor: pointer; }
+    .play .mode.i { background: var(--foam); }
+    .play .mode.ask { background: var(--love); }
+    .play .bar .msg { color: var(--text); }
+    .play .bar .hint { color: var(--subtle); }
+    .play .bar .hint b { color: var(--text); font-weight: 400; }
+    .play .bar .sess { margin-left: auto; color: var(--subtle); padding-right: 1ch; }
 
-    .demo-frame {
-      display: block;
+    /* containers and leaves */
+    .c-split { display: flex; flex: 1; min-width: 0; min-height: 0; gap: 0.35rem; }
+    .c-split.v { row-gap: 0.75rem; }
+    .c-split.v { flex-direction: column; }
+    .node { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; }
+    .leaf {
+      flex: 1; min-width: 0; min-height: 0;
+      border: 1px solid var(--muted);
+      position: relative;
+      padding: 0.55rem 0.5rem 0.3rem;
+      cursor: pointer;
+      display: flex; flex-direction: column;
+    }
+    .leaf > .lt {
+      position: absolute; top: 0; left: 0.6rem; transform: translateY(-50%);
+      white-space: nowrap;
+      background: var(--base); padding: 0 0.5ch; line-height: 1;
+      color: var(--subtle);
+    }
+    .leaf.f { border-color: var(--rose); }
+    .leaf.f > .lt { color: var(--rose); font-weight: 700; }
+    .leaf .body { flex: 1; min-height: 0; white-space: pre; overflow: hidden; color: var(--text); line-height: 1.4; }
+    .body .dim { color: var(--subtle); }
+    .body .g { color: #9ccf9f; }
+    .body .y { color: var(--gold); }
+    .body .p { color: var(--iris); }
+    .body .r { color: var(--love); }
+    .body .cu { background: var(--text); color: var(--base); }
+
+    .group {
+      flex: 1; min-width: 0; min-height: 0;
+      border: 1px solid var(--muted);
+      display: flex; flex-direction: column;
+    }
+    .group.in { border-color: var(--iris); }
+    .group > .strip {
+      display: flex; flex-wrap: nowrap; overflow: hidden;
+      border-bottom: 1px solid var(--muted);
+    }
+    .group.in > .strip, .group.in > .stack-row { border-color: var(--iris); }
+    .strip .tab { padding: 0 1ch; color: var(--subtle); cursor: pointer; white-space: nowrap; }
+    .strip .tab.on { color: var(--text); font-weight: 700; }
+    .group.in .strip .tab.on { color: var(--iris); }
+    .stack-row { border-bottom: 1px solid var(--muted); padding: 0 1ch; color: var(--subtle); cursor: pointer; white-space: nowrap; overflow: hidden; }
+    .stack-row.on { color: var(--text); font-weight: 700; }
+    .group.in .stack-row.on { color: var(--iris); }
+    .group .gbody { flex: 1; display: flex; min-height: 0; padding: 0.25rem; }
+    .group .gbody > .leaf, .group .gbody > .node > .leaf { border-color: transparent; }
+    .group .gbody > .leaf > .lt { display: none; }
+    .group .gbody > .leaf { padding-top: 0.1rem; }
+    .tri { display: inline-block; width: 1ch; }
+
+    .pad {
+      display: flex; flex-wrap: wrap; gap: 0.4rem;
+      margin-top: 0.9rem;
+      font-family: var(--mono);
+    }
+    .pad button {
+      font: inherit; font-size: 0.95rem;
+      background: var(--surface); color: var(--text);
+      border: 1px solid var(--line);
+      padding: 0.35rem 0.6rem; min-width: 2.75rem; min-height: 2.75rem;
+      cursor: pointer;
+    }
+    .pad button kbd { font-size: 1em; }
+    .pad button span { color: var(--subtle); margin-left: 0.6ch; }
+    .pad button:hover { border-color: var(--iris); }
+    .pad .sep { flex-basis: 100%; height: 0; }
+    .play-note { font-size: 0.98rem; color: var(--subtle); margin-top: 1rem; }
+
+    /* ── features: grouped the way the sidebar groups panes ── */
+    .fgroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 2.2rem 3rem; }
+    .fgroup > .gh { font-family: var(--mono); color: var(--gold); font-weight: 700; font-size: 1.1rem; margin: 0 0 0.6rem; }
+    .fgroup > .gh .tri { margin-right: 1ch; }
+    .fgroup ul { list-style: none; margin: 0; padding: 0 0 0 0.45ch; border-left: 1px solid var(--line); }
+    .fgroup li { position: relative; padding: 0 0 1.1rem 1.6rem; }
+    .fgroup li:last-child { padding-bottom: 0.2rem; }
+    .fgroup li::before {
+      content: ""; position: absolute; left: 0; top: 0.8em; width: 1.05rem;
+      border-top: 1px solid var(--line);
+    }
+    .fgroup li b { font-family: var(--mono); font-weight: 700; color: var(--text); display: block; font-size: 1.02rem; }
+    .fgroup li p { margin: 0.15rem 0 0; font-size: 1.02rem; color: var(--text); }
+
+    /* ── how it works ── */
+    .how { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 3rem; align-items: start; }
+    .flow {
+      font-size: clamp(0.74rem, 2.5vw, 0.98rem);
+      line-height: 1.5;
+      color: var(--subtle);
       overflow-x: auto;
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 1rem;
-      font-size: 0.8rem;
-      line-height: 1.35;
-      white-space: pre;
+      padding: 1.1rem 1.2rem;
     }
-    .demo-frame .dim    { color: var(--muted); }
-    .demo-frame .accent { color: var(--green); }
-    .demo-frame .mode   { background: var(--green); color: var(--bg); }
-    .demo-frame .marker { color: var(--cyan); }
+    .flow .w { color: var(--text); }
+    .flow .g { color: var(--gold); }
+    .flow .i { color: var(--iris); font-weight: 700; }
+    .flow .f { color: var(--foam); }
+    .how p { font-size: 1.04rem; }
 
-    /* ── Features ── */
-    .features-section { padding: 3rem 0; border-top: 1px solid var(--border); }
+    /* ── keys ── */
+    .keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr)); gap: 0.5rem 3rem; align-items: start; }
+    .keys h3:first-child { margin-top: 0.4rem; }
+    .kt { width: 100%; border-collapse: collapse; font-size: 1rem; }
+    .kt th { text-align: left; font-weight: 400; vertical-align: top; padding: 0.32rem 1.2rem 0.32rem 0; white-space: nowrap; width: 1%; }
+    .kt td { padding: 0.32rem 0; vertical-align: top; line-height: 1.45; }
+    .kt tr + tr th, .kt tr + tr td { border-top: 1px solid var(--overlay); }
+    .kt kbd + kbd { margin-left: 0.6ch; }
 
-    .features-section h2 {
-      font-size: 1.1rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      margin-bottom: 1.5rem;
-    }
+    /* ── install ── */
+    .targets { border-collapse: collapse; font-size: 1rem; margin: 0.4rem 0 1.4rem; width: 100%; max-width: 46rem; }
+    .targets th, .targets td { text-align: left; padding: 0.45rem 1.2rem 0.45rem 0; border-top: 1px solid var(--overlay); vertical-align: top; }
+    .targets th { font-weight: 600; }
+    .targets td code { white-space: nowrap; }
+    .targets thead th { border-top: 0; color: var(--subtle); font-weight: 400; font-size: 0.95rem; }
+    .caveat { border-left: 2px solid var(--love); padding: 0.2rem 0 0.2rem 1rem; max-width: 42rem; }
+    .caveat strong { color: var(--love); font-weight: 600; }
 
-    .features {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-      gap: 1rem;
-    }
-
-    .feature {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 1rem 1.25rem;
-    }
-
-    .feature .icon { font-size: 1.2rem; margin-bottom: 0.5rem; }
-    .feature h3 { font-size: 0.9rem; color: var(--text); margin-bottom: 0.3rem; }
-    .feature p  { font-size: 0.82rem; color: var(--muted); line-height: 1.5; }
-
-    /* ── Keybindings ── */
-    .keys-section { padding: 3rem 0; border-top: 1px solid var(--border); }
-
-    .keys-section h2 {
-      font-size: 1.1rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      margin-bottom: 1.25rem;
-    }
-
-    .key-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.88rem;
-    }
-
-    .key-table td {
-      padding: 0.45rem 0.75rem;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-
-    .key-table tr:last-child td { border-bottom: none; }
-
-    .key-table .key {
-      color: var(--yellow);
-      white-space: nowrap;
-      width: 1%;
-    }
-
-    kbd {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 3px;
-      padding: 0.1rem 0.4rem;
-      font-family: inherit;
-      font-size: 0.82rem;
-    }
-
-    /* ── Stack ── */
-    .stack-section { padding: 3rem 0; border-top: 1px solid var(--border); }
-
-    .stack-section h2 {
-      font-size: 1.1rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      margin-bottom: 1.25rem;
-    }
-
-    .stack-list {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 0.4rem;
-    }
-
-    .stack-list li { font-size: 0.88rem; color: var(--muted); }
-    .stack-list li span { color: var(--text); }
-
-    /* ── Footer ── */
     footer {
-      border-top: 1px solid var(--border);
-      padding: 2rem 0;
-      font-size: 0.82rem;
-      color: var(--muted);
+      margin-top: 5rem;
+      border-top: 1px solid var(--line);
+      padding: 2rem 0 1rem;
+      color: var(--subtle);
+      font-size: 1rem;
     }
+    footer .links { display: flex; flex-wrap: wrap; gap: 0.6rem 2rem; font-family: var(--mono); margin-bottom: 1.2rem; }
+    footer .links a { color: var(--text); }
+    footer .links a:hover { color: var(--foam); }
+    footer p { font-size: 0.98rem; }
 
-    footer a { color: var(--muted); }
-    footer a:hover { color: var(--text); }
+    /* ── Narrow screens: the sidebar becomes a tab strip, as a tabbed group
+       does in ttree, and the playground hides its sidebar (t does that in
+       ttree too). ── */
+    @media (max-width: 860px) {
+      .shell { display: block; }
+      .tree {
+        position: sticky; top: 0; z-index: 5;
+        height: auto; padding: 0;
+        border-right: 0; border-bottom: 1px solid var(--iris);
+        background: var(--base);
+        flex-direction: row; align-items: center;
+      }
+      .tree .ws, .tree .grp, .tree .foot { display: none; }
+      .tree ul { display: flex; overflow-x: auto; scrollbar-width: none; }
+      .tree ul::-webkit-scrollbar { display: none; }
+      .tree li a { padding: 0.55rem 0.9rem; white-space: nowrap; color: var(--subtle); }
+      .tree li a::before { display: none; }
+      .tree li a[aria-current="true"] { background: none; color: var(--iris); }
+      .tree li a[aria-current="true"]::after {
+        content: ""; position: absolute; left: 0.9rem; right: 0.9rem; bottom: -1px;
+        border-bottom: 3px solid var(--iris);
+      }
+      .how { grid-template-columns: minmax(0, 1fr); }
+      html { scroll-padding-top: 3.5rem; }
+    }
+    @media (max-width: 640px) {
+      body { font-size: 1.0625rem; }
+      .lede { font-size: 1.15rem; }
+      .play { grid-template-columns: minmax(0, 1fr); grid-template-rows: 21rem auto; font-size: 0.8rem; }
+      .play .side { display: none; }
+      .play .bar .hint { display: none; }
+      .pane { margin-top: 3.2rem; }
+      .shot { margin-top: 2.2rem; }
+      .cmd { font-size: 0.85rem; }
+      .kt th { white-space: normal; }
+      .keys { grid-template-columns: minmax(0, 1fr); }
+      .fgroups { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
   </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 
-<header>
-  <div class="container">
-    <a href="https://gitlab.com/tek.cat/ttree" style="color:var(--green); font-weight:700;">ttree</a>
-    &nbsp;·&nbsp;
-    <a href="https://gitlab.com/tek.cat/ttree">GitLab</a>
-  </div>
-</header>
-
-<div class="container">
-
-  <!-- Hero -->
-  <section class="hero">
-    <h1>ttree</h1>
-    <p class="tagline">
-      A terminal UI that tiles live tmux windows the way i3 tiles
-      application windows — nested splits, tabs and stacks, on one screen.
-    </p>
-
-    <div class="badge-row">
-      <span class="badge green">Rust</span>
-      <span class="badge cyan">Ratatui</span>
-      <span class="badge">tmux</span>
-      <span class="badge">control mode</span>
-    </div>
-
-    <div class="install-block">
-      <span class="prompt">$</span>
-      <code id="install-cmd">cargo install --git https://gitlab.com/tek.cat/ttree</code>
-      <button class="copy-btn" onclick="copyInstall()">copy</button>
-    </div>
-  </section>
-
-  <!-- Demo -->
-  <section class="demo-section">
-    <pre class="demo-frame" id="demo-area" aria-label="a ttree frame: an editor beside a stack of two panes, the stack in one square box whose right side climbs to the open row and points at it"><span class="dim">┌</span> nvim <span class="dim">────────────────────────────────┐</span><span class="accent">┌─</span><span class="marker">▾</span> claude <span class="accent">◂───────────────────────────┐</span>
-<span class="dim">│</span>  1 fn main() {                       <span class="dim">│</span><span class="accent">├─</span><span class="marker">▸</span> cargo                              <span class="accent">│</span>
-<span class="dim">│</span>  2     ttree::run()                  <span class="dim">│</span><span class="accent">│</span>&gt; what changed here?                  <span class="accent">│</span>
-<span class="dim">│</span>  3 }                                 <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>Reading engine.rs                     <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">│</span>                                      <span class="dim">│</span><span class="accent">│</span>                                      <span class="accent">│</span>
-<span class="dim">└──────────────────────────────────────┘</span><span class="accent">└──────────────────────────────────────┘</span>
-<span class="mode"> NORMAL </span> hjkl focus  HJKL move  Enter interact  %/&quot; split  w/s tab/st ttree-tile</pre>
-  </section>
-
-  <!-- Features -->
-  <section class="features-section">
-    <h2>Features</h2>
-    <div class="features">
-      <div class="feature">
-        <div class="icon">🪟</div>
-        <h3>Tiling, not switching</h3>
-        <p>Arbitrarily nested splits, tab groups and stacks, all on one screen. Splits come out even, and panes you have resized keep their proportions when another arrives.</p>
-      </div>
-      <div class="feature">
-        <div class="icon">🖼</div>
-        <h3>Real tmux windows</h3>
-        <p>Every pane is a tmux window, so it outlives ttree and any plain tmux client can still attach to it. One control-mode connection streams them all at once.</p>
-      </div>
-      <div class="feature">
-        <div class="icon">🖱</div>
-        <h3>Mouse and keyboard</h3>
-        <p>Click to focus, click a tab, drag a border to resize, drag a pane by its frame to re-parent it. In normal mode plain keys arrange panes; <code>Enter</code> goes into one and your tmux prefix comes back out.</p>
-      </div>
-      <div class="feature">
-        <div class="icon">💾</div>
-        <h3>Reattach, or restore</h3>
-        <p>The layout is saved as you work, so quitting and starting again reattaches to whatever is still running. Named snapshots go further and bring back each pane's directory and program.</p>
-      </div>
-      <div class="feature">
-        <div class="icon">📥</div>
-        <h3>Import what is running</h3>
-        <p>It runs on your normal tmux server, so an agent or a build already running elsewhere can be pulled in with its process and scrollback intact, and sent back out again.</p>
-      </div>
-      <div class="feature">
-        <div class="icon">🗂</div>
-        <h3>Workspaces</h3>
-        <p>Every session it tiles is a workspace; <code>1</code>-<code>9</code> switch between them, and <code>m</code> sends a pane to another one, still running.</p>
-      </div>
-    </div>
-  </section>
-
-  <!-- Keybindings -->
-  <section class="keys-section">
-    <h2>Keybindings</h2>
-    <table class="key-table">
-      <tbody>
-        <tr><td class="key"><kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd></td><td>Focus the pane that way</td></tr>
-        <tr><td class="key"><kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></td><td>Move the focused pane that way</td></tr>
-        <tr><td class="key"><kbd>%</kbd> / <kbd>&quot;</kbd></td><td>Split beside / below</td></tr>
-        <tr><td class="key"><kbd>w</kbd> / <kbd>s</kbd></td><td>Make a container tabbed / stacked</td></tr>
-        <tr><td class="key"><kbd>e</kbd></td><td>Flip a split's direction</td></tr>
-        <tr><td class="key"><kbd>r</kbd></td><td>Resize mode: <kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> move the border</td></tr>
-        <tr><td class="key"><kbd>a</kbd> / <kbd>d</kbd></td><td>Select the container around the pane, and back down</td></tr>
-        <tr><td class="key"><kbd>Enter</kbd></td><td>Go into the focused pane; <kbd>Ctrl+B</kbd> <kbd>d</kbd> comes back out</td></tr>
-        <tr><td class="key"><kbd>,</kbd></td><td>Name the pane's tmux window, or the selected container</td></tr>
-        <tr><td class="key"><kbd>:</kbd></td><td>Run one tmux command on this server</td></tr>
-        <tr><td class="key"><kbd>Tab</kbd> / <kbd>W</kbd></td><td>Sidebar: the server's sessions, or the workspaces</td></tr>
-        <tr><td class="key"><kbd>S</kbd> / <kbd>R</kbd></td><td>Save a named snapshot / restore one</td></tr>
-        <tr><td class="key"><kbd>x</kbd></td><td>Close the pane or container (asks first)</td></tr>
-        <tr><td class="key"><kbd>?</kbd></td><td>Help overlay</td></tr>
-        <tr><td class="key"><kbd>q</kbd></td><td>Quit, leaving every pane running in tmux</td></tr>
-      </tbody>
-    </table>
-  </section>
-
-  <!-- Stack -->
-  <section class="stack-section">
-    <h2>Stack</h2>
-    <ul class="stack-list">
-      <li><span>Rust 2021</span> — language</li>
-      <li><a href="https://ratatui.rs">ratatui</a> — TUI framework</li>
-      <li><a href="https://tokio.rs">tokio</a> — async runtime</li>
-      <li><a href="https://docs.rs/crossterm">crossterm</a> — terminal event handling</li>
-      <li><a href="https://docs.rs/vt100">vt100</a> + <a href="https://docs.rs/tui-term">tui-term</a> — a parsed screen per pane, and drawing it</li>
-      <li><a href="https://docs.rs/slotmap">slotmap</a> + <a href="https://docs.rs/tachyonfx">tachyonfx</a> — the container tree, and its transitions</li>
-      <li><a href="https://docs.rs/portable-pty">portable-pty</a> — a terminal of its own for the end-to-end tests</li>
+<div class="shell">
+  <nav class="tree" aria-label="Sections">
+    <div class="ws" aria-hidden="true">Workspace</div>
+    <div class="grp" aria-hidden="true"><span class="tri">▾</span>ttree (8)</div>
+    <ul>
+      <li><a href="#top">ttree</a></li>
+      <li><a href="#why">why</a></li>
+      <li><a href="#try">try the keys</a></li>
+      <li><a href="#features">features</a></li>
+      <li><a href="#how">how it works</a></li>
+      <li><a href="#keys">keys</a></li>
+      <li><a href="#snapshots">snapshots</a></li>
+      <li><a href="#install">install</a></li>
     </ul>
-  </section>
+    <div class="foot">
+      <p style="margin:0 0 .3rem">v0.3.1, MIT</p>
+      <a href="https://gitlab.com/tek.cat/ttree">GitLab</a> &nbsp; <a href="https://github.com/tek-cat/ttree">GitHub</a>
+    </div>
+  </nav>
 
+  <main id="main">
+    <div class="col">
+
+      <header class="hero" id="top" data-sec>
+        <h1>ttree tiles live tmux windows the way i3 tiles windows<span class="cursor" aria-hidden="true"></span></h1>
+        <p class="lede">Nested splits, tabs and stacks over one tmux session, drawn through one control-mode connection. Every pane is a real tmux window, so it keeps running after ttree exits.</p>
+
+        <div class="cmd">
+          <pre><span class="p">$ </span><span id="install-cmd">cargo install --git https://gitlab.com/tek.cat/ttree</span></pre>
+          <button class="copy" type="button" data-copy="install-cmd" aria-label="Copy the install command">copy</button>
+        </div>
+        <p class="after">
+          <a href="#install">Prebuilt binaries and Termux</a>
+          <a href="https://gitlab.com/tek.cat/ttree">Source on GitLab</a>
+        </p>
+
+        <figure class="shot">
+          <div class="frame">
+            <span class="t" aria-hidden="true">ttree-tile</span>
+            <picture>
+              <source type="image/webp" srcset="screenshot-1200.webp 1200w, screenshot-2000.webp 2000w" sizes="(max-width: 860px) 100vw, min(62rem, calc(100vw - 15.5rem))">
+              <img src="screenshot.png" width="2910" height="1614" fetchpriority="high"
+                   alt="ttree tiling four live tmux windows: an editor on the left, a tabbed group of an agent log and a test run on the right above a git log, the container tree in the sidebar and the normal-mode key hints along the bottom">
+            </picture>
+          </div>
+          <figcaption>An editor beside a tabbed pair (an agent and its tests) above a git log. Four tmux windows, one screen. The sidebar is the container tree.</figcaption>
+        </figure>
+      </header>
+
+      <section class="pane" id="why" data-sec aria-labelledby="why-h">
+        <h2 id="why-h">why</h2>
+        <p class="big">Built for one job: keeping an eye on many AI agent sessions running on a laptop, from a phone.</p>
+        <p>The phone reaches the laptop over Termux and a WireGuard VPN. With plain tmux, checking on each agent means switching to its window, reading, switching to the next. That is slow, and on a small screen it is easy to get wrong. ttree puts them all on one screen, so a glance replaces a context switch.</p>
+
+<pre class="route" aria-label="Diagram: a phone running Termux connects over WireGuard with ssh or mosh to a laptop, where ttree tiles the agent windows of one tmux session.">
+<span class="d">phone</span>  Termux
+  │
+  │  <span class="f">ssh</span> or <span class="f">mosh</span>, over WireGuard
+  ▼
+<span class="d">laptop</span>  ttree
+  └─ tmux session <span class="w">ttree-tile</span>
+     ├─ <span class="a">agent</span>    <span class="w">writing a fix</span>
+     ├─ <span class="a">agent</span>    <span class="w">waiting for review</span>
+     ├─ <span class="a">tests</span>    <span class="w">12 passed</span>
+     └─ <span class="a">git</span>      <span class="w">log</span>
+</pre>
+
+        <div class="notes">
+          <p><b>A flick is one step</b>A touch scroll sends wheel notches faster than they can be drawn. ttree takes a burst as one step through the pane's tmux history.</p>
+          <p><b>Copy works over SSH</b>Drag to select text in a pane and it is copied as OSC 52, which reaches your clipboard through SSH and tmux.</p>
+          <p><b>Two screens, one layout</b>Start ttree again in another terminal and it follows the first, drawing the same tree at its own size instead of fighting over window sizes.</p>
+        </div>
+      </section>
+
+      <section class="pane" id="try" data-sec aria-labelledby="try-h">
+        <h2 id="try-h">try the keys</h2>
+        <p class="play-intro">A sketch of normal mode in your browser. Click it (or tab to it) and use the keys, or tap the buttons below. Nothing here talks to tmux; in ttree each of these panes would be a live tmux window.</p>
+
+        <div class="play" id="play" tabindex="0" role="application" aria-roledescription="tiling demo" aria-label="Tiling demo. h j k l move focus, capital H J K L move the pane, percent splits beside, double quote splits below, w tabs, s stacks, e flips the split, x closes, Enter goes into the pane.">
+          <div class="side" aria-hidden="true"></div>
+          <div class="tiles" aria-hidden="true"></div>
+          <div class="bar" aria-hidden="true"></div>
+        </div>
+        <div class="sr-only" aria-live="polite" id="play-live"></div>
+
+        <div class="pad" id="pad" aria-label="Demo keys">
+          <button type="button" data-k="h" aria-label="h: focus left"><kbd>h</kbd></button>
+          <button type="button" data-k="j" aria-label="j: focus down"><kbd>j</kbd></button>
+          <button type="button" data-k="k" aria-label="k: focus up"><kbd>k</kbd></button>
+          <button type="button" data-k="l" aria-label="l: focus right"><kbd>l</kbd></button>
+          <button type="button" data-k="H" aria-label="H: move left"><kbd>H</kbd></button>
+          <button type="button" data-k="J" aria-label="J: move down"><kbd>J</kbd></button>
+          <button type="button" data-k="K" aria-label="K: move up"><kbd>K</kbd></button>
+          <button type="button" data-k="L" aria-label="L: move right"><kbd>L</kbd></button>
+          <span class="sep"></span>
+          <button type="button" data-k="%" aria-label="percent: split beside"><kbd>%</kbd><span>beside</span></button>
+          <button type="button" data-k='"' aria-label="double quote: split below"><kbd>"</kbd><span>below</span></button>
+          <button type="button" data-k="w" aria-label="w: tabbed"><kbd>w</kbd><span>tabs</span></button>
+          <button type="button" data-k="s" aria-label="s: stacked"><kbd>s</kbd><span>stack</span></button>
+          <button type="button" data-k="e" aria-label="e: flip split"><kbd>e</kbd><span>flip</span></button>
+          <button type="button" data-k="x" aria-label="x: close pane"><kbd>x</kbd><span>close</span></button>
+          <button type="button" data-k="y" data-ask hidden aria-label="y: yes, close it"><kbd>y</kbd><span>yes</span></button>
+          <button type="button" data-k="n" data-ask hidden aria-label="n: no, keep it"><kbd>n</kbd><span>no</span></button>
+          <button type="button" data-k="Enter" aria-label="Enter: go into the pane"><kbd>Enter</kbd></button>
+          <button type="button" data-k="prefix-d" aria-label="Control b then d: back to normal mode"><kbd>C-b d</kbd></button>
+          <button type="button" data-k="reset" aria-label="Reset the demo"><span style="margin:0">reset</span></button>
+        </div>
+        <p class="play-note">The demo knows a handful of keys. ttree has many more (resize mode, container selection with <kbd>a</kbd>/<kbd>d</kbd>, workspaces, snapshots); they are all listed under <a href="#keys">keys</a>.</p>
+      </section>
+
+      <section class="pane" id="features" data-sec aria-labelledby="features-h">
+        <h2 id="features-h">features</h2>
+        <div class="fgroups">
+          <div class="fgroup">
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>tiling (4)</p>
+            <ul>
+              <li><b>Splits, tabs, stacks, nested</b><p>Any container can hold any other. <kbd>w</kbd> makes one tabbed, <kbd>s</kbd> stacked, <kbd>e</kbd> flips a split. Repeated splits come out even, and panes you resized keep their proportions.</p></li>
+              <li><b>Containers you can grab</b><p><kbd>a</kbd> selects the container around the pane, then the one around that. Move it, retype it, resize it or close it as a unit. <kbd>,</kbd> names it: <code>splitv (2)</code> becomes <code>agents (2)</code>.</p></li>
+              <li><b>Mouse when you want it</b><p>Click to focus, click a tab, drag a border to resize, drag a pane by its frame to re-parent it, with a preview of where it lands.</p></li>
+              <li><b>Workspaces</b><p>Every session ttree tiles is a workspace. <kbd>1</kbd> to <kbd>9</kbd> switch, and <kbd>m</kbd> sends a pane to another one, still running.</p></li>
+            </ul>
+          </div>
+          <div class="fgroup">
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>tmux stays tmux (4)</p>
+            <ul>
+              <li><b>Panes are real tmux windows</b><p>They survive ttree exiting, and any plain tmux client can attach to one. <kbd>q</kbd> quits and leaves everything running.</p></li>
+              <li><b>Import what is already running</b><p>ttree runs on your normal tmux server. <kbd>Tab</kbd> lists every session and window on it; <kbd>Enter</kbd> pulls one in with its process intact. Or start with <code>--import @4</code>.</p></li>
+              <li><b>Convert a session in place</b><p><code>ttree --session work --unpack</code> adopts every window and turns tmux pane splits into tiles, proportions included, without touching a process.</p></li>
+              <li><b>Your prefix, your commands</b><p><kbd>Enter</kbd> goes into a pane and every key reaches the program. Your tmux prefix still works: <kbd>prefix d</kbd> comes back out. <kbd>:</kbd> runs a tmux command and asks before one that would kill something.</p></li>
+            </ul>
+          </div>
+          <div class="fgroup">
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>keeping work (3)</p>
+            <ul>
+              <li><b>The layout saves itself</b><p>Quit and start again and ttree reattaches to every window still running, and picks up anything someone else added to the session.</p></li>
+              <li><b>Snapshots for after a reboot</b><p><kbd>S</kbd> saves the arrangement plus each pane's directory and program. <kbd>R</kbd> restores it, and <a href="#snapshots">rules you write</a> decide what each pane runs again.</p></li>
+              <li><b>History under the wheel</b><p>The wheel scrolls a pane's tmux history when the program did not ask for the mouse, with <code>[history -N]</code> in the title. Output keeps arriving underneath.</p></li>
+            </ul>
+          </div>
+          <div class="fgroup">
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>the sidebar (3)</p>
+            <ul>
+              <li><b>The container tree</b><p>The left side shows the workspace as a tree of containers and panes. <kbd>t</kbd> hides it; <kbd>&lt;</kbd> and <kbd>&gt;</kbd> or a drag change its width.</p></li>
+              <li><b>Sessions, managed from here</b><p>In the sessions view, <kbd>n</kbd> creates a session, <kbd>r</kbd> renames, <kbd>x</kbd> kills after naming what will die, and <kbd>A</kbd> attaches it in this terminal.</p></li>
+              <li><b>Filter as you type</b><p><kbd>/</kbd> filters whichever view is showing. <kbd>Enter</kbd> acts on the match, <kbd>Esc</kbd> clears it.</p></li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="pane" id="how" data-sec aria-labelledby="how-h">
+        <h2 id="how-h">how it works</h2>
+        <p class="big">tmux does the terminal work. ttree is a compositor over it.</p>
+        <div class="how">
+<pre class="flow" aria-label="Diagram: the windows of the ttree-tile session stream their output through one control-mode client into a vt100 screen per pane; the container tree places them and sends resize-window only when a pane's size changed."><span class="w">your tmux server</span>
+└─ session <span class="g">ttree-tile</span>
+   ├─ <span class="g">@1</span> editor   real windows,
+   ├─ <span class="g">@2</span> agent    still there after
+   └─ <span class="g">@3</span> git      ttree exits
+          │
+          │ <span class="f">%output</span>, every pane at once
+          ▼
+<span class="i">one control-mode client</span>
+          │
+          ▼
+<span class="w">a vt100 screen per pane</span>
+          │
+          ▼
+<span class="i">the container tree</span>
+   splits, tabs, stacks, weights
+          │
+          └─▶ <span class="f">resize-window</span>, only for
+              a pane whose size changed</pre>
+          <div>
+            <p><strong>One connection.</strong> A single tmux control-mode client streams <code>%output</code> for every pane in the session at once. That is what makes it possible to draw many tmux windows on one screen.</p>
+            <p><strong>One authority.</strong> The first ttree for a session holds the only control connection, so only one process ever resizes a window or sends keys. A second ttree connects to it over a Unix socket and draws the same tree at its own size.</p>
+            <p><strong>Weights, not rectangles.</strong> The container tree stores weights. Rectangles are worked out from them on every pass, and tmux is only asked to resize a window whose rectangle actually changed.</p>
+            <p><strong>One session, put back on exit.</strong> ttree sets two options on the session it tiles, <code>window-size manual</code> and <code>detach-on-destroy on</code>, and restores both when it exits (from the panic hook too). Your other sessions are not touched. <code>-L</code> and <code>-S</code> point it at another server.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="pane" id="keys" data-sec aria-labelledby="keys-h">
+        <h2 id="keys-h">keys</h2>
+        <p>ttree starts in normal mode, where plain keys arrange panes and nothing is typed into a pane. <kbd>?</kbd> inside ttree shows this list.</p>
+        <div class="keys">
+          <div>
+            <h3>Normal mode</h3>
+            <table class="kt">
+              <tbody>
+                <tr><th scope="row"><kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd></th><td>Focus left, down, up, right</td></tr>
+                <tr><th scope="row"><kbd>H</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd></th><td>Move the pane or selected container; at a group's end, out of the group</td></tr>
+                <tr><th scope="row"><kbd>a</kbd> <kbd>d</kbd></th><td>Select the parent container, then back down towards the pane</td></tr>
+                <tr><th scope="row"><kbd>Enter</kbd></th><td>Interact mode: your keys go to the focused pane</td></tr>
+                <tr><th scope="row"><kbd>PgUp</kbd> <kbd>PgDn</kbd></th><td>Sent straight to the focused pane</td></tr>
+                <tr><th scope="row"><kbd>%</kbd> <kbd>"</kbd></th><td>New pane beside or below the selection (also <kbd>b</kbd> <kbd>v</kbd>)</td></tr>
+                <tr><th scope="row"><kbd>w</kbd> <kbd>s</kbd> <kbd>e</kbd></th><td>Tabbed, stacked, toggle split orientation</td></tr>
+                <tr><th scope="row"><kbd>r</kbd></th><td>Resize mode: <kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> move the selection's border, <kbd>Esc</kbd> leaves</td></tr>
+                <tr><th scope="row"><kbd>x</kbd></th><td>Close the pane, or every pane in the selection (asks first)</td></tr>
+                <tr><th scope="row"><kbd>u</kbd></th><td>Unpack a window's tmux panes into tiles, keeping the layout</td></tr>
+                <tr><th scope="row"><kbd>i</kbd></th><td>Import a window from elsewhere on this tmux server</td></tr>
+                <tr><th scope="row"><kbd>S</kbd> <kbd>R</kbd></th><td>Save a named snapshot, or list snapshots to restore one</td></tr>
+                <tr><th scope="row"><kbd>W</kbd></th><td>Workspaces: list them, switch, or make one</td></tr>
+                <tr><th scope="row"><kbd>1</kbd> to <kbd>9</kbd></th><td>Switch to that workspace, in the order <kbd>W</kbd> lists them</td></tr>
+                <tr><th scope="row"><kbd>m</kbd></th><td>Send the pane, or every pane in the selection, to another workspace</td></tr>
+                <tr><th scope="row"><kbd>,</kbd></th><td>Name the pane (its tmux window) or the selected container; empty clears it</td></tr>
+                <tr><th scope="row"><kbd>:</kbd></th><td>Run one tmux command on this server</td></tr>
+                <tr><th scope="row"><kbd>t</kbd> <kbd>Tab</kbd></th><td>Show or hide the sidebar, or swap its view</td></tr>
+                <tr><th scope="row"><kbd>/</kbd></th><td>Filter the sidebar as you type</td></tr>
+                <tr><th scope="row"><kbd>&lt;</kbd> <kbd>&gt;</kbd></th><td>Narrow or widen the sidebar</td></tr>
+                <tr><th scope="row"><kbd>q</kbd> <kbd>C-c</kbd></th><td>Quit; panes keep running in tmux</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div>
+            <h3>Interact mode</h3>
+            <table class="kt">
+              <tbody>
+                <tr><th scope="row"><kbd>prefix d</kbd></th><td>Back to normal mode (the prefix is your tmux prefix)</td></tr>
+                <tr><th scope="row"><kbd>prefix</kbd> key</th><td>Any normal-mode command</td></tr>
+                <tr><th scope="row"><kbd>prefix prefix</kbd></th><td>Send one prefix through, for a nested tmux</td></tr>
+              </tbody>
+            </table>
+            <h3>Sidebar: sessions view (<kbd>Tab</kbd>)</h3>
+            <table class="kt">
+              <tbody>
+                <tr><th scope="row"><kbd>j</kbd><kbd>k</kbd> <kbd>h</kbd><kbd>l</kbd></th><td>Move, collapse or expand</td></tr>
+                <tr><th scope="row"><kbd>Enter</kbd></th><td>Import the window, still running</td></tr>
+                <tr><th scope="row"><kbd>n</kbd> <kbd>r</kbd> <kbd>x</kbd></th><td>New session, rename, kill (asks)</td></tr>
+                <tr><th scope="row"><kbd>A</kbd></th><td>Attach the session in this terminal; detaching comes back</td></tr>
+              </tbody>
+            </table>
+            <h3>Sidebar: snapshots (<kbd>R</kbd>) and workspaces (<kbd>W</kbd>)</h3>
+            <table class="kt">
+              <tbody>
+                <tr><th scope="row"><kbd>j</kbd><kbd>k</kbd> <kbd>Enter</kbd></th><td>Move, then restore the snapshot (asks) or switch to the workspace</td></tr>
+                <tr><th scope="row"><kbd>x</kbd></th><td>Delete the snapshot (asks)</td></tr>
+                <tr><th scope="row"><kbd>n</kbd></th><td>Make a new workspace and switch to it</td></tr>
+                <tr><th scope="row"><kbd>Esc</kbd></th><td>Back</td></tr>
+              </tbody>
+            </table>
+            <h3>Mouse</h3>
+            <table class="kt">
+              <tbody>
+                <tr><th scope="row">click</th><td>Focus a pane, pick a tab or a sidebar row</td></tr>
+                <tr><th scope="row">drag a border</th><td>Resize; panes reflow when you let go</td></tr>
+                <tr><th scope="row">drag a frame</th><td>Re-parent: edges split, the middle joins as a tab</td></tr>
+                <tr><th scope="row">wheel</th><td>Over a pane, its tmux history; over the sidebar, its selection</td></tr>
+                <tr><th scope="row">drag inside</th><td>Select text, copied on release (unless the program wants the mouse)</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="pane" id="snapshots" data-sec aria-labelledby="snapshots-h">
+        <h2 id="snapshots-h">snapshots</h2>
+        <p class="big">The layout saves itself. Snapshots are for when tmux itself is gone.</p>
+        <p>After a reboot there are no windows to reattach to. <kbd>S</kbd> saves a named snapshot: the arrangement plus each pane's directory and foreground program. <kbd>R</kbd> lists snapshots, newest first, and restoring one puts running windows back in their places and starts the missing ones again in their old directories.</p>
+        <p>What a restored pane runs is up to rules in <code>~/.config/ttree/tile.toml</code>. Without a matching rule it gets a shell, so a saved <code>git push</code> or <code>rm</code> never runs again by itself.</p>
+        <div class="codewrap">
+<pre class="code" id="rules"><span class="c"># ~/.config/ttree/tile.toml</span>
+<span class="k">[[restore]]</span>
+program = <span class="s">"claude"</span>          <span class="c"># matched against the saved program's name</span>
+run = <span class="s">"claude --continue"</span>   <span class="c"># sh code; the pane drops to your shell after</span>
+
+<span class="k">[[restore]]</span>
+program = <span class="s">"nvim"</span>
+run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the saved arguments, shell-quoted</span></pre>
+          <button class="copy" type="button" data-copy="rules" aria-label="Copy the restore rules example">copy</button>
+        </div>
+        <p>Every pane ttree starts has <code>TTREE_TILE_PANE</code> set to a stable id, so a rule can hand it to a script that finds exactly which session to resume. The rules file is ignored if other users can write to it, and snapshots are readable by you only, since command lines can hold secrets.</p>
+      </section>
+
+      <section class="pane" id="install" data-sec aria-labelledby="install-h">
+        <h2 id="install-h">install</h2>
+        <p>You need tmux. To build from source you need Rust too; the binary lands in <code>~/.cargo/bin/ttree</code>.</p>
+        <div class="codewrap">
+<pre class="code" id="i-cargo"><span class="f">cargo</span> install --git https://gitlab.com/tek.cat/ttree</pre>
+          <button class="copy" type="button" data-copy="i-cargo" aria-label="Copy the cargo install command">copy</button>
+        </div>
+        <p>Or from a checkout:</p>
+<pre class="code"><span class="f">git</span> clone https://gitlab.com/tek.cat/ttree.git
+<span class="f">cd</span> ttree
+<span class="f">cargo</span> install --path .</pre>
+
+        <h3>Prebuilt binaries</h3>
+        <p>Every tagged release publishes stripped binaries, built by CI, on the <a href="https://gitlab.com/tek.cat/ttree/-/releases">releases page</a>.</p>
+        <table class="targets">
+          <thead><tr><th scope="col">Platform</th><th scope="col">Notes</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">x86_64 Linux, glibc</th><td>For most desktop distributions</td></tr>
+            <tr><th scope="row">x86_64 Linux, musl</th><td>Static, runs on any distribution</td></tr>
+            <tr><th scope="row">aarch64 Linux</th><td>ARM boards and servers</td></tr>
+            <tr><th scope="row">aarch64 Android</th><td>Termux on a phone</td></tr>
+          </tbody>
+        </table>
+
+        <h3>On a phone, in Termux</h3>
+        <p>Building the whole dependency tree on a phone tends to run out of memory or disk, so pull the prebuilt Android binary instead:</p>
+        <div class="codewrap">
+<pre class="code" id="i-termux"><span class="f">pkg</span> install tmux
+<span class="f">curl</span> -sSLo "$PREFIX/bin/ttree" \
+  "https://gitlab.com/tek.cat/ttree/-/releases/permalink/latest/downloads/ttree-aarch64-linux-android"
+<span class="f">chmod</span> +x "$PREFIX/bin/ttree"</pre>
+          <button class="copy" type="button" data-copy="i-termux" aria-label="Copy the Termux install commands">copy</button>
+        </div>
+        <p>To build it yourself, the tree cross-compiles for <code>aarch64-linux-android</code> as is, with <code>rustup</code> and Android NDK r28: <code>scripts/build-android.sh</code>. The <a href="https://gitlab.com/tek.cat/ttree/-/blob/main/docs/android-termux-build.md">Android build notes</a> cover the details.</p>
+        <p class="caveat"><strong>Low memory:</strong> ttree keeps a parsed screen for every pane it tiles. On a phone short of RAM, many busy panes can trip Android's low-memory killer (it can take <code>sshd</code> down with it). Keep the pane count modest, and prefer <code>mosh</code> to plain SSH so the session survives a reconnect.</p>
+
+        <h3>First run</h3>
+<pre class="code"><span class="f">ttree</span>                         <span class="c"># a workspace in the ttree-tile session</span>
+<span class="f">ttree</span> --session work          <span class="c"># a different workspace</span>
+<span class="f">ttree</span> --import @4             <span class="c"># pull an existing window in, still running</span>
+<span class="f">ttree</span> --session old --unpack  <span class="c"># turn a plain tmux session into tiles</span>
+<span class="f">ttree</span> --fresh                 <span class="c"># ignore the saved layout, start from one pane</span>
+<span class="f">ttree</span> --no-animations         <span class="c"># skip the transitions</span></pre>
+        <p>Run it inside or outside tmux. <code>ttree --help</code> lists every flag, and <kbd>?</kbd> inside lists every key.</p>
+      </section>
+
+      <footer>
+        <div class="links">
+          <a href="https://gitlab.com/tek.cat/ttree">gitlab.com/tek.cat/ttree</a>
+          <a href="https://github.com/tek-cat/ttree">GitHub mirror</a>
+          <a href="https://gitlab.com/tek.cat/ttree/-/releases">Releases</a>
+          <a href="https://gitlab.com/tek.cat/ttree/-/blob/main/LICENSE">MIT license</a>
+          <a href="https://tek.cat/">tek.cat</a>
+        </div>
+        <p>Written in Rust on <a href="https://ratatui.rs">ratatui</a> and <a href="https://tokio.rs">tokio</a>, with <a href="https://docs.rs/vt100">vt100</a> and <a href="https://docs.rs/tui-term">tui-term</a> for a parsed screen per pane, <a href="https://docs.rs/slotmap">slotmap</a> for the container tree and <a href="https://docs.rs/tachyonfx">tachyonfx</a> for its transitions.</p>
+        <p>About the name: up to 0.2, ttree was a session browser, a tree of every session, window and pane with a live preview beside it. Tiling started as a second mode and turned out to be the thing worth using, so 0.3 made it the whole program.</p>
+      </footer>
+
+    </div>
+  </main>
 </div>
 
-<footer>
-  <div class="container">
-    <a href="https://gitlab.com/tek.cat/ttree">gitlab.com/tek.cat/ttree</a>
-    &nbsp;·&nbsp;
-    <a href="https://tek.cat/">tek.cat</a>
-  </div>
-</footer>
-
 <script>
-  function copyInstall() {
-    const text = document.getElementById('install-cmd').textContent;
-    navigator.clipboard.writeText(text).then(() => {
-      const btn = document.querySelector('.copy-btn');
-      btn.textContent = 'copied!';
-      setTimeout(() => btn.textContent = 'copy', 1500);
+(() => {
+  "use strict";
+
+  /* ── Copy buttons ── */
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((ok, fail) => {
+      const t = document.createElement("textarea");
+      t.value = text; t.setAttribute("readonly", ""); t.style.position = "fixed"; t.style.opacity = "0";
+      document.body.appendChild(t); t.select();
+      try { document.execCommand("copy") ? ok() : fail(); } catch (e) { fail(e); }
+      t.remove();
     });
   }
-</script>
+  document.querySelectorAll("[data-copy]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const src = document.getElementById(btn.dataset.copy);
+      const text = src.textContent.replace(/^\$ /, "").trim();
+      copyText(text).then(() => {
+        btn.textContent = "copied"; btn.dataset.done = "";
+        setTimeout(() => { btn.textContent = "copy"; delete btn.dataset.done; }, 1600);
+      }, () => { btn.textContent = "select it"; });
+    });
+  });
 
+  /* ── Sidebar: mark the section in view, the way ttree marks the focused
+     pane, and light that section's frame. ── */
+  const links = new Map();
+  document.querySelectorAll(".tree a").forEach(a => links.set(a.getAttribute("href").slice(1), a));
+  const secs = [...document.querySelectorAll("[data-sec]")];
+  function mark() {
+    const line = window.innerHeight * 0.35;
+    let cur = secs[0];
+    for (const s of secs) if (s.getBoundingClientRect().top <= line) cur = s;
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = secs[secs.length - 1];
+    for (const s of secs) {
+      const on = s === cur;
+      s.classList.toggle("on", on && s.classList.contains("pane"));
+      const a = links.get(s.id);
+      if (a) { if (on) { a.setAttribute("aria-current", "true"); } else a.removeAttribute("aria-current"); }
+    }
+    const a = links.get(cur.id);
+    if (a && window.matchMedia("(max-width: 860px)").matches) {
+      const ul = a.closest("ul");
+      const r = a.getBoundingClientRect(), u = ul.getBoundingClientRect();
+      if (r.left < u.left || r.right > u.right) ul.scrollLeft += r.left - u.left - 16;
+    }
+  }
+  let ticking = false;
+  window.addEventListener("scroll", () => {
+    if (!ticking) { ticking = true; requestAnimationFrame(() => { mark(); ticking = false; }); }
+  }, { passive: true });
+  window.addEventListener("resize", mark);
+  mark();
+
+  /* ── The playground: a small container tree with i3's rules, drawn the
+     way ttree draws it. Only a sketch; nothing here runs. ── */
+  const play = document.getElementById("play");
+  const sideEl = play.querySelector(".side");
+  const tilesEl = play.querySelector(".tiles");
+  const barEl = play.querySelector(".bar");
+  const live = document.getElementById("play-live");
+
+  const BODIES = {
+    editor: () =>
+      '<span class="dim">41</span> <span class="dim">/// How a container arranges</span>\n' +
+      '<span class="dim">42</span> #[derive(Clone, Copy, Debug)]\n' +
+      '<span class="dim">43</span> <span class="p">pub enum</span> <span class="y">Layout</span> {\n' +
+      '<span class="dim">44</span>     SplitH,\n<span class="dim">45</span>     SplitV,\n' +
+      '<span class="dim">46</span>     Tabbed,\n<span class="dim">47</span>     Stacked,\n<span class="dim">48</span> }',
+    agent: () =>
+      '<span class="p">task</span> make split weights survive a restart\n\n' +
+      '<span class="dim">read</span>  ttree-tile/src/tree.rs\n' +
+      '<span class="p">edit</span>  ttree-tile/src/persist.rs <span class="g">+18</span> <span class="r">-4</span>\n' +
+      '<span class="p">run</span>   cargo test -p ttree-tile persist\n\n' +
+      '<span class="g">done</span>  weights are saved per container\n\n' +
+      '<span class="dim">waiting for review...</span>',
+    tests: () =>
+      '<span class="dim">$</span> cargo test -p ttree-tile persist\n' +
+      'running 12 tests\n' +
+      'test result: <span class="g">ok</span>. 12 passed; 0 failed',
+    git: () =>
+      '* <span class="y">d786217</span> Sockets: fall back to /tmp/ttree-&lt;uid&gt;\n' +
+      '* <span class="y">181242f</span> macOS: config in ~/.config/ttree\n' +
+      '* <span class="y">8158f53</span> macOS release: install tmux\n' +
+      '* <span class="y">915cdd5</span> Reshoot the hero screenshot\n' +
+      '* <span class="y">254f9a7</span> Bump version to 0.3.1',
+  };
+
+  let uid = 0, shellNo = 0, tree, focus, mode, asking, msg;
+  const leaf = (name, kind) => ({ id: ++uid, leaf: true, name, kind: kind || name, lines: [] });
+  const con = (layout, children) => {
+    const c = { id: ++uid, layout, children, f: 0, parent: null };
+    children.forEach(ch => ch.parent = c);
+    return c;
+  };
+
+  function reset() {
+    uid = 0; shellNo = 0;
+    const e = leaf("editor"), a = leaf("agent"), t = leaf("tests"), g = leaf("git");
+    tree = con("splith", [e, con("splitv", [con("tabbed", [a, t]), g])]);
+    tree.parent = null;
+    focus = a; mode = "normal"; asking = false; msg = "";
+    setFocus(a);
+  }
+
+  function setFocus(n) {
+    focus = n;
+    let c = n;
+    while (c.parent) { c.parent.f = c.parent.children.indexOf(c); c = c.parent; }
+  }
+  const descend = n => { while (!n.leaf) n = n.children[n.f] || n.children[0]; return n; };
+  const horiz = l => l === "splith" || l === "tabbed";
+  const say = s => { live.textContent = s; };
+
+  function focusDir(d) {
+    const wantH = d === "h" || d === "l", step = (d === "l" || d === "j") ? 1 : -1;
+    let c = focus;
+    while (c.parent) {
+      const p = c.parent, i = p.children.indexOf(c);
+      if (horiz(p.layout) === wantH && p.children[i + step]) {
+        setFocus(descend(p.children[i + step]));
+        say("Focused " + focus.name);
+        return;
+      }
+      c = p;
+    }
+  }
+
+  function prune(c) {
+    // A split with one child is folded into its parent. A tabbed or stacked
+    // group left with one tab stays a group, as in ttree.
+    while (c) {
+      const up = c.parent;
+      if (c.children.length === 0) {
+        if (!up) { tree = null; return; }
+        up.children.splice(up.children.indexOf(c), 1);
+        up.f = Math.min(up.f, up.children.length - 1);
+      } else if (c.children.length === 1 && c.layout.startsWith("split") && up) {
+        const only = c.children[0];
+        up.children[up.children.indexOf(c)] = only; only.parent = up;
+      } else if (c.children.length === 1 && c.layout.startsWith("split") && !up && !c.children[0].leaf) {
+        tree = c.children[0]; tree.parent = null;
+      }
+      c = up;
+    }
+  }
+
+  function moveDir(d) {
+    const wantH = d === "h" || d === "l", fwd = d === "l" || d === "j";
+    const p = focus.parent;
+    if (!p) return;
+    const i = p.children.indexOf(focus);
+    if (horiz(p.layout) === wantH && p.children[i + (fwd ? 1 : -1)]) {
+      p.children.splice(i, 1);
+      p.children.splice(i + (fwd ? 1 : -1), 0, focus);
+    } else {
+      // At the end of its container: out, to sit beside it.
+      let anchor = p, gp = p.parent;
+      while (gp && horiz(gp.layout) !== wantH) { anchor = gp; gp = gp.parent; }
+      p.children.splice(i, 1);
+      if (!gp) {
+        const old = tree;
+        tree = con(wantH ? "splith" : "splitv", fwd ? [old, focus] : [focus, old]);
+        tree.parent = null;
+      } else {
+        const at = gp.children.indexOf(anchor) + (fwd ? 1 : 0);
+        gp.children.splice(at, 0, focus); focus.parent = gp;
+      }
+      if (p.children.length === 0 || p.layout.startsWith("split")) prune(p);
+      else p.f = Math.min(p.f, p.children.length - 1);
+    }
+    setFocus(focus);
+    say("Moved " + focus.name);
+  }
+
+  function split(layout) {
+    const n = leaf(shellNo++ ? "shell " + shellNo : "shell", "shell");
+    const p = focus.parent;
+    if (p && p.layout === layout) {
+      p.children.splice(p.children.indexOf(focus) + 1, 0, n); n.parent = p;
+    } else {
+      const wrap = con(layout, []);
+      if (p) { p.children[p.children.indexOf(focus)] = wrap; wrap.parent = p; }
+      else { tree = wrap; wrap.parent = null; }
+      wrap.children = [focus, n]; focus.parent = wrap; n.parent = wrap;
+    }
+    setFocus(n);
+    say("New pane " + n.name + (layout === "splith" ? " beside" : " below"));
+  }
+
+  function retype(layout) {
+    let p = focus.parent;
+    if (!p) { tree = con(layout, [focus]); tree.parent = null; p = tree; }
+    else p.layout = layout;
+    setFocus(focus);
+    say("Container is now " + layout);
+  }
+
+  function toggle() {
+    const p = focus.parent;
+    if (!p) return;
+    p.layout = p.layout === "splith" ? "splitv" : "splith";
+    say("Container is now " + p.layout);
+  }
+
+  function close() {
+    const p = focus.parent, gone = focus.name;
+    if (!p) { tree = null; focus = null; say("Closed " + gone + ". That was the last pane, so ttree would exit."); return; }
+    const i = p.children.indexOf(focus);
+    p.children.splice(i, 1);
+    const next = p.children[Math.min(i, p.children.length - 1)];
+    prune(p);
+    if (tree) setFocus(descend(next || tree));
+    say("Closed " + gone);
+  }
+
+  function key(k, ctrl) {
+    if (!tree) { if (k === "reset" || k === "Enter") { reset(); draw(); } return; }
+    if (k === "reset") { reset(); draw(); return; }
+    if (asking) {
+      asking = false;
+      if (k === "y") close(); else msg = "";
+      msg = ""; draw(); return;
+    }
+    if (mode === "prefix") {
+      mode = (k === "d") ? "normal" : "interact";
+      if (mode === "normal") say("Back to normal mode");
+      draw(); return;
+    }
+    if (mode === "interact") {
+      if (k === "prefix-d") { mode = "normal"; say("Back to normal mode"); draw(); return; }
+      if (ctrl && k === "b") { mode = "prefix"; draw(); return; }
+      const L = focus.lines;
+      if (!L.length) L.push("");
+      if (k === "Enter") L.push("");
+      else if (k === "Backspace") L[L.length - 1] = L[L.length - 1].slice(0, -1);
+      else if (k.length === 1) L[L.length - 1] += k;
+      while (L.length > 8) L.shift();
+      draw(); return;
+    }
+    msg = "";
+    switch (k) {
+      case "h": case "j": case "k": case "l": focusDir(k); break;
+      case "ArrowLeft": focusDir("h"); break;
+      case "ArrowDown": focusDir("j"); break;
+      case "ArrowUp": focusDir("k"); break;
+      case "ArrowRight": focusDir("l"); break;
+      case "H": case "J": case "K": case "L": moveDir(k.toLowerCase()); break;
+      case "%": case "b": split("splith"); break;
+      case '"': case "v": split("splitv"); break;
+      case "w": retype("tabbed"); break;
+      case "s": retype("stacked"); break;
+      case "e": toggle(); break;
+      case "x": asking = true; msg = "close " + focus.name + "? y/n"; say("Close " + focus.name + "? Press y or n"); break;
+      case "Enter": mode = "interact"; say("Interact mode: keys go to " + focus.name + ". Control b then d comes back."); break;
+      case "prefix-d": break;
+      default: return false;
+    }
+    draw();
+    return true;
+  }
+
+  const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  const label = n => n.leaf ? n.name : n.layout + " (" + n.children.length + ")";
+  const inside = (c, n) => { while (n) { if (n === c) return true; n = n.parent; } return false; };
+
+  function bodyOf(n) {
+    let html = n.kind === "shell" ? "" : BODIES[n.kind]();
+    if (n.kind === "shell" || n.lines.length) {
+      const L = n.lines.length ? n.lines : [""];
+      if (html) html += "\n\n";
+      html += L.map((l, i) => '<span class="p">~/ttree</span> <span class="dim">$</span> ' + esc(l) +
+        (i === L.length - 1 && n === focus && mode !== "normal" ? '<span class="cu"> </span>' : "")).join("\n");
+    }
+    return html;
+  }
+
+  function render(n) {
+    if (n.leaf) {
+      return '<div class="leaf' + (n === focus ? " f" : "") + '" data-id="' + n.id + '"><span class="lt">' + esc(n.name) +
+        '</span><div class="body">' + bodyOf(n) + "</div></div>";
+    }
+    const kids = n.children;
+    if (n.layout === "splith" || n.layout === "splitv") {
+      return '<div class="c-split' + (n.layout === "splitv" ? " v" : "") + '">' +
+        kids.map(k => '<div class="node" style="flex-grow:1">' + render(k) + "</div>").join("") + "</div>";
+    }
+    const cls = "group" + (inside(n, focus) ? " in" : "");
+    const cur = kids[n.f] || kids[0];
+    let head = "";
+    if (n.layout === "tabbed") {
+      head = '<div class="strip">' + kids.map(k =>
+        '<span class="tab' + (k === cur ? " on" : "") + '" data-id="' + k.id + '"><span class="tri">' + (k === cur ? "▾" : "▸") + "</span> " + esc(label(k)) + "</span>").join("") + "</div>";
+      return '<div class="' + cls + '">' + head + '<div class="gbody">' + render(cur) + "</div></div>";
+    }
+    // stacked: one title row per child, the open one's body under its row
+    let out = '<div class="' + cls + '">';
+    kids.forEach(k => {
+      out += '<div class="stack-row' + (k === cur ? " on" : "") + '" data-id="' + k.id + '"><span class="tri">' + (k === cur ? "▾" : "▸") + "</span> " + esc(label(k)) + "</div>";
+      if (k === cur) out += '<div class="gbody">' + render(k) + "</div>";
+    });
+    return out + "</div>";
+  }
+
+  function rows(n, depth, out) {
+    const pad = "  ".repeat(depth);
+    if (n.leaf) out.push('<div class="row lf' + (n === focus ? " f" : "") + '" data-id="' + n.id + '">' + pad + "• " + esc(n.name) + "</div>");
+    else {
+      out.push('<div class="row" data-id="' + n.id + '">' + pad + '<span class="tri">▾</span> ' + esc(label(n)) + "</div>");
+      n.children.forEach(k => rows(k, depth + 1, out));
+    }
+    return out;
+  }
+
+  function draw() {
+    document.querySelectorAll("[data-ask]").forEach(b => b.hidden = !asking);
+    if (!tree) {
+      sideEl.innerHTML = '<div class="h">Workspace</div>';
+      tilesEl.innerHTML = '<div class="leaf" style="border-style:dashed;cursor:default"><div class="body"><span class="dim">The last pane closed, so ttree would exit here,\nthe way tmux does.\n\nPress Enter or reset to start again.</span></div></div>';
+      barEl.innerHTML = '<span class="mode">NORMAL</span><span class="sess">ttree-tile</span>';
+      return;
+    }
+    sideEl.innerHTML = '<div class="h">Workspace</div>' + rows(tree, 0, []).join("");
+    tilesEl.innerHTML = render(tree);
+    let bar;
+    if (asking) bar = '<span class="mode ask">NORMAL</span><span class="msg">' + esc(msg) + "</span>";
+    else if (mode === "interact" || mode === "prefix") bar = '<span class="mode i">INTERACT</span><span class="hint">' + (mode === "prefix" ? "<b>prefix</b> pressed: <b>d</b> back to normal" : "keys go to the pane  <b>C-b d</b> back to normal") + "</span>";
+    else bar = '<span class="mode">NORMAL</span><span class="hint"><b>hjkl</b> focus  <b>HJKL</b> move  <b>Enter</b> interact  <b>%/"</b> split  <b>w/s</b> tab/stack  <b>e</b> flip  <b>x</b> close</span>';
+    barEl.innerHTML = bar + '<span class="sess">ttree-tile</span>';
+  }
+
+  function byId(n, id) {
+    if (n.id === id) return n;
+    if (!n.leaf) for (const k of n.children) { const r = byId(k, id); if (r) return r; }
+    return null;
+  }
+
+  play.addEventListener("keydown", e => {
+    if (e.altKey || e.metaKey) return;
+    if (e.ctrlKey && e.key !== "b") return;
+    if (e.key === "Tab" || e.key === "Shift") return;
+    if (mode === "normal" && !asking && e.key === "Escape") return;
+    const handled = key(e.key, e.ctrlKey);
+    if (handled !== false) e.preventDefault();
+  });
+  play.addEventListener("click", e => {
+    const t = e.target.closest("[data-id]");
+    if (t && tree && mode === "normal" && !asking) {
+      const n = byId(tree, +t.dataset.id);
+      if (n) { setFocus(n.leaf ? n : descend(n)); say("Focused " + focus.name); draw(); }
+    }
+    if (e.target.closest(".mode") && tree && !asking) { mode = mode === "normal" ? "interact" : "normal"; draw(); }
+  });
+  document.getElementById("pad").addEventListener("click", e => {
+    const b = e.target.closest("button[data-k]");
+    if (!b) return;
+    key(b.dataset.k, false);
+  });
+
+  reset();
+  draw();
+})();
+</script>
 </body>
 </html>

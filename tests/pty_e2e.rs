@@ -108,13 +108,6 @@ impl TileProcess {
             "-g",
             "default-shell",
             "/bin/sh",
-            ";",
-            // A short prompt: a CI runner's hostname can be long enough that
-            // its prompt wraps whatever a test prints after it.
-            "set-environment",
-            "-g",
-            "PS1",
-            "$ ",
         ]);
         let pty = native_pty_system();
         let pair = pty
@@ -220,8 +213,12 @@ impl TileProcess {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).expect("writing to the pty");
-        self.writer.flush().expect("flushing the pty");
+        // A write fails when ttree-tile has exited; its last screen says why.
+        if let Err(e) = self.writer.write_all(bytes).and_then(|()| self.writer.flush()) {
+            let raw = self.raw.lock().map(|r| r.clone()).unwrap_or_default();
+            let tail = String::from_utf8_lossy(&raw[raw.len().saturating_sub(2000)..]).into_owned();
+            panic!("writing to the pty: {e}\n{}\nlast output:\n{tail:?}", self.contents());
+        }
     }
 
     /// Wait for the screen to contain `needle`.
@@ -629,7 +626,13 @@ fn capital_w_lists_workspaces_and_switching_takes_the_tiling_and_the_socket_alon
     assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
     assert!(tile.wait_until(Duration::from_secs(10), |s| pane_count(s) == 1));
     let window = newest_window(&tmux, "e2e");
-    run_in_window(&tmux, &window, "sh -c 'echo FIRST-WORKSPACE; exec cat'");
+    // Cleared first: respawning keeps the old screen, and a CI runner's long
+    // hostname makes its prompt wrap whatever is printed after it.
+    run_in_window(
+        &tmux,
+        &window,
+        "sh -c 'printf \"\\033[H\\033[2J\"; echo FIRST-WORKSPACE; exec cat'",
+    );
     assert!(tile.wait_for("FIRST-WORKSPACE", Duration::from_secs(20)), "{}", tile.contents());
     assert!(socket_file("e2e").exists(), "no socket at {}", socket_file("e2e").display());
 
