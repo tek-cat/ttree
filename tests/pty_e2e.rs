@@ -131,8 +131,23 @@ impl TileProcess {
         for arg in extra {
             cmd.arg(arg);
         }
-        cmd.env("XDG_CONFIG_HOME", config);
+        cmd.env("XDG_CONFIG_HOME", &config);
         cmd.env("TERM", term);
+        if term != "xterm-256color" {
+            // tmux refuses to start in a terminal the machine has no entry
+            // for, and CI has none for Ghostty. One that says it is the same
+            // as xterm is enough here.
+            let source = config.join(format!("{term}.ti"));
+            let entries = config.join("terminfo");
+            std::fs::write(&source, format!("{term}|for tests,\n\tuse=xterm-256color,\n")).unwrap();
+            let tic = std::process::Command::new("tic")
+                .args(["-x", "-o"])
+                .args([&entries, &source])
+                .output()
+                .expect("running tic");
+            assert!(tic.status.success(), "{}", String::from_utf8_lossy(&tic.stderr));
+            cmd.env("TERMINFO", entries);
+        }
         // Not inside any tmux, whatever the suite was launched from.
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
