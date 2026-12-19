@@ -46,7 +46,10 @@ ffmpeg -hide_banner -loglevel error -y -i demo-raw.mp4 -filter_script:v captions
   -c:v libx264 -pix_fmt yuv420p -crf 24 -preset slow -movflags +faststart -an demo.mp4
 ffmpeg -hide_banner -loglevel error -y -i demo.mp4 \
   -c:v libvpx-vp9 -b:v 0 -crf 36 -row-mt 1 -an demo.webm
-# The poster is a captioned frame, so it is the video's own size: the editor
-# beside the stack, with every pane showing something.
-ffmpeg -hide_banner -loglevel error -y -ss 21.5 -i demo.mp4 -frames:v 1 -c:v libwebp -quality 82 poster.webp
+# The poster is the video's own size, at the moment make-demo.py names (the
+# git log typed into the stack beside the editor), with the caption band
+# blanked: a caption there would read as the first step's.
+band=$(cat band.txt)
+ffmpeg -hide_banner -loglevel error -y -ss "$(cat poster.txt)" -i demo.mp4 -frames:v 1 \
+  -vf "drawbox=x=0:y=ih-$band:w=iw:h=$band:color=0x191724:t=fill" -c:v libwebp -quality 82 poster.webp
 ls -la demo.mp4 demo.webm poster.webp

@@ -311,6 +311,13 @@
       background: var(--base); cursor: pointer;
     }
     .demo figcaption { margin-top: 0.7rem; font-size: 0.95rem; color: var(--subtle); }
+    .demo .demo-toggle { border: 1px solid var(--line); min-width: 4.5rem; padding: 0.1rem 0.8rem; margin-right: 0.6ch; }
+    @media (max-width: 640px) {
+      /* Every column counts at phone width: the video runs to the screen's edges. */
+      .demo { margin-inline: -0.9rem; }
+      .demo video { border-radius: 0; border-inline: 0; }
+      .demo figcaption { padding-inline: 0.9rem; }
+    }
 
     /* ── features: grouped the way the sidebar groups panes ── */
     .fgroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 2.2rem 3rem; }
@@ -494,14 +501,14 @@
 
       <section class="pane" id="demo" data-sec aria-labelledby="demo-h">
         <h2 id="demo-h">see it run</h2>
-        <p>Forty seconds of ttree in a real terminal: windows already running elsewhere pulled into one workspace, turned into tabs and a stack, rearranged, typed into, and still running in tmux after ttree quits. Click the video to pause it.</p>
+        <p>A minute of ttree in a real terminal: windows already running elsewhere pulled into one workspace, turned into tabs and a stack, named, rearranged and typed into, then still running in tmux after ttree quits and back in their places when it starts again.</p>
         <figure class="demo">
-          <video id="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo-poster.webp" width="1440" height="944"
-                 aria-label="Recorded demo of ttree. It imports an agent, a test run and a git shell into a workspace beside an editor, turns them into tabs and then a stack, moves the editor out beside the stack, types a git command in one pane, opens and closes a shell, and quits, after which tmux still lists every window.">
+          <video id="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo-poster.webp" width="1440" height="968"
+                 aria-label="Recorded demo of ttree. It imports an agent, a test run and a git shell into a workspace beside an editor, turns them into tabs and then a stack, moves the editor out beside the stack, names the stack agents, types a git command in one pane, opens and closes a shell, and quits, after which tmux still lists the sessions, and starting ttree again brings the same layout back.">
             <source src="demo.webm" type="video/webm">
             <source src="demo.mp4" type="video/mp4">
           </video>
-          <figcaption>Recorded with <a href="https://github.com/charmbracelet/vhs">VHS</a> from <code>demo/record-demo.sh</code>. The rest of the keys are under <a href="#keys">keys</a>.</figcaption>
+          <figcaption><button class="copy demo-toggle" type="button" id="demo-toggle" aria-controls="demo-video">pause</button> Recorded with <a href="https://github.com/charmbracelet/vhs">VHS</a> from <code>demo/record-demo.sh</code>. The mouse is not in it, since VHS can only type; the rest of the keys are under <a href="#keys">keys</a>.</figcaption>
         </figure>
       </section>
 
@@ -518,12 +525,23 @@
             </ul>
           </div>
           <div class="fgroup">
-            <p class="gh"><span class="tri" aria-hidden="true">▾</span>tmux stays tmux (4)</p>
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>tmux stays tmux (5)</p>
             <ul>
               <li><b>Panes are real tmux windows</b><p>They survive ttree exiting, and any plain tmux client can attach to one. <kbd>q</kbd> quits and leaves everything running.</p></li>
-              <li><b>Import what is already running</b><p>ttree runs on your normal tmux server. <kbd>Tab</kbd> lists every session and window on it; <kbd>Enter</kbd> pulls one in with its process intact. Or start with <code>--import @4</code>.</p></li>
+              <li><b>Import what is already running</b><p>ttree runs on your normal tmux server. <kbd>i</kbd> and a window's name pulls it in from any session with its process intact, or <kbd>Tab</kbd> lists every session and window to pick from. Or start with <code>--import @4</code>.</p></li>
               <li><b>Convert a session in place</b><p><code>ttree --session work --unpack</code> adopts every window and turns tmux pane splits into tiles, proportions included, without touching a process.</p></li>
               <li><b>Your prefix, your commands</b><p><kbd>Enter</kbd> goes into a pane and every key reaches the program. Your tmux prefix still works: <kbd>prefix d</kbd> comes back out. <kbd>:</kbd> runs a tmux command and asks before one that would kill something.</p></li>
+              <li><b>Your colors, your tmux</b><p>The frames and the bar take your tmux status colors, so ttree matches your theme with no config of its own. Tested against every tmux from 3.2a to 3.8a.</p></li>
+            </ul>
+          </div>
+          <div class="fgroup">
+            <p class="gh"><span class="tri" aria-hidden="true">▾</span>plays well with programs (5)</p>
+            <ul>
+              <li><b>Paste images over SSH</b><p>Copy a screenshot on your laptop and paste it into Claude Code running in a pane on your desktop. With Ghostty 1.4 or kitty, ttree asks your terminal for the image, saves it on the machine ttree runs on and pastes its path, which Claude Code attaches. Nothing to install on either end. Text pastes as it always has.</p></li>
+              <li><b>The mouse in the program's own words</b><p>htop, nvim and lazygit get their clicks in the report format they asked for, and a pane whose program did not ask selects text instead.</p></li>
+              <li><b>Pastes and keys as the program expects</b><p>A paste is bracketed only for a program that turned bracketed paste on, so nvim does not autoindent it. <kbd>Shift</kbd>+<kbd>Enter</kbd> reaches Claude Code as a new line, not a submit.</p></li>
+              <li><b>Line drawing that draws lines</b><p><code>dialog</code> and other ncurses programs that draw boxes the old way show lines, not <code>lqqk</code>.</p></li>
+              <li><b>Whole frames only</b><p>A program that redraws inside a synchronized update is shown when the frame is done, never half erased.</p></li>
             </ul>
           </div>
           <div class="fgroup">
@@ -792,17 +810,26 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
   window.addEventListener("resize", mark);
   mark();
 
-  /* ── The demo video: a click pauses or resumes it, and with reduced
-     motion it does not start by itself and gets its controls instead. ── */
+  /* ── The demo video: the button (or a click on the video) pauses or
+     resumes it. With reduced motion it does not start by itself, and on a
+     phone it gets its controls too, for full screen. ── */
   const video = document.getElementById("demo-video");
+  const toggle = document.getElementById("demo-toggle");
   if (video) {
+    const flip = () => (video.paused ? video.play() : video.pause());
+    const label = () => { if (toggle) toggle.textContent = video.paused ? "play" : "pause"; };
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       video.removeAttribute("autoplay");
       video.pause();
       video.controls = true;
     } else {
-      video.addEventListener("click", () => (video.paused ? video.play() : video.pause()));
+      video.addEventListener("click", flip);
     }
+    if (window.matchMedia("(max-width: 640px)").matches) video.controls = true;
+    if (toggle) toggle.addEventListener("click", flip);
+    video.addEventListener("play", label);
+    video.addEventListener("pause", label);
+    label();
   }
 })();
 </script>

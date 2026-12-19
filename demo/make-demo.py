@@ -12,15 +12,21 @@ import json
 import sys
 
 TYPING = 0.07  # seconds per key, VHS's TypingSpeed
+# Every pause in STEPS is stretched by this, so the pace can change without
+# touching each step. Typing keeps its own speed.
+PACE = 1.35
 
 # (key shown in the caption, caption, actions). An action is ("type", text),
 # ("key", vhs key name) or ("sleep", seconds).
 STEPS = [
-    ("", "ttree tiles the windows of a tmux session", [("sleep", 2.6)]),
+    ("", "ttree tiles the windows of a tmux session", [("sleep", 1.8)]),
     ("i", "import windows already running elsewhere on the server", [
         ("key", "i"), ("sleep", 0.5), ("type", "agent"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 1.2),
-        ("key", "i"), ("sleep", 0.3), ("type", "tests"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 1.2),
-        ("key", "i"), ("sleep", 0.3), ("type", "git"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 2.0),
+        ("key", "i"), ("sleep", 0.2), ("type", "tests"), ("key", "Enter"), ("sleep", 0.6),
+        ("key", "i"), ("sleep", 0.2), ("type", "git"), ("key", "Enter"), ("sleep", 1.4),
+        # Onto the tests, so the tab and the stack open on a pane with
+        # something in it rather than an empty prompt.
+        ("key", "h"), ("sleep", 0.6),
     ]),
     ("w", "turn the row into tabs", [("key", "w"), ("sleep", 2.4)]),
     ("s", "or a stack", [("key", "s"), ("sleep", 2.4)]),
@@ -31,7 +37,12 @@ STEPS = [
     ("h j k l", "move focus; the stack opens the pane you pick", [
         ("key", "l"), ("sleep", 1.0), ("key", "j"), ("sleep", 1.0), ("key", "j"), ("sleep", 1.4),
     ]),
+    ("a  ,", "select the whole stack, and name it", [
+        ("key", "a"), ("sleep", 1.0), ("type", ","), ("sleep", 0.4), ("type", "agents"), ("sleep", 0.3),
+        ("key", "Enter"), ("sleep", 1.8),
+    ]),
     ("Enter", "type into a pane, then prefix d to come back", [
+        ("key", "d"), ("sleep", 0.5),
         ("key", "Enter"), ("sleep", 0.8),
         ("type", "git log --oneline --no-decorate -8"), ("sleep", 0.4), ("key", "Enter"), ("sleep", 1.6),
         ("key", "Ctrl+B"), ("key", "d"), ("sleep", 1.4),
@@ -42,12 +53,16 @@ STEPS = [
     ("x", "close it; ttree asks first", [
         ("key", "x"), ("sleep", 1.4), ("key", "y"), ("sleep", 1.6),
     ]),
-    ("q", "quit, and every pane is still running in tmux", [
-        ("key", "q"), ("sleep", 1.0),
-        ("type", "tmux list-windows -a -F '#{session_name}  #{window_name}'"), ("sleep", 0.4),
-        ("key", "Enter"), ("sleep", 3.6),
+    ("q", "quit; every pane keeps running in tmux", [
+        ("key", "q"), ("sleep", 0.8), ("type", "tmux ls"), ("key", "Enter"), ("sleep", 1.6),
+    ]),
+    ("", "start ttree again and the layout comes back", [
+        ("type", "ttree --no-animations"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 3.4),
     ]),
 ]
+
+# The poster: the end of this step (by its caption), a moment before the next.
+POSTER_AFTER = "type into a pane, then prefix d to come back"
 
 
 def vhs_string(text):
@@ -64,7 +79,7 @@ def main(tape_path, captions_path):
         "Output demo-raw.mp4",
         "Set Shell bash",
         "Set FontFamily \"JetBrains Mono\"",
-        "Set FontSize 19",
+        "Set FontSize 21",
         "Set Width 1440",
         "Set Height 860",
         "Set Padding 18",
@@ -92,6 +107,7 @@ def main(tape_path, captions_path):
         lines.append(f"# {text}")
         for kind, value in actions:
             if kind == "sleep":
+                value = round(value * PACE, 2)
                 lines.append(f"Sleep {value}s")
                 t += value
             elif kind == "type":
@@ -119,43 +135,58 @@ def main(tape_path, captions_path):
     print(f"{len(STEPS)} steps, {t:.1f}s")
 
 
-BAND = 84  # caption band under the terminal, in pixels
-SIZE = 30  # caption font size
+BAND = 108  # caption band under the terminal, in pixels
+SIZE = 40  # caption font size: about 10 px with the video phone-sized
+CHIP = 58  # height of the key's chip
 FONT = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"
 BOLD = "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf"
 
 
 def write_filter(captions, out_dir):
     """An ffmpeg filter script: a band under the video, and in it each
-    step's key (lavender, in a chip) and caption, shown for its step.
+    step's key (in a lavender chip) and caption, shown for its step.
 
-    Text goes through textfile= so no caption needs ffmpeg's escaping.
-    JetBrains Mono is monospaced, so the caption's x is the key's width in
-    advances (0.6 em) plus a gap.
+    The chip is a drawn box of a fixed height (placed with `ih`, the frame's
+    height: inside drawbox, `h` is the box's own), not drawtext's own box, which
+    hugs each glyph's ink and so made `"` tiny and `Enter` tall. Text goes
+    through textfile= so no caption needs ffmpeg's escaping, and both texts
+    are placed by the font's line box (y_align=font), so a key and its
+    caption share a baseline. JetBrains Mono is monospaced, so widths are
+    0.6 em per character.
     """
     parts = [f"pad=iw:ih+{BAND}:0:0:color=0x191724"]
+    text_y = f"h-{BAND}+({BAND}-{round(SIZE * 1.32)})/2"
     for i, c in enumerate(captions):
         on = f"enable='between(t,{c['start']},{c['end'] + 0.05})'"
-        y = f"h-{BAND}+({BAND}-{SIZE})/2"
-        x = 40
+        x = 36
         if c["key"]:
+            width = round(len(c["key"]) * SIZE * 0.6) + 28
+            parts.append(
+                f"drawbox=x={x}:y=ih-{BAND}+({BAND}-{CHIP})/2:w={width}:h={CHIP}:"
+                f"color=0xc4a7e7:t=fill:{on}"
+            )
             kf = f"{out_dir}/key{i}.txt"
             with open(kf, "w") as f:
                 f.write(c["key"])
             parts.append(
                 f"drawtext=fontfile={BOLD}:textfile={kf}:fontsize={SIZE}:fontcolor=0x191724:"
-                f"box=1:boxcolor=0xc4a7e7:boxborderw=10:x={x}:y={y}:{on}"
+                f"y_align=font:x={x + 14}:y={text_y}:{on}"
             )
-            x += round(len(c["key"]) * SIZE * 0.6) + 40
+            x += width + 28
         tf = f"{out_dir}/cap{i}.txt"
         with open(tf, "w") as f:
             f.write(c["text"])
         parts.append(
             f"drawtext=fontfile={FONT}:textfile={tf}:fontsize={SIZE}:fontcolor=0xe0def4:"
-            f"x={x}:y={y}:{on}"
+            f"y_align=font:x={x}:y={text_y}:{on}"
         )
     with open(f"{out_dir}/captions.ffscript", "w") as f:
         f.write(",\n".join(parts) + "\n")
+    poster = next(c for c in captions if c["text"] == POSTER_AFTER)
+    with open(f"{out_dir}/poster.txt", "w") as f:
+        f.write(f"{poster['end'] - 0.4:.2f}\n")
+    with open(f"{out_dir}/band.txt", "w") as f:
+        f.write(f"{BAND}\n")
 
 
 if __name__ == "__main__":
