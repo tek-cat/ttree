@@ -1362,19 +1362,40 @@ async fn renaming_a_pane_renames_its_tmux_window_and_the_name_sticks() {
     assert_ne!(tmux_name(&tmux, &window).await, tricky);
 }
 
+/// How the restore test runs its probe: this binary, told to run only
+/// [`probe_sleeps`].
+const PROBE_ARGS: [&str; 3] = ["probe_sleeps", "--exact", "--ignored"];
+
+/// The restore test's probe program. Ignored, so a normal run skips it, and
+/// it sleeps only when this binary was started as `ttree-probe`, so asking
+/// for ignored tests does not hang either.
+#[test]
+#[ignore = "run only as the restore test's probe"]
+fn probe_sleeps() {
+    let me = std::env::args().next().unwrap_or_default();
+    if me.ends_with("/ttree-probe") {
+        std::thread::sleep(Duration::from_secs(600));
+    }
+}
+
 #[tokio::test]
 async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says() {
     let tmux = TestTmux::new("restorerule");
     let area = Rect::new(0, 0, 100, 30);
 
-    // A program with a name no other test uses: a copy of `sleep`.
+    // A program with a name no other test uses: this test binary, copied as
+    // `ttree-probe` and run as `probe_sleeps` below. It used to be a copy of
+    // `sleep`, which is no program at all where coreutils are one binary that
+    // picks its tool by the name it was started as (uutils, Ubuntu 26.04 and
+    // GitHub's ubuntu-latest): the copy exited at once and the test waited
+    // for it in vain.
     let dir = std::env::temp_dir().join(format!("ttree-restore-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let sleep = std::process::Command::new("sh").args(["-c", "command -v sleep"]).output().unwrap();
     let probe = dir.join("ttree-probe");
-    std::fs::copy(String::from_utf8_lossy(&sleep.stdout).trim(), &probe).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
     let dir_str = dir.to_string_lossy().to_string();
     let probe_str = probe.to_string_lossy().to_string();
+    let probe_args = PROBE_ARGS.join(" ");
 
     // The user's rule for it, in the test's own config directory, private.
     let config = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap()).join("ttree");
@@ -1404,7 +1425,7 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
         &dir_str,
         "-t",
         &window,
-        &format!("exec {probe_str} 600"),
+        &format!("exec {probe_str} {probe_args}"),
     ])
     .await;
     // Saving a snapshot reads what is running now; keep saving until the probe
@@ -1423,7 +1444,10 @@ async fn a_restored_pane_comes_back_in_its_directory_running_what_its_rule_says(
     }
     let l = engine.tree.leaf(leaf).unwrap().clone();
     assert_eq!(l.cwd.as_deref(), Some(dir_str.as_str()));
-    assert_eq!(l.argv.as_deref(), Some(&[probe_str.clone(), "600".to_string()][..]));
+    let wanted: Vec<String> = std::iter::once(probe_str.clone())
+        .chain(PROBE_ARGS.iter().map(|a| a.to_string()))
+        .collect();
+    assert_eq!(l.argv.as_deref(), Some(&wanted[..]));
     let key = l.key.clone();
     assert_eq!(key.len(), 16);
 
