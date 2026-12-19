@@ -224,6 +224,9 @@ fn restore_terminal() {
     // First, so a shell (or tmux, when attaching) gets plain bracketed
     // pastes back.
     let _ = write_terminal(crate::paste::DISABLE);
+    if crate::graphics::supported() {
+        let _ = write_terminal(&crate::graphics::delete_every_image());
+    }
     // A panic can land inside a frame.
     let _ = execute!(io::stdout(), EndSynchronizedUpdate);
     let _ = disable_raw_mode();
@@ -2039,6 +2042,12 @@ fn draw<W: Workspace>(
     // beside whatever cell changed last, such as a spinner above the prompt.
     // Hidden as well, for a terminal that does not know the mode.
     queue!(terminal.backend_mut(), BeginSynchronizedUpdate, Hide)?;
+    // Before the cells that show them.
+    let images = terms.images().take();
+    if !images.is_empty() {
+        use std::io::Write;
+        terminal.backend_mut().write_all(&images)?;
+    }
     let drawn = terminal
         .draw(|frame| {
             let ctx = RenderCtx {
@@ -2130,7 +2139,12 @@ impl Registry {
     }
 
     fn send_json_to<T: serde::Serialize>(&self, id: u64, msg: &T) {
-        let Ok(frame) = crate::ipc::encode_json(msg) else { return };
+        if let Ok(frame) = crate::ipc::encode_json(msg) {
+            self.send_to(id, frame);
+        }
+    }
+
+    fn send_to(&self, id: u64, frame: Vec<u8>) {
         let Ok(conns) = self.conns.lock() else { return };
         if let Some(conn) = conns.iter().find(|c| c.id == id) {
             let _ = conn.tx.try_send(frame);
@@ -2216,7 +2230,7 @@ async fn run_server(
     let mut term_area = Rect::new(0, 0, size.width, size.height);
 
     let wake = Wake::new();
-    let terms = Terms::new();
+    let terms = Terms::with_images(crate::graphics::supported());
     terms.set_wake(wake.clone());
     let registry = Arc::new(Registry::default());
     let relay: Arc<dyn OutputSink> =
@@ -2434,6 +2448,8 @@ async fn run_server(
                     if let Err(why) = shown {
                         ws.note(why);
                     }
+                    // The terminal forgot them while it showed tmux.
+                    ws.terms().images().resend();
                     after_handover(&terminal, &mut ui, &mut term_area);
                 }
                 if let Some(to) = ui.switch.take() {
@@ -2499,6 +2515,13 @@ fn repaint_for(registry: &Registry, terms: &Terms, tree: &Tree, id: u64) {
                         cols,
                     },
                 );
+            }
+        }
+        // The screen has the cells that show an image, not the image.
+        // In pieces, since one may be larger than a frame is allowed to be.
+        for image in terms.images().replay(&pane) {
+            for piece in image.chunks(crate::ipc::MAX_FRAME / 8) {
+                registry.send_to(id, crate::ipc::encode_output(&pane, piece));
             }
         }
     }
@@ -2790,7 +2813,7 @@ async fn run_client(
         .await?;
 
     let wake = Wake::new();
-    let terms = Terms::new();
+    let terms = Terms::with_images(crate::graphics::supported());
     terms.set_wake(wake.clone());
 
     let (frames_tx, mut frames_rx) = mpsc::unbounded_channel::<crate::ipc::Frame>();
@@ -2899,6 +2922,8 @@ async fn run_client(
                     if let Err(why) = shown {
                         ws.note(why);
                     }
+                    // The terminal forgot them while it showed tmux.
+                    ws.terms().images().resend();
                     after_handover(&terminal, &mut ui, &mut term_area);
                 }
             }

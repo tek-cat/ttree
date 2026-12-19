@@ -604,6 +604,10 @@ fn draw_leaf(
     // cell inverts back, so the cursor you are typing at disappears.
     let cursor = tui_term::widget::Cursor::default().visibility(false);
     frame.render_widget(tui_term::widget::PseudoTerminal::new(screen).cursor(cursor), content);
+    {
+        let images = ctx.terms.images();
+        crate::graphics::recolor(frame.buffer_mut(), content, |id| images.id(&leaf.pane, id));
+    }
     // A press alone is not a selection yet, so it marks no cell.
     if let Some(selection) = ctx.selection.filter(|s| s.id == id && !s.is_click()) {
         highlight(frame, content, &selection);

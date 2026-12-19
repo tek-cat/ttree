@@ -715,6 +715,27 @@ directly by tests without going through a command line at all.
   nothing between the thread and the handler changed. The read request is
   queued in `UiState::to_terminal` and written by the loop after input,
   never from the input thread, where it could land inside a frame.
+- **A pane's images go to the terminal under ttree's own ids.** Claude Code's
+  thumbnails are kitty graphics with Unicode placeholders: the data goes out
+  in an escape and the picture is ordinary cells (U+10EEEE plus marks, the
+  foreground color naming the image), so it moves, clips and hides with its
+  pane for nothing. `graphics.rs` does the rest. `Scanner` sits in front of
+  the pane's parser and takes the commands out, wrapped in tmux's passthrough
+  or bare, cut anywhere. `Pool` gives each `(pane, id)` an id of ttree's own,
+  since two panes may use the same one, and holds what the terminal is owed;
+  `app::draw` writes it inside the frame, before the cells. `recolor` puts the
+  id in the drawn cells, or blanks them when the image is unknown or the
+  terminal draws none. Images placed at the cursor, files and shared memory
+  are dropped, and data that is not base64 never reaches the terminal.
+  `supported` goes by `TERM`, which survives SSH, and is false inside tmux.
+  Only then does ttree set `CLAUDE_CODE_FORCE_TERMINAL_IMAGES` in the session
+  (Claude Code asks tmux which terminal is outside, and a control client has
+  none to name) and `allow-passthrough on` on its windows: with that off,
+  Claude Code sends images bare, and tmux takes a bare `ESC _` string for the
+  pane's title, which replaced the session's name with base64. Each instance
+  has its own pool; a joining follower is sent the images with its repaint,
+  and they are sent again after an attach hands the terminal back. After a
+  restart they are gone until the program redraws (`Ctrl+L`).
 - **Pastes follow the pane's own mode.** A pane whose program enabled
   bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
   `\e[200~` ... `\e[201~`, with any markers already in the text removed so a

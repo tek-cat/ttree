@@ -16,6 +16,7 @@ pub mod app;
 pub mod copy;
 pub mod engine;
 pub mod fx;
+pub mod graphics;
 pub mod guard;
 pub mod history;
 pub mod hit;

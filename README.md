@@ -117,6 +117,11 @@ ttree --fresh          # ignore the saved layout and start from one pane
 - **Claude Code panes are named after their session.** `/rename` a session and
   its pane takes the name, in ttree and in plain tmux. A name you give a pane
   yourself with `,` stays; an empty one makes it automatic again.
+- **Claude Code's image previews show in a pane.** In Ghostty or kitty, the
+  thumbnails Claude Code draws in its fullscreen view (`/tui fullscreen`) are
+  drawn in ttree too, in every pane at once, and over SSH. They work in
+  sessions started in a pane ttree opened; after quitting and starting ttree
+  again, `Ctrl+L` in a pane brings its previews back.
 - **Paste images over SSH.** In Ghostty 1.4 or kitty, which implement the kitty
   clipboard protocol's paste events (OSC 5522), a paste (`Ctrl+Shift+V`)
   reaches ttree as an offer of what is on your terminal's clipboard. Text is

@@ -13,11 +13,13 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use ttree_core::charset::Charsets;
 use ttree_core::control_mode::OutputSink;
 use ttree_core::input::Osc52Relay;
+
+use crate::graphics::{self, Pool, Scanner};
 
 /// The one thing the render loop waits on.
 ///
@@ -82,6 +84,9 @@ pub struct LeafTerm {
     /// `lqqk` / `mqqj` / `x` spilling over the pane's own frame. See
     /// [`ttree_core::charset`].
     charsets: Charsets,
+    /// Images, taken out on the way in: vt100 drops them, and only the cells
+    /// that show them belong on the screen. See [`crate::graphics`].
+    graphics: Scanner,
     /// The pane scrolled back into its tmux history, drawn instead of the live
     /// screen while it is open. See [`crate::history`].
     history: Option<History>,
@@ -174,6 +179,7 @@ impl LeafTerm {
             held_since: None,
             clipboard: Osc52Relay::default(),
             charsets: Charsets::default(),
+            graphics: Scanner::default(),
             history: None,
         }
     }
@@ -186,10 +192,14 @@ impl LeafTerm {
     /// rewritten, with the cursor at the write position instead of the input.
     /// Holding the bytes rather than a copy of the screen keeps this as cheap
     /// as the output itself.
-    fn feed(&mut self, data: &[u8]) {
+    ///
+    /// Returns the image commands that were in it, for the terminal.
+    fn feed(&mut self, data: &[u8]) -> Vec<graphics::Command> {
+        let mut images = Vec::new();
+        let data = self.graphics.feed(data, &mut images);
         // Line drawing first, so everything below - the synchronized-update
         // scan and the parser - sees the characters the program meant.
-        let translated = self.charsets.translate(data);
+        let translated = self.charsets.translate(&data);
         let data: &[u8] = &translated;
         let mut start = 0;
         for (i, &b) in data.iter().enumerate() {
@@ -217,6 +227,7 @@ impl LeafTerm {
             self.parser.process(rest);
         }
         self.generation += 1;
+        images
     }
 
     /// Parse everything held and close the update.
@@ -316,6 +327,9 @@ pub struct Terms {
     /// Where a complete clipboard write from any pane goes: the real terminal,
     /// or a test.
     clipboard_out: ClipboardOut,
+    /// The images every pane has sent, for the terminal this draws on. Each
+    /// instance has its own, since a follower's terminal is another one.
+    images: Mutex<Pool>,
     wake: Mutex<Option<Arc<Wake>>>,
 }
 
@@ -326,6 +340,7 @@ impl Default for Terms {
             writes: AtomicU64::new(0),
             paused: Mutex::new(Vec::new()),
             clipboard_out: Box::new(Osc52Relay::emit),
+            images: Mutex::new(Pool::new(false)),
             wake: Mutex::new(None),
         }
     }
@@ -354,6 +369,16 @@ impl Terms {
         }
     }
 
+    /// A table whose panes' images go to a terminal that can draw them, when
+    /// it can.
+    pub fn with_images(supported: bool) -> Arc<Self> {
+        Arc::new(Terms { images: Mutex::new(Pool::new(supported)), ..Terms::default() })
+    }
+
+    pub fn images(&self) -> MutexGuard<'_, Pool> {
+        self.images.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Get or create the screen for a pane.
     pub fn ensure(&self, pane: &str, rows: u16, cols: u16) -> Arc<Mutex<LeafTerm>> {
         if let Some(t) = self.terms.read().ok().and_then(|m| m.get(pane).cloned()) {
@@ -375,6 +400,7 @@ impl Terms {
         if let Ok(mut map) = self.terms.write() {
             map.remove(pane);
         }
+        self.images().remove_pane(pane);
     }
 
     /// Resize a pane's screen to match what tmux was told to make the window.
@@ -532,10 +558,17 @@ impl OutputSink for Terms {
         // A pane with no leaf (a window someone else added to the session) is
         // dropped rather than buffered: it has nowhere to be drawn.
         if let Some(term) = self.get(pane) {
+            let mut images = Vec::new();
             if let Ok(mut term) = term.lock() {
                 term.clipboard.feed_with(data, &mut |payload| (self.clipboard_out)(payload));
-                term.feed(data);
+                images = term.feed(data);
                 term.paused = false;
+            }
+            if !images.is_empty() {
+                let mut pool = self.images();
+                for command in images {
+                    pool.apply(pane, command);
+                }
             }
             self.writes.fetch_add(data.len() as u64, Ordering::Relaxed);
             self.wake_loop();

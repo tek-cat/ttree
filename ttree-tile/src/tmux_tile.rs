@@ -171,6 +171,15 @@ pub fn name_after_program_cmds(window: &str, format: &str) -> [String; 2] {
     ]
 }
 
+/// Let a window's programs send images in tmux's passthrough. With it off, as
+/// it is by default, Claude Code sends them bare, and tmux takes a bare
+/// `ESC _` string for the pane's title: the window lost its session's name to
+/// a page of base64. `-o` leaves a window's own setting, `-q` a tmux before
+/// 3.3, which has no such option.
+pub fn allow_images_cmd(window: &str) -> String {
+    format!("set-option -w -o -q -t {} allow-passthrough on", quote(window))
+}
+
 pub fn kill_window_cmd(window: &str) -> String {
     format!("kill-window -t {}", quote(window))
 }
@@ -368,24 +377,17 @@ impl Session {
             None => {
                 // `-d` so creating the workspace never takes over the terminal
                 // ttree-tile is drawing in.
-                let id = tmux_socket::run(
-                    socket,
-                    &[
-                        "new-session",
-                        "-d",
-                        "-s",
-                        name,
-                        "-x",
-                        &cols.max(20).to_string(),
-                        "-y",
-                        &rows.max(6).to_string(),
-                        "-P",
-                        "-F",
-                        "#{session_id}",
-                    ],
-                )
-                .await
-                .context("creating the tiling session")?;
+                let (cols, rows) = (cols.max(20).to_string(), rows.max(6).to_string());
+                let mut args = vec!["new-session", "-d", "-s", name, "-x", &cols, "-y", &rows];
+                // Here and not only once attached, or the session's first
+                // shell would be the one without it.
+                let images = format!("{}=1", crate::graphics::CLAUDE_IMAGES_ENV);
+                if crate::graphics::supported() {
+                    args.extend(["-e", &images]);
+                }
+                args.extend(["-P", "-F", "#{session_id}"]);
+                let id =
+                    tmux_socket::run(socket, &args).await.context("creating the tiling session")?;
                 (id.trim().to_string(), true)
             }
         };

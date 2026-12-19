@@ -352,6 +352,17 @@ impl Engine {
                 self.name_format = tmux_tile::name_format(&format);
             }
         }
+        // For panes opened from here on, by ttree-tile or by anybody in the
+        // session; `Session::ensure` gave it to a new session's first.
+        if crate::graphics::supported() {
+            if let Some(ctl) = &self.ctl {
+                let _ = ctl.send(format!(
+                    "set-environment -t {} {} 1",
+                    tmux_tile::quote(&self.session.id),
+                    crate::graphics::CLAUDE_IMAGES_ENV
+                ));
+            }
+        }
         let saved = if restore {
             self.layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
         } else {
@@ -631,14 +642,18 @@ impl Engine {
         let cols = if info.width > 0 { info.width } else { content.width.max(1) };
         self.open_screen(&info.pane, rows, cols);
         self.terms.resize(&info.pane, rows, cols);
-        self.name_after_program(&info.window);
+        self.set_window_options(&info.window);
     }
 
-    /// Have tmux name a window after the Claude Code session in it.
-    fn name_after_program(&self, window: &str) {
+    /// Have tmux name a window after the Claude Code session in it, and let
+    /// its programs send images when the terminal can draw them.
+    fn set_window_options(&self, window: &str) {
         if let Some(ctl) = self.ctl.as_ref().filter(|_| !window.is_empty()) {
             for command in tmux_tile::name_after_program_cmds(window, &self.name_format) {
                 let _ = ctl.send(command);
+            }
+            if crate::graphics::supported() {
+                let _ = ctl.send(tmux_tile::allow_images_cmd(window));
             }
         }
     }
@@ -1481,7 +1496,7 @@ impl Engine {
         if let Some(ctl) = &self.ctl {
             let _ = ctl.send(tmux_tile::tag_window_cmd(window, key));
         }
-        self.name_after_program(window);
+        self.set_window_options(window);
     }
 
     /// Save a named snapshot: every pane's directory and program, read now.

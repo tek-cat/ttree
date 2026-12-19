@@ -85,6 +85,18 @@ struct TileProcess {
 
 impl TileProcess {
     fn spawn(tmux: &TestTmux, session: &str, cols: u16, rows: u16, extra: &[&str]) -> Self {
+        Self::spawn_in("xterm-256color", tmux, session, cols, rows, extra)
+    }
+
+    /// In a terminal that says it is `term`.
+    fn spawn_in(
+        term: &str,
+        tmux: &TestTmux,
+        session: &str,
+        cols: u16,
+        rows: u16,
+        extra: &[&str],
+    ) -> Self {
         let config = isolate_config();
         // The server ttree-tile will attach to, started here so it carries
         // none of the user's tmux.conf and a plain shell: /bin/sh is at its
@@ -120,7 +132,7 @@ impl TileProcess {
             cmd.arg(arg);
         }
         cmd.env("XDG_CONFIG_HOME", config);
-        cmd.env("TERM", "xterm-256color");
+        cmd.env("TERM", term);
         // Not inside any tmux, whatever the suite was launched from.
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
@@ -1821,6 +1833,69 @@ fn page_keys_reach_the_pane_from_normal_mode() {
         tile.contents()
     );
     assert!(tile.contents().contains("NORMAL"), "paging must not leave normal mode");
+    tile.quit();
+}
+
+/// The thumbnail Claude Code draws inside tmux, as captured from it and cut to
+/// two cells: the image's data in tmux's passthrough, then placeholder cells
+/// colored with its id.
+const THUMBNAIL: &str = r"\033Ptmux;\033\033_Ga=T,U=1,q=2,f=100,i=174,c=2,r=1,p=1;iVBORw0KGgo=\033\033\134\033\134\033[38;5;174m\364\216\273\256\314\205\314\205\364\216\273\256\314\205\314\215\033[39mEND\n";
+
+#[test]
+fn a_panes_image_reaches_a_terminal_that_draws_them_under_ttrees_own_id() {
+    let tmux = TestTmux::new("images");
+    let mut tile = TileProcess::spawn_in("xterm-ghostty", &tmux, "e2e", 100, 30, &[]);
+    assert!(tile.wait_for("NORMAL", Duration::from_secs(20)), "{}", tile.contents());
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, &format!("sh -c 'printf \"{THUMBNAIL}\"; exec cat'"));
+    assert!(tile.wait_for("END", Duration::from_secs(20)), "{}", tile.contents());
+
+    let raw = String::from_utf8_lossy(&tile.raw.lock().unwrap()).into_owned();
+    let (_, sent) = raw.split_once("\x1b_Ga=T,").expect("the image was not passed on");
+    let (keys, sent) = sent.split_once(';').unwrap();
+    assert_eq!(sent.split_once("\x1b\\").unwrap().0, "iVBORw0KGgo=");
+    let id: u32 = keys.split(',').find_map(|k| k.strip_prefix("i=")).unwrap().parse().unwrap();
+    assert_ne!(id, 174, "a pane's own id would clash with another pane's");
+    // And the cells name that image, with their marks whole.
+    let [_, r, g, b] = id.to_be_bytes();
+    let color = format!("38;2;{r};{g};{b}");
+    let (_, cells) = raw.rsplit_once(&color).expect("no cell carries the image's id");
+    let cells: String = cells.chars().take(40).collect();
+    assert!(cells.contains("\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{305}\u{30D}"), "{cells:?}");
+
+    // A shell opened here tells Claude Code that images can be drawn.
+    let env = tmux.tmux(&["show-environment", "-t", "e2e"]);
+    assert!(env.contains("CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1"), "{env}");
+    // tmux before 3.3 has no such option.
+    if !tmux.tmux(&["show-options", "-gwqv", "allow-passthrough"]).trim().is_empty() {
+        let on = tmux.tmux(&["show-options", "-wv", "-t", &window, "allow-passthrough"]);
+        assert_eq!(on.trim(), "on", "Claude Code's images would become the pane's title");
+    }
+
+    // A second instance, joining after the image went by, is given it too.
+    let mut second = TileProcess::spawn_in("xterm-ghostty", &tmux, "e2e", 100, 30, &[]);
+    assert!(second.wait_for("END", Duration::from_secs(20)), "{}", second.contents());
+    let drawn = |s: &TileProcess| s.wrote(b"iVBORw0KGgo=") && s.wrote("\u{10EEEE}".as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !drawn(&second) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(drawn(&second), "the follower shows no image");
+    second.send(b"q");
+    assert_eq!(second.exit_code(Duration::from_secs(10)), Some(0));
+
+    tile.send(b"q");
+    assert_eq!(tile.exit_code(Duration::from_secs(10)), Some(0));
+    assert!(tile.wrote(b"\x1b_Ga=d,d=R,x="), "its images were left in the terminal");
+}
+
+#[test]
+fn an_image_cell_is_blank_in_a_terminal_that_cannot_draw_it() {
+    let (tmux, mut tile) = two_panes("noimages");
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, &format!("sh -c 'printf \"{THUMBNAIL}\"; exec cat'"));
+    assert!(tile.wait_for("  END", Duration::from_secs(20)), "{}", tile.contents());
+    assert!(!tile.wrote(b"\x1b_G") && !tile.wrote("\u{10EEEE}".as_bytes()));
     tile.quit();
 }
 
