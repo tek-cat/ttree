@@ -1231,10 +1231,13 @@ fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
     assert_eq!(widths(&tmux, "e2e"), before, "tmux was resized during the drag");
 
     tile.send(&release(44, 12));
+    // One resize-window per pane, so wait for both: stopping at the first
+    // change read the left pane shrunk and the right one not yet grown.
     let deadline = Instant::now() + Duration::from_secs(5);
     let resized = loop {
         let now = widths(&tmux, "e2e");
-        if now != before || Instant::now() > deadline {
+        let both = now.len() == 2 && now[0].1 != before[0].1 && now[1].1 != before[1].1;
+        if both || Instant::now() > deadline {
             break now;
         }
         std::thread::sleep(Duration::from_millis(60));
