@@ -286,6 +286,31 @@ const TAB: &[u8] = b"\t";
 /// The tmux prefix (C-b on a server with no config of its own) then `d`.
 const PREFIX_D: &[u8] = b"\x02d";
 
+/// Wait for `read` to move off `before`, then for it to hold still, and
+/// return where it settled (or what it reads after five seconds).
+///
+/// Holding still matters because one layout change is a `resize-window` per
+/// pane: stopping at the first change read a total, or a pair of widths,
+/// with only one of them applied, which failed on busy CI runners.
+fn settled<T: PartialEq>(mut read: impl FnMut() -> T, before: T) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut now = read();
+    while now == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(60));
+        now = read();
+    }
+    let mut since = Instant::now();
+    while Instant::now() < deadline && since.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(60));
+        let next = read();
+        if next != now {
+            now = next;
+            since = Instant::now();
+        }
+    }
+    now
+}
+
 #[test]
 fn it_starts_in_normal_mode_and_enter_types_into_the_pane() {
     let tmux = TestTmux::new("modes");
@@ -1231,17 +1256,7 @@ fn dragging_a_border_resizes_the_panes_and_only_tells_tmux_on_release() {
     assert_eq!(widths(&tmux, "e2e"), before, "tmux was resized during the drag");
 
     tile.send(&release(44, 12));
-    // One resize-window per pane, so wait for both: stopping at the first
-    // change read the left pane shrunk and the right one not yet grown.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let resized = loop {
-        let now = widths(&tmux, "e2e");
-        let both = now.len() == 2 && now[0].1 != before[0].1 && now[1].1 != before[1].1;
-        if both || Instant::now() > deadline {
-            break now;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    };
+    let resized = settled(|| widths(&tmux, "e2e"), before.clone());
     assert_ne!(resized, before, "releasing the drag did not resize the panes");
     let (left, right) = (resized[0].1, resized[1].1);
     assert!(left < before[0].1, "the left pane should have shrunk: {resized:?}");
@@ -1258,14 +1273,7 @@ fn dragging_the_sidebar_divider_gives_the_panes_more_room() {
     tile.send(&press(SIDEBAR - 1, 10));
     tile.send(&drag(17, 10));
     tile.send(&release(17, 10));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let after = loop {
-        let now: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
-        if now != before || Instant::now() > deadline {
-            break now;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    };
+    let after = settled(|| widths(&tmux, "e2e").iter().map(|(_, w)| w).sum::<u16>(), before);
     assert_eq!(after, before + 10, "a sidebar ten columns narrower gives the panes ten more");
     tile.quit();
 }
@@ -1286,14 +1294,7 @@ fn the_sidebar_edge_can_be_grabbed_from_the_pane_side() {
         tile.contents()
     );
     tile.send(&release(SIDEBAR + 10, 10));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let after = loop {
-        let now: u16 = widths(&tmux, "e2e").iter().map(|(_, w)| w).sum();
-        if now != before || Instant::now() > deadline {
-            break now;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    };
+    let after = settled(|| widths(&tmux, "e2e").iter().map(|(_, w)| w).sum::<u16>(), before);
     assert_eq!(after + 10, before, "a sidebar ten columns wider leaves the panes ten fewer");
     assert_eq!(pane_count(&tile.contents()), 2, "no pane was moved");
     tile.quit();
@@ -1511,16 +1512,8 @@ fn resize_mode_moves_the_shared_border_the_way_the_key_points() {
     // shrinks it, and from the right pane h grows it.
     let (tmux, mut tile) = two_panes("resizekeys");
     let width_of = |tmux: &TestTmux, index: usize| widths(tmux, "e2e")[index].1;
-    let settle = |tmux: &TestTmux, before: u16, index: usize| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let now = width_of(tmux, index);
-            if now != before || Instant::now() > deadline {
-                break now;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    };
+    let settle =
+        |tmux: &TestTmux, before: u16, index: usize| settled(|| width_of(tmux, index), before);
     let press = |tile: &mut TileProcess, key: &[u8], times: usize| {
         for _ in 0..times {
             tile.send(key);
@@ -1635,16 +1628,7 @@ fn comma_renames_a_pane_and_clicking_the_mode_label_switches_modes() {
 fn the_sidebar_width_and_visibility_change_from_the_keyboard() {
     let (tmux, mut tile) = two_panes("sidebarkeys");
     let total = |tmux: &TestTmux| -> u16 { widths(tmux, "e2e").iter().map(|(_, w)| w).sum() };
-    let settle = |tmux: &TestTmux, before: u16| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let now = total(tmux);
-            if now != before || Instant::now() > deadline {
-                break now;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    };
+    let settle = |tmux: &TestTmux, before: u16| settled(|| total(tmux), before);
     let divider_column = |tile: &TileProcess| {
         tile.contents().lines().nth(5).and_then(|l| l.chars().position(|c| c == '█'))
     };
