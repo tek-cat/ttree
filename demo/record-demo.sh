@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Record the site's guided demo (public/demo.mp4, demo.webm, demo-poster.webp)
+# Record the site's guided demo (public/demo.mp4, demo.webm, demo-poster.webp,
+# demo-steps.json)
 # in Charm's VHS image, so no local browser or tmux setup is involved:
 #   1. build a static ttree for the container,
 #   2. generate demo.tape and the caption filter from make-demo.py's steps,
@@ -28,4 +29,6 @@ docker run --rm -v "$REPO:/src:ro" -v "$WORK:/work" --entrypoint bash \
 
 cp "$WORK/demo.mp4" "$WORK/demo.webm" "$REPO/public/"
 cp "$WORK/poster.webp" "$REPO/public/demo-poster.webp"
+# Where each step starts, for the cuts and names on the site's timeline.
+cp "$WORK/captions.json" "$REPO/public/demo-steps.json"
 echo "Done -> public/demo.mp4, public/demo.webm, public/demo-poster.webp"

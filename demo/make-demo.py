@@ -11,15 +11,18 @@ Run by record-demo.sh; not meant to be run on its own.
 import json
 import sys
 
-TYPING = 0.07  # seconds per key, VHS's TypingSpeed
+TYPING = 0.09  # seconds per key, VHS's TypingSpeed
 # Every pause in STEPS is stretched by this, so the pace can change without
 # touching each step. Typing keeps its own speed.
-PACE = 1.35
+PACE = 1.65
 
 # (key shown in the caption, caption, actions). An action is ("type", text),
 # ("key", vhs key name) or ("sleep", seconds).
+# Normal mode is named first and every command shown in it; interactive mode
+# comes after, so nothing is typed into a pane before the two are told apart.
 STEPS = [
     ("", "ttree tiles the windows of a tmux session", [("sleep", 1.8)]),
+    ("", "it starts in normal mode: every key is a command", [("sleep", 2.2)]),
     ("i", "import windows already running elsewhere on the server", [
         ("key", "i"), ("sleep", 0.5), ("type", "agent"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 1.2),
         ("key", "i"), ("sleep", 0.2), ("type", "tests"), ("key", "Enter"), ("sleep", 0.6),
@@ -41,17 +44,18 @@ STEPS = [
         ("key", "a"), ("sleep", 1.0), ("type", ","), ("sleep", 0.4), ("type", "agents"), ("sleep", 0.3),
         ("key", "Enter"), ("sleep", 1.8),
     ]),
-    ("Enter", "type into a pane, then prefix d to come back", [
-        ("key", "d"), ("sleep", 0.5),
-        ("key", "Enter"), ("sleep", 0.8),
-        ("type", "git log --oneline --no-decorate -8"), ("sleep", 0.4), ("key", "Enter"), ("sleep", 1.6),
-        ("key", "Ctrl+B"), ("key", "d"), ("sleep", 1.4),
-    ]),
     ('"', "open a new shell below the selection", [
-        ("key", "h"), ("sleep", 0.6), ("type", '"'), ("sleep", 2.2),
+        ("key", "d"), ("sleep", 0.4), ("key", "h"), ("sleep", 0.6), ("type", '"'), ("sleep", 2.2),
     ]),
     ("x", "close it; ttree asks first", [
-        ("key", "x"), ("sleep", 1.4), ("key", "y"), ("sleep", 1.6),
+        ("key", "x"), ("sleep", 1.4), ("key", "y"), ("sleep", 1.2), ("key", "l"), ("sleep", 0.8),
+    ]),
+    ("Enter", "interactive mode: keys go to the pane", [
+        ("key", "Enter"), ("sleep", 1.6),
+        ("type", "git log --oneline --no-decorate -8"), ("sleep", 0.4), ("key", "Enter"), ("sleep", 1.8),
+    ]),
+    ("Ctrl+B d", "back to normal mode", [
+        ("key", "Ctrl+B"), ("key", "d"), ("sleep", 2.0),
     ]),
     ("q", "quit; every pane keeps running in tmux", [
         ("key", "q"), ("sleep", 0.8), ("type", "tmux ls"), ("key", "Enter"), ("sleep", 1.6),
@@ -62,7 +66,7 @@ STEPS = [
 ]
 
 # The poster: the end of this step (by its caption), a moment before the next.
-POSTER_AFTER = "type into a pane, then prefix d to come back"
+POSTER_AFTER = "interactive mode: keys go to the pane"
 
 
 def vhs_string(text):

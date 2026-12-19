@@ -304,19 +304,68 @@
     .notes b { display: block; font-family: var(--mono); color: var(--gold); font-weight: 700; margin-bottom: 0.2rem; }
 
     /* ── see it run: the recorded demo ── */
-    .demo { margin: 1.4rem 0 0; }
-    .demo video {
-      display: block; width: 100%; height: auto;
-      border: 1px solid var(--overlay); border-radius: 6px;
-      background: var(--base); cursor: pointer;
+    .demo {
+      position: relative; margin: 1.4rem 0 0; overflow: hidden;
+      border: 1px solid var(--line); border-radius: 6px; background: var(--base);
     }
-    .demo figcaption { margin-top: 0.7rem; font-size: 0.95rem; color: var(--subtle); }
-    .demo .demo-toggle { border: 1px solid var(--line); min-width: 4.5rem; padding: 0.1rem 0.8rem; margin-right: 0.6ch; }
+    .demo video { display: block; width: 100%; height: auto; cursor: pointer; }
+    /* The controls are one strip on the video's lower edge, as ttree's bar is
+       on its panes. The timeline is cut where the demo's steps change. */
+    .player { background: var(--surface); font-family: var(--mono); }
+    .player[hidden] { display: none; }
+    .timeline { position: relative; height: 1.25rem; margin: 0 0.9rem; }
+    .timeline i {
+      position: absolute; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px;
+      background: linear-gradient(to right, var(--iris) var(--done, 0%), var(--hl) var(--done, 0%));
+      transition: height 0.12s, margin-top 0.12s;
+    }
+    .timeline:hover i, .timeline.held i { height: 8px; margin-top: -4px; }
+    .timeline b {
+      position: absolute; left: var(--at, 0%); top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+      border-radius: 50%; background: var(--text); transform: scale(0); transition: transform 0.12s; pointer-events: none;
+    }
+    .timeline:hover b, .timeline.held b, .timeline:focus-within b { transform: none; }
+    /* The slider itself is only the hit area, the keyboard and the name. */
+    .timeline input {
+      position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; background: none;
+      -webkit-appearance: none; appearance: none; cursor: pointer; touch-action: none;
+    }
+    .timeline input::-webkit-slider-runnable-track { height: 100%; background: none; }
+    .timeline input::-moz-range-track { height: 100%; background: none; }
+    .timeline input::-webkit-slider-thumb { -webkit-appearance: none; width: 1px; height: 100%; opacity: 0; }
+    .timeline input::-moz-range-thumb { width: 1px; height: 100%; border: 0; opacity: 0; }
+    .timeline input:focus-visible { outline-offset: 0; }
+    .timeline output {
+      position: absolute; bottom: 100%; left: 0; padding: 0.3rem 0.7rem; border-radius: 4px;
+      background: var(--overlay); color: var(--text); font-size: 0.95rem; line-height: 1.4;
+      white-space: nowrap; pointer-events: none; visibility: hidden;
+    }
+    .timeline:hover output, .timeline.held output { visibility: visible; }
+    .timeline output:empty { display: none; }
+    .timeline output kbd { margin-right: 0.8ch; }
+    .buttons { display: flex; align-items: center; padding: 0 0.4rem 0.3rem; }
+    .buttons button {
+      display: grid; place-items: center; width: 2.5rem; height: 2.5rem; padding: 0;
+      border: 0; border-radius: 4px; background: none; color: var(--subtle); cursor: pointer;
+    }
+    .buttons button:hover { background: var(--overlay); color: var(--text); }
+    .buttons button:focus-visible { outline-offset: -2px; }
+    .buttons svg { width: 1.25rem; height: 1.25rem; fill: currentColor; }
+    .buttons #demo-toggle { color: var(--iris); }
+    .buttons #demo-toggle svg { width: 1.5rem; height: 1.5rem; }
+    .player:not(.playing) .when-playing, .player.playing .when-paused { display: none; }
+    .buttons time { margin: 0 auto 0 0.6rem; font-size: 0.95rem; color: var(--subtle); font-variant-numeric: tabular-nums; }
+    .buttons time span { color: var(--text); }
+    @media (pointer: coarse) {
+      .timeline { height: 1.9rem; }
+      .timeline b { transform: none; }
+      .buttons button { width: 2.75rem; height: 2.75rem; }
+    }
+    @media (prefers-reduced-motion: reduce) { .timeline i, .timeline b { transition: none; } }
     @media (max-width: 640px) {
       /* Every column counts at phone width: the video runs to the screen's edges. */
-      .demo { margin-inline: -0.9rem; }
-      .demo video { border-radius: 0; border-inline: 0; }
-      .demo figcaption { padding-inline: 0.9rem; }
+      .demo { margin-inline: -0.9rem; border-inline: 0; border-radius: 0; }
+      .timeline output { font-size: 0.85rem; }
     }
 
     /* ── features: grouped the way the sidebar groups panes ── */
@@ -501,14 +550,27 @@
 
       <section class="pane" id="demo" data-sec aria-labelledby="demo-h">
         <h2 id="demo-h">see it run</h2>
-        <p>A minute of ttree in a real terminal: windows already running elsewhere pulled into one workspace, turned into tabs and a stack, named, rearranged and typed into, then still running in tmux after ttree quits and back in their places when it starts again.</p>
+        <p>A short tour of ttree in a real terminal. In normal mode every key is a command: windows already running elsewhere are pulled into one workspace, turned into tabs and a stack, rearranged and named. Then interactive mode, for typing into a pane. The panes are still running in tmux after ttree quits and back in their places when it starts again.</p>
         <figure class="demo">
-          <video id="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo-poster.webp" width="1440" height="968"
-                 aria-label="Recorded demo of ttree. It imports an agent, a test run and a git shell into a workspace beside an editor, turns them into tabs and then a stack, moves the editor out beside the stack, names the stack agents, types a git command in one pane, opens and closes a shell, and quits, after which tmux still lists the sessions, and starting ttree again brings the same layout back.">
+          <video id="demo-video" controls muted loop playsinline preload="none" poster="demo-poster.webp" width="1440" height="968"
+                 aria-label="Recorded demo of ttree. It imports an agent, a test run and a git shell into a workspace beside an editor, turns them into tabs and then a stack, moves the editor out beside the stack, names the stack agents, opens and closes a shell, enters interactive mode to type a git command in one pane, goes back to normal mode, and quits, after which tmux still lists the sessions, and starting ttree again brings the same layout back.">
             <source src="demo.webm" type="video/webm">
             <source src="demo.mp4" type="video/mp4">
           </video>
-          <figcaption><button class="copy demo-toggle" type="button" id="demo-toggle" aria-controls="demo-video">pause</button> Recorded with <a href="https://github.com/charmbracelet/vhs">VHS</a> from <code>demo/record-demo.sh</code>. The mouse is not in it, since VHS can only type; the rest of the keys are under <a href="#keys">keys</a>.</figcaption>
+          <div class="player" id="demo-player" role="group" aria-label="Video controls" hidden>
+            <div class="timeline" id="demo-line">
+              <b></b>
+              <input type="range" id="demo-seek" min="0" max="81" step="0.01" value="0" aria-label="Position in the video">
+              <output id="demo-tip" aria-hidden="true"></output>
+            </div>
+            <div class="buttons">
+              <button type="button" id="demo-prev" aria-label="previous step" title="previous step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.5v14H6zM19 5v14L9.5 12z"/></svg></button>
+              <button type="button" id="demo-toggle" aria-label="play" title="play"><svg class="when-paused" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15L20 12z"/></svg><svg class="when-playing" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 5h4v14h-4zM13.5 5h4v14h-4z"/></svg></button>
+              <button type="button" id="demo-next" aria-label="next step" title="next step"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5H18v14h-2.5zM5 5v14l9.5-7z"/></svg></button>
+              <time id="demo-time"></time>
+              <button type="button" id="demo-full" aria-label="full screen" title="full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z"/></svg></button>
+            </div>
+          </div>
         </figure>
       </section>
 
@@ -812,26 +874,160 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
   window.addEventListener("resize", mark);
   mark();
 
-  /* ── The demo video: the button (or a click on the video) pauses or
-     resumes it. With reduced motion it does not start by itself, and on a
-     phone it gets its controls too, for full screen. ── */
+  /* ── The demo video and its controls. It is fetched whole, when the reader
+     gets near it, and played from memory: the host does not serve parts of a
+     file, and without those a browser cannot jump to what it has not loaded.
+     With reduced motion it waits for play. Without this script the browser's
+     own controls are there instead. ── */
   const video = document.getElementById("demo-video");
-  const toggle = document.getElementById("demo-toggle");
-  if (video) {
-    const flip = () => (video.paused ? video.play() : video.pause());
-    const label = () => { if (toggle) toggle.textContent = video.paused ? "play" : "pause"; };
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      video.removeAttribute("autoplay");
+  const player = document.getElementById("demo-player");
+  if (video && player) {
+    const toggle = document.getElementById("demo-toggle");
+    const line = document.getElementById("demo-line");
+    const seek = document.getElementById("demo-seek");
+    const tip = document.getElementById("demo-tip");
+    const time = document.getElementById("demo-time");
+    const full = document.getElementById("demo-full");
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const clock = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+    const length = () => (Number.isFinite(video.duration) ? video.duration : 81);
+    const start = () => { const p = video.play(); if (p) p.catch(() => {}); };
+    let steps = [];      // the demo's steps: { start, end, key, text }
+    let loading = null;
+    let held = false;    // the bar is being dragged
+    let resume = false;  // and the video was playing before that
+    let wanted = null;   // where to go once the running seek is done
+
+    const stepAt = (at) => Math.max(0, steps.findLastIndex((s) => s.start <= at));
+    const show = (at) => {
+      seek.max = length();
+      seek.value = at;
+      line.style.setProperty("--at", (100 * at / length()) + "%");
+      line.querySelectorAll("i").forEach((bar, n) => {
+        const s = steps[n];
+        bar.style.setProperty("--done", Math.min(100, Math.max(0, 100 * (at - s.start) / (s.end - s.start))) + "%");
+      });
+      const now = document.createElement("span");
+      now.textContent = clock(at);
+      time.replaceChildren(now, " / " + clock(Math.round(length())));
+      const step = steps[stepAt(at)];
+      seek.setAttribute("aria-valuetext", clock(at) + " of " + clock(Math.round(length())) + (step && step.text ? ", " + step.text : ""));
+    };
+    /* Cut the timeline. Without the list of steps it is one piece. */
+    const cut = (list) => {
+      steps = list.length ? list : [{ start: 0, end: length(), key: "", text: "" }];
+      steps[steps.length - 1].end = length();
+      line.querySelectorAll("i").forEach((bar) => bar.remove());
+      line.prepend(...steps.map((s) => {
+        const bar = document.createElement("i");
+        bar.style.left = (100 * s.start / length()) + "%";
+        bar.style.width = "calc(" + (100 * (s.end - s.start) / length()) + "% - 3px)";
+        return bar;
+      }));
+      show(video.currentTime);
+    };
+    /* Name the step under the pointer, kept inside the frame. */
+    const name = (e) => {
+      const box = line.getBoundingClientRect();
+      const x = Math.min(Math.max(e.clientX - box.left, 0), box.width);
+      const step = steps[stepAt(length() * x / box.width)];
+      tip.replaceChildren();
+      if (!step || !step.text) return;
+      if (step.key) {
+        const key = document.createElement("kbd");
+        key.textContent = step.key;
+        tip.append(key);
+      }
+      tip.append(step.text);
+      tip.style.left = Math.max(0, Math.min(x - tip.offsetWidth / 2, box.width - tip.offsetWidth)) + "px";
+    };
+    const load = () => loading || (loading = (async () => {
+      const sources = [...video.querySelectorAll("source")];
+      const pick = sources.find((s) => video.canPlayType(s.type)) || sources[0];
+      const ready = new Promise((done) => video.addEventListener("loadedmetadata", done, { once: true }));
+      try {
+        const got = await fetch(pick.src);
+        if (!got.ok) throw new Error(got.status);
+        video.src = URL.createObjectURL(await got.blob());
+      } catch (e) {
+        video.preload = "auto";
+        video.load();
+      }
+      await ready;
+      cut(await fetch("demo-steps.json").then((r) => (r.ok ? r.json() : [])).catch(() => []));
+    })());
+    const go = async (at) => {
+      wanted = Math.min(Math.max(at, 0), length() - 0.05);
+      show(wanted);
+      await load();
+      if (!video.seeking && wanted !== null) { video.currentTime = wanted; wanted = null; }
+    };
+    const flip = async () => { await load(); if (video.paused) start(); else video.pause(); };
+    const here = () => (wanted === null ? video.currentTime : wanted);
+    const skip = (by) => go(here() + by);
+    /* Back goes to the start of this step first, then to the one before. */
+    const jump = async (by) => {
+      await load();
+      const n = stepAt(here());
+      const to = by < 0 && here() - steps[n].start > 1.5 ? n : n + by;
+      go(to < steps.length ? steps[Math.max(to, 0)].start + 0.02 : 0);
+    };
+    const label = () => {
+      const playing = !video.paused || held;
+      player.classList.toggle("playing", playing);
+      toggle.title = playing ? "pause" : "play";
+      toggle.setAttribute("aria-label", toggle.title);
+    };
+    const tick = () => {
+      if (!held && wanted === null && !video.seeking) show(video.currentTime);
+      if (!video.paused) requestAnimationFrame(tick);
+    };
+    const release = () => {
+      if (!held) return;
+      held = false;
+      line.classList.remove("held");
+      if (resume) start();
+      label();
+    };
+
+    video.controls = false;
+    player.hidden = false;
+    cut([]);
+    video.addEventListener("click", flip);
+    toggle.addEventListener("click", flip);
+    document.getElementById("demo-prev").addEventListener("click", () => jump(-1));
+    document.getElementById("demo-next").addEventListener("click", () => jump(1));
+    line.addEventListener("pointermove", name);
+    seek.addEventListener("pointerdown", (e) => {
+      held = true;
+      resume = !video.paused;
+      line.classList.add("held");
+      name(e);
       video.pause();
-      video.controls = true;
-    } else {
-      video.addEventListener("click", flip);
-    }
-    if (window.matchMedia("(max-width: 640px)").matches) video.controls = true;
-    if (toggle) toggle.addEventListener("click", flip);
-    video.addEventListener("play", label);
+    });
+    seek.addEventListener("input", () => go(Number(seek.value)));
+    ["pointerup", "pointercancel"].forEach((e) => window.addEventListener(e, release));
+    seek.addEventListener("keydown", (e) => {
+      const by = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 }[e.key];
+      if (by) { e.preventDefault(); skip(by); }
+    });
+    video.addEventListener("seeked", () => { if (wanted !== null) go(wanted); });
+    video.addEventListener("play", () => { label(); tick(); });
     video.addEventListener("pause", label);
-    label();
+    full.addEventListener("click", async () => {
+      await load();
+      if (video.requestFullscreen) video.requestFullscreen();
+      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    });
+    // Full screen has none of these, so it gets the browser's.
+    document.addEventListener("fullscreenchange", () => { video.controls = document.fullscreenElement === video; });
+
+    const near = new IntersectionObserver((seen) => {
+      if (!seen.some((s) => s.isIntersecting)) return;
+      near.disconnect();
+      load().then(() => { if (!still) start(); });
+    }, { rootMargin: "600px" });
+    near.observe(video);
   }
 })();
 </script>

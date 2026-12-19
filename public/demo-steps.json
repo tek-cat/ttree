@@ -1,0 +1,86 @@
+[
+ {
+  "start": 0.0,
+  "end": 2.97,
+  "key": "",
+  "text": "ttree tiles the windows of a tmux session"
+ },
+ {
+  "start": 2.97,
+  "end": 6.6,
+  "key": "",
+  "text": "it starts in normal mode: every key is a command"
+ },
+ {
+  "start": 6.6,
+  "end": 16.64,
+  "key": "i",
+  "text": "import windows already running elsewhere on the server"
+ },
+ {
+  "start": 16.64,
+  "end": 20.69,
+  "key": "w",
+  "text": "turn the row into tabs"
+ },
+ {
+  "start": 20.69,
+  "end": 24.74,
+  "key": "s",
+  "text": "or a stack"
+ },
+ {
+  "start": 24.74,
+  "end": 30.8,
+  "key": "H",
+  "text": "move the editor out of the group, beside it"
+ },
+ {
+  "start": 30.8,
+  "end": 36.68,
+  "key": "h j k l",
+  "text": "move focus; the stack opens the pane you pick"
+ },
+ {
+  "start": 36.68,
+  "end": 43.26,
+  "key": "a  ,",
+  "text": "select the whole stack, and name it"
+ },
+ {
+  "start": 43.26,
+  "end": 48.81,
+  "key": "\"",
+  "text": "open a new shell below the selection"
+ },
+ {
+  "start": 48.81,
+  "end": 54.69,
+  "key": "x",
+  "text": "close it; ttree asks first"
+ },
+ {
+  "start": 54.69,
+  "end": 64.2,
+  "key": "Enter",
+  "text": "interactive mode: keys go to the pane"
+ },
+ {
+  "start": 64.2,
+  "end": 67.68,
+  "key": "Ctrl+B d",
+  "text": "back to normal mode"
+ },
+ {
+  "start": 67.68,
+  "end": 72.45,
+  "key": "q",
+  "text": "quit; every pane keeps running in tmux"
+ },
+ {
+  "start": 72.45,
+  "end": 80.53,
+  "key": "",
+  "text": "start ttree again and the layout comes back"
+ }
+]
