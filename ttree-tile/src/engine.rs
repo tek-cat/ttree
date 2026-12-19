@@ -825,8 +825,12 @@ impl Engine {
                     _ => anyhow::bail!("not killing {id:?}: not a session or window id"),
                 }
             }
-            Action::Import(window) => {
+            Action::Import(target) => {
                 let ctl = self.ctl.as_ref().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+                // A name becomes one window id first: tmux would look a bare
+                // name up only in this workspace, and the window that arrives
+                // is found again by id.
+                let window = tmux_tile::resolve_window(ctl, &self.session.id, &target).await?;
                 // Never the window ttree-tile is drawn in: it would be tiled
                 // into its own workspace, drawing itself, with two clients
                 // fighting over its size. ttree refuses to mirror the session

@@ -549,6 +549,62 @@ pub async fn new_window(
 }
 
 /// Move an existing window into the tiling session, then report its pane.
+/// Every window on the server, for [`pick_window`]: id, session id, session
+/// name and window name.
+pub fn all_windows_cmd() -> String {
+    format!(
+        "list-windows -a -F '#{{window_id}}{FIELD}#{{session_id}}{FIELD}#{{session_name}}{FIELD}#{{window_name}}'"
+    )
+}
+
+/// Which window a typed import target means, as a window id.
+///
+/// An id is taken as it is. A name is looked up across the whole server,
+/// as `name` or `session:name`, because that is what the prompt offers: tmux
+/// itself resolves a bare name only in the client's own session, which for
+/// ttree's control client is the workspace, the one place an import never
+/// comes from. Windows already in `workspace` are not candidates, and a name
+/// that matches more than one window is refused with the ids to choose from
+/// rather than taking whichever tmux would.
+pub fn pick_window(listing: &str, workspace: &str, target: &str) -> Result<String> {
+    let target = target.trim();
+    if target.starts_with('@') {
+        return Ok(target.to_string());
+    }
+    let found: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| match fields::split(line.trim_end_matches('\r'))[..] {
+            [id, session_id, session, name] if session_id != workspace => {
+                let qualified =
+                    target.split_once(':').is_some_and(|(s, n)| s == session && n == name);
+                (name == target || qualified).then_some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    match found[..] {
+        [one] => Ok(one.to_string()),
+        [] => anyhow::bail!("no window named {target} outside this workspace"),
+        _ => anyhow::bail!(
+            "{target} names {} windows ({}); import one by id",
+            found.len(),
+            found.join(", ")
+        ),
+    }
+}
+
+/// [`pick_window`] against the live server.
+pub async fn resolve_window(ctl: &ControlClient, workspace: &str, target: &str) -> Result<String> {
+    if target.trim().starts_with('@') {
+        return Ok(target.trim().to_string());
+    }
+    let reply = ctl.command(all_windows_cmd()).await?;
+    if reply.error {
+        anyhow::bail!("list-windows failed: {}", reply.text());
+    }
+    pick_window(&reply.text(), workspace, target)
+}
+
 pub async fn import_window(
     ctl: &ControlClient,
     session: &str,
@@ -568,6 +624,31 @@ pub async fn import_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_target_is_found_anywhere_on_the_server_but_the_workspace() {
+        let f = FIELD;
+        let listing = [
+            format!("@1{f}$0{f}ttree-tile{f}editor"),
+            format!("@2{f}$1{f}running{f}agent"),
+            format!("@3{f}$1{f}running{f}tests"),
+            format!("@4{f}$2{f}other{f}tests"),
+            format!("@5{f}$0{f}ttree-tile{f}git"),
+            format!("@6{f}$2{f}other{f}git"),
+        ]
+        .join("\n");
+        let pick = |t: &str| pick_window(&listing, "$0", t);
+        assert_eq!(pick("agent").unwrap(), "@2");
+        assert_eq!(pick("@9").unwrap(), "@9", "an id is taken as it is");
+        assert_eq!(pick("running:tests").unwrap(), "@3");
+        // A git already in the workspace is not a candidate, so the other one
+        // is the only match.
+        assert_eq!(pick("git").unwrap(), "@6");
+        let both = pick("tests").unwrap_err().to_string();
+        assert!(both.contains("@3") && both.contains("@4"), "{both}");
+        assert!(pick("editor").is_err(), "a window already tiled is not imported");
+        assert!(pick("nope").is_err());
+    }
 
     #[test]
     fn quoting_leaves_plain_arguments_alone() {
