@@ -100,6 +100,9 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   functions.
 - **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
   strips and stacks, and the shared geometry the mouse hit-tests against.
+- **`paste.rs`** - OSC 5522 paste events: reassembling the packets from
+  crossterm keys, the offer-and-read state machine, and putting a pasted
+  image on this machine's clipboard.
 - **`keymap.rs`** - two modes: normal mode
   (the default, plain keys are commands) and interactive mode (`Enter` in,
   `prefix d` out, keys go to the pane). One command table serves both.
@@ -661,6 +664,30 @@ directly by tests without going through a command line at all.
   the connection or cut the reply short; `parse_line_in` treats every other
   line as data. Commands containing a line break are refused, since control
   mode would run the rest of the line as a second command.
+- **An image pastes over SSH through OSC 5522.** A terminal sends a paste
+  down SSH as text and nothing else, so an image copied on the laptop could
+  never reach a Claude Code running on the desktop. Ghostty 1.4 and kitty
+  implement the kitty clipboard protocol's paste events: with `CSI ? 5522 h`
+  every paste, text included, arrives as an offer (the MIME types on the
+  clipboard and a one-time password) instead of a bracketed paste, and the
+  program asks for one type with that password, which the terminal answers
+  without a prompt (`paste.rs`). ttree turns the mode on in `enter_terminal`
+  and off first thing in `restore_terminal`, so a shell or an attached tmux
+  gets plain pastes back; a terminal that does not know the mode ignores it.
+  Text, preferred whenever it is offered (a page or an editor offers an image
+  of the copy as well), takes the bracketed-paste path. A PNG goes on the
+  clipboard of the machine ttree runs on (`paste::put_image`: `wl-copy`,
+  finding the desktop's Wayland socket when an SSH session has no
+  `WAYLAND_DISPLAY`, else `xclip`) and the focused pane is sent Ctrl+V, in
+  interactive mode only, like any typing. crossterm cannot parse an OSC from
+  the terminal: it reads `ESC ]` as Alt+`]` and each byte after it as a key,
+  so `paste::Assembler` in the input thread reassembles `Alt+] 5522; ...`
+  up to `Alt+\` (ST) or Ctrl+G (BEL), passes anything that stops matching
+  through in order, and gives a held Alt+`]` back after 200 ms. The packet
+  rides the input channel as an `Event::Paste` behind `paste::MARK`, so
+  nothing between the thread and the handler changed. The read request is
+  queued in `UiState::to_terminal` and written by the loop after input,
+  never from the input thread, where it could land inside a frame.
 - **Pastes follow the pane's own mode.** A pane whose program enabled
   bracketed paste (`?2004h`, read from its vt100 screen) gets the text inside
   `\e[200~` ... `\e[201~`, with any markers already in the text removed so a

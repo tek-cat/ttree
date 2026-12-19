@@ -1825,6 +1825,48 @@ fn page_keys_reach_the_pane_from_normal_mode() {
 }
 
 #[test]
+fn a_paste_event_is_read_back_from_the_terminal_and_typed_into_the_pane() {
+    // The terminal side of OSC 5522, byte for byte as Ghostty or kitty sends
+    // it, through crossterm's real parser: an offer, ttree's request for the
+    // text with the offer's password, the data, and the text in the pane.
+    let (tmux, mut tile) = two_panes("paste5522");
+    assert!(tile.wrote(b"\x1b[?5522h"), "paste events were never turned on");
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "cat -v");
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+
+    // An Alt+] typed by hand is not a packet, and reaches the program.
+    tile.send(b"\x1b]x");
+    assert!(tile.wait_for("^[]x", Duration::from_secs(10)), "{}", tile.contents());
+
+    // The offer: text only, password `secret123`.
+    tile.send(b"\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\");
+    tile.send(b"\x1b]5522;type=read:status=DATA:mime=Lg==:pw=c2VjcmV0MTIz;dGV4dC9wbGFpbgo=\x1b\\");
+    tile.send(b"\x1b]5522;type=read:status=DONE:pw=c2VjcmV0MTIz\x1b\\");
+    let request =
+        b"\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tile.wrote(request) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(tile.wrote(request), "ttree did not ask for the text");
+    // The terminal's reply: "VIA-OSC-5522".
+    tile.send(b"\x1b]5522;type=read:status=OK\x1b\\");
+    tile.send(b"\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;VklBLU9TQy01NTIy\x1b\\");
+    tile.send(b"\x1b]5522;type=read:status=DONE\x07");
+    assert!(tile.wait_for("VIA-OSC-5522", Duration::from_secs(10)), "{}", tile.contents());
+    assert!(
+        !tile.contents().contains("5522;"),
+        "a packet leaked into the pane:\n{}",
+        tile.contents()
+    );
+    tile.send(&[0x03]);
+    tile.quit();
+}
+
+#[test]
 fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
     // Pasting into nvim without the markers autoindented every line, because
     // to nvim the paste looked typed.

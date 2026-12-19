@@ -198,7 +198,19 @@ fn enter_terminal() -> Result<()> {
         io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
+    // Paste events (OSC 5522), so an image on the terminal's clipboard can
+    // be pasted into a pane over SSH: see `paste.rs`. Ignored by a terminal
+    // that does not know the mode, which keeps sending bracketed pastes.
+    let _ = write_terminal(crate::paste::ENABLE);
     Ok(())
+}
+
+/// Write straight to the terminal, outside any frame.
+fn write_terminal(bytes: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut out = io::stdout().lock();
+    out.write_all(bytes.as_bytes())?;
+    out.flush()
 }
 
 impl Drop for TerminalGuard {
@@ -208,6 +220,9 @@ impl Drop for TerminalGuard {
 }
 
 fn restore_terminal() {
+    // First, so a shell (or tmux, when attaching) gets plain bracketed
+    // pastes back.
+    let _ = write_terminal(crate::paste::DISABLE);
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
@@ -242,16 +257,36 @@ fn spawn_input_thread(wake: Arc<Wake>, gate: Arc<InputGate>) -> mpsc::UnboundedR
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("ttree-tile-input".into())
-        .spawn(move || loop {
-            gate.hold();
-            match event::read() {
-                Ok(ev) => {
-                    if tx.send(ev).is_err() {
+        .spawn(move || {
+            // Turns the keys crossterm makes of an OSC 5522 reply back into
+            // the packet (see `paste.rs`).
+            let mut packets = crate::paste::Assembler::default();
+            loop {
+                gate.hold();
+                // While keys that may be a packet are held, wait only so long
+                // for the rest: an Alt+] typed by hand goes on after that.
+                if packets.capturing() && !event::poll(Duration::from_millis(200)).unwrap_or(false)
+                {
+                    let held = packets.flush();
+                    if held.into_iter().any(|ev| tx.send(ev).is_err()) {
                         break;
                     }
                     wake.notify();
+                    continue;
                 }
-                Err(_) => break,
+                match event::read() {
+                    Ok(ev) => {
+                        let out = packets.feed(ev);
+                        if out.is_empty() {
+                            continue;
+                        }
+                        if out.into_iter().any(|ev| tx.send(ev).is_err()) {
+                            break;
+                        }
+                        wake.notify();
+                    }
+                    Err(_) => break,
+                }
             }
         })
         .expect("spawning the input thread");
@@ -681,6 +716,11 @@ struct UiState {
     /// The note the bar showed last, so its expiry redraws.
     shown_note: Option<String>,
     last_draw: Instant,
+    /// The OSC 5522 paste in flight, from the terminal's offer to its data.
+    paste: crate::paste::Session,
+    /// Bytes for the terminal itself (a paste's read request), written by
+    /// the loop between frames so they never land inside one.
+    to_terminal: String,
 }
 
 /// How long the sessions view trusts its copy of the server tree while it is
@@ -733,6 +773,8 @@ impl UiState {
             last_writes: 0,
             shown_note: None,
             last_draw: Instant::now() - FRAME,
+            paste: crate::paste::Session::default(),
+            to_terminal: String::new(),
         }
     }
 
@@ -2365,6 +2407,9 @@ async fn run_server(
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_input(&mut ws, &mut ui, ev, &mut input, &mut term_area);
+                if !ui.to_terminal.is_empty() {
+                    let _ = write_terminal(&std::mem::take(&mut ui.to_terminal));
+                }
                 // Local input takes the size authority back.
                 authority = None;
                 if let Some(target) = ui.attach.take() {
@@ -2817,6 +2862,9 @@ async fn run_client(
         tokio::select! {
             Some(ev) = input.recv() => {
                 handle_input(&mut ws, &mut ui, ev, &mut input, &mut term_area);
+                if !ui.to_terminal.is_empty() {
+                    let _ = write_terminal(&std::mem::take(&mut ui.to_terminal));
+                }
                 // Switching moves the tmux connection and the socket, which
                 // are the authority's, and the authority will not switch while
                 // this follower watches it.
@@ -2989,32 +3037,74 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
             ui.dirty = true;
         }
         Event::Paste(text) => {
-            ui.dirty = true;
-            if let Some(prompt) = &mut ui.prompt {
-                // Prompts are single-line: a pasted line break would end up
-                // inside a window name, as ttree strips it from its own fields.
-                prompt.input.extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
-            } else if ui.filter_typing {
-                // Into the filter the same way, one line of it.
-                if let Some(query) = &mut ui.filter {
-                    query.extend(text.chars().filter(|c| !c.is_control()));
-                }
-                follow_filter(ws, ui);
-            } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
-                // A paste is typing, so it follows the same rule keys do: it
-                // reaches a pane only in interactive mode.
-                if let Some(node) = ws.tree().focused_leaf() {
-                    let bracketed = ws
-                        .tree()
-                        .leaf(node)
-                        .and_then(|l| ws.terms().get(&l.pane))
-                        .and_then(|t| t.lock().ok().map(|t| t.parser.screen().bracketed_paste()))
-                        .unwrap_or(false);
-                    ws.request(Action::InputTo { node, bytes: encode_paste(&text, bracketed) });
-                }
+            if let Some(body) = text.strip_prefix(crate::paste::MARK) {
+                on_paste_packet(ws, ui, body);
+                return;
             }
+            paste_text(ws, ui, text);
         }
         Event::FocusGained | Event::FocusLost => {}
+    }
+}
+
+/// One OSC 5522 packet from the terminal: part of a paste offer or of the
+/// data asked for. Text then goes where a bracketed paste goes; an image goes
+/// on this machine's clipboard and the pane gets Ctrl+V to paste it.
+fn on_paste_packet(ws: &mut dyn Workspace, ui: &mut UiState, body: &str) {
+    use crate::paste::Step;
+    let Some(packet) = crate::paste::Packet::parse(body) else { return };
+    match ui.paste.on_packet(&packet) {
+        Step::Wait => {}
+        Step::Send(request) => ui.to_terminal.push_str(&request),
+        Step::Text(text) => paste_text(ws, ui, text),
+        Step::Failed(why) => ws.note(format!("paste: {why}")),
+        Step::Image(png) => {
+            ui.dirty = true;
+            let typing = matches!(ui.mode, Mode::Interactive | Mode::Prefix) && ui.prompt.is_none();
+            let size = png.len();
+            match crate::paste::put_image(&png) {
+                Err(why) => ws.note(format!("image paste: {why}")),
+                Ok(()) => match ws.tree().focused_leaf() {
+                    // Ctrl+V, as if the image had been copied here.
+                    Some(node) if typing => {
+                        ws.request(Action::InputTo { node, bytes: vec![0x16] });
+                        ws.note(format!("pasted an image ({} KB)", size.div_ceil(1024)));
+                    }
+                    _ => ws.note(format!(
+                        "image ({} KB) is on the clipboard: Enter, then Ctrl+V pastes it",
+                        size.div_ceil(1024)
+                    )),
+                },
+            }
+        }
+    }
+}
+
+/// Pasted text, wherever typing goes now.
+fn paste_text(ws: &mut dyn Workspace, ui: &mut UiState, text: String) {
+    ui.dirty = true;
+    if let Some(prompt) = &mut ui.prompt {
+        // Prompts are single-line: a pasted line break would end up
+        // inside a window name, as ttree strips it from its own fields.
+        prompt.input.extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
+    } else if ui.filter_typing {
+        // Into the filter the same way, one line of it.
+        if let Some(query) = &mut ui.filter {
+            query.extend(text.chars().filter(|c| !c.is_control()));
+        }
+        follow_filter(ws, ui);
+    } else if matches!(ui.mode, Mode::Interactive | Mode::Prefix) {
+        // A paste is typing, so it follows the same rule keys do: it
+        // reaches a pane only in interactive mode.
+        if let Some(node) = ws.tree().focused_leaf() {
+            let bracketed = ws
+                .tree()
+                .leaf(node)
+                .and_then(|l| ws.terms().get(&l.pane))
+                .and_then(|t| t.lock().ok().map(|t| t.parser.screen().bracketed_paste()))
+                .unwrap_or(false);
+            ws.request(Action::InputTo { node, bytes: encode_paste(&text, bracketed) });
+        }
     }
 }
 
@@ -4097,6 +4187,38 @@ mod tests {
         press(&mut ws, &mut ui, KeyCode::Char('h'));
         assert!(!ui.show_help);
         assert!(ws.asked.is_empty(), "the key that closed help must not also act");
+    }
+
+    #[test]
+    fn a_paste_event_is_asked_for_and_its_text_typed_like_any_paste() {
+        // Ghostty or kitty with paste events on: the paste is an offer, ttree
+        // asks for the text with the offer's password, and the text then goes
+        // where a bracketed paste would.
+        let (mut ws, mut ui, _a, b) = two_panes();
+        let mut area = Rect::new(0, 0, 100, 30);
+        ui.mode = Mode::Interactive;
+        let mark = crate::paste::MARK;
+        let list = ttree_core::base64::encode(b"text/plain\n");
+        for body in [
+            "type=read:status=OK:pw=c2VjcmV0MTIz".to_string(),
+            format!("type=read:status=DATA:mime=Lg==:pw=c2VjcmV0MTIz;{list}"),
+            "type=read:status=DONE:pw=c2VjcmV0MTIz".to_string(),
+        ] {
+            handle_event(&mut ws, &mut ui, Event::Paste(format!("{mark}{body}")), &mut area);
+        }
+        assert!(ws.asked.is_empty(), "nothing is typed before the text arrives");
+        assert_eq!(
+            ui.to_terminal,
+            "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\"
+        );
+        for body in [
+            "type=read:status=OK",
+            "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;dHdvIHdvcmRz",
+            "type=read:status=DONE",
+        ] {
+            handle_event(&mut ws, &mut ui, Event::Paste(format!("{mark}{body}")), &mut area);
+        }
+        assert_eq!(ws.asked, vec![Action::InputTo { node: b, bytes: b"two words".to_vec() }]);
     }
 
     #[test]

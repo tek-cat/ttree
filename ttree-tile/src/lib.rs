@@ -21,6 +21,7 @@ pub mod history;
 pub mod hit;
 pub mod ipc;
 pub mod keymap;
+pub mod paste;
 pub mod persist;
 pub mod procinfo;
 pub mod render;
