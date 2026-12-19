@@ -9,7 +9,10 @@ license = "MIT"
 
 [workspace.dependencies]
 ratatui        = "0.30.0"
-crossterm      = "0.28"
+# `use-dev-tty` for its reader, which polls the terminal. The default one waits
+# on an edge-triggered epoll and reads 1024 bytes a time, so the rest of a long
+# paste sat unread until the next key.
+crossterm      = { version = "0.28", features = ["use-dev-tty"] }
 tokio          = { version = "1", features = ["full"] }
 anyhow         = "1"
 clap           = { version = "4", features = ["derive"] }

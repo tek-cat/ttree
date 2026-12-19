@@ -715,6 +715,12 @@ directly by tests without going through a command line at all.
   nothing between the thread and the handler changed. The read request is
   queued in `UiState::to_terminal` and written by the loop after input,
   never from the input thread, where it could land inside a frame.
+- **The terminal is polled, not waited on at an edge.** crossterm is built with
+  `use-dev-tty` for the reader that comes with it. The default one sleeps on
+  mio's edge-triggered epoll and reads 1024 bytes per wake-up, so what is left
+  of a longer burst stays unread until something new arrives: a pasted image
+  took seconds or never finished, and keys typed after it came out a slice of
+  the backlog at a time, as if input had frozen.
 - **A pane's images go to the terminal under ttree's own ids.** Claude Code's
   thumbnails are kitty graphics with Unicode placeholders: the data goes out
   in an escape and the picture is ordinary cells (U+10EEEE plus marks, the

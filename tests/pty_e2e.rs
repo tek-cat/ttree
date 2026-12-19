@@ -2001,6 +2001,26 @@ fn a_paste_event_is_read_back_from_the_terminal_and_typed_into_the_pane() {
 }
 
 #[test]
+fn a_burst_of_input_is_read_to_its_end_without_another_key() {
+    // crossterm's default reader takes 1024 bytes per wake-up and is not woken
+    // again for what is left, so the end of a long paste waited for the next
+    // key, and typing after it came out a slice of the backlog at a time.
+    let (tmux, mut tile) = two_panes("burst");
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, "cat");
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+    // In one write, and short enough for the pty to hold it whole.
+    let mut burst = vec![b'x'; 2500];
+    burst.extend_from_slice(b"THE-END");
+    tile.send(&burst);
+    assert!(tile.wait_for("THE-END", Duration::from_secs(10)), "{}", tile.contents());
+    tile.send(&[0x03]);
+    tile.quit();
+}
+
+#[test]
 fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
     // Pasting into nvim without the markers autoindented every line, because
     // to nvim the paste looked typed.
