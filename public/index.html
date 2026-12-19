@@ -877,8 +877,8 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
   /* ── The demo video and its controls. It is fetched whole, when the reader
      gets near it, and played from memory: the host does not serve parts of a
      file, and without those a browser cannot jump to what it has not loaded.
-     With reduced motion it waits for play. Without this script the browser's
-     own controls are there instead. ── */
+     It waits for play. Without this script the browser's own controls are
+     there instead. ── */
   const video = document.getElementById("demo-video");
   const player = document.getElementById("demo-player");
   if (video && player) {
@@ -888,7 +888,6 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
     const tip = document.getElementById("demo-tip");
     const time = document.getElementById("demo-time");
     const full = document.getElementById("demo-full");
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const clock = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
     const length = () => (Number.isFinite(video.duration) ? video.duration : 81);
     const start = () => { const p = video.play(); if (p) p.catch(() => {}); };
@@ -1026,7 +1025,7 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
     const near = new IntersectionObserver((seen) => {
       if (!seen.some((s) => s.isIntersecting)) return;
       near.disconnect();
-      load().then(() => { if (!still) start(); });
+      load();
     }, { rootMargin: "600px" });
     near.observe(video);
   }
