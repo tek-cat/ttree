@@ -3048,8 +3048,8 @@ fn handle_event(ws: &mut dyn Workspace, ui: &mut UiState, event: Event, term_are
 }
 
 /// One OSC 5522 packet from the terminal: part of a paste offer or of the
-/// data asked for. Text then goes where a bracketed paste goes; an image goes
-/// on this machine's clipboard and the pane gets Ctrl+V to paste it.
+/// data asked for. Text then goes where a bracketed paste goes, and so does
+/// an image's path once it is saved on this machine.
 fn on_paste_packet(ws: &mut dyn Workspace, ui: &mut UiState, body: &str) {
     use crate::paste::Step;
     let Some(packet) = crate::paste::Packet::parse(body) else { return };
@@ -3059,22 +3059,21 @@ fn on_paste_packet(ws: &mut dyn Workspace, ui: &mut UiState, body: &str) {
         Step::Text(text) => paste_text(ws, ui, text),
         Step::Failed(why) => ws.note(format!("paste: {why}")),
         Step::Image(png) => {
-            ui.dirty = true;
-            let typing = matches!(ui.mode, Mode::Interactive | Mode::Prefix) && ui.prompt.is_none();
-            let size = png.len();
-            match crate::paste::put_image(&png) {
+            // Saved here and pasted as its path, which Claude Code attaches
+            // as an image (see `paste.rs` for why not the clipboard).
+            match crate::paste::save_image(&crate::paste::image_dir(), &png) {
                 Err(why) => ws.note(format!("image paste: {why}")),
-                Ok(()) => match ws.tree().focused_leaf() {
-                    // Ctrl+V, as if the image had been copied here.
-                    Some(node) if typing => {
-                        ws.request(Action::InputTo { node, bytes: vec![0x16] });
-                        ws.note(format!("pasted an image ({} KB)", size.div_ceil(1024)));
+                Ok(path) => {
+                    let path = path.display().to_string();
+                    let typing =
+                        matches!(ui.mode, Mode::Interactive | Mode::Prefix) || ui.prompt.is_some();
+                    if !typing {
+                        ws.note(format!(
+                            "image saved as {path}: Enter, then paste again to send it"
+                        ));
                     }
-                    _ => ws.note(format!(
-                        "image ({} KB) is on the clipboard: Enter, then Ctrl+V pastes it",
-                        size.div_ceil(1024)
-                    )),
-                },
+                    paste_text(ws, ui, path);
+                }
             }
         }
     }

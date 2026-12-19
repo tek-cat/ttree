@@ -114,6 +114,14 @@ ttree --fresh          # ignore the saved layout and start from one pane
   (which works over SSH and through tmux). The selection stays highlighted
   until the next click or key, and copies from history when the pane is
   scrolled back.
+- **Paste images over SSH.** In Ghostty 1.4 or kitty, which implement the kitty
+  clipboard protocol's paste events (OSC 5522), a paste (`Ctrl+Shift+V`)
+  reaches ttree as an offer of what is on your terminal's clipboard. Text is
+  pasted as before. An image is fetched, saved to a private file on the
+  machine ttree runs on, and its path pasted into the pane, which Claude Code
+  attaches as the image. Nothing to install on either end, and no clipboard
+  or display needed on the remote one. Other terminals keep sending plain
+  pastes, which work as they always have.
 - **The wheel scrolls a pane's tmux history** when the program in it did not ask
   for the mouse (a shell, a build log), and still goes to the program when it
   did. A burst of notches (a touch scroll on a phone sends them faster than

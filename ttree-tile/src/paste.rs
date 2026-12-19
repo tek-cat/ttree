@@ -19,10 +19,12 @@
 //! T: OSC 5522;type=read:status=DONE ST
 //! ```
 //!
-//! Text then takes the same way a bracketed paste always has. An image goes
-//! on the clipboard of the machine ttree runs on ([`put_image`]), and the
-//! pane is sent Ctrl+V, so a program there such as Claude Code pastes it as
-//! if it had been copied on that machine.
+//! Text then takes the same way a bracketed paste always has. An image is
+//! saved to a private file on the machine ttree runs on ([`save_image`]) and
+//! its path is pasted, which Claude Code turns into an attached image. Not
+//! the clipboard and Ctrl+V: a program started from an SSH session has no
+//! display to reach a clipboard through, so Claude Code there answers Ctrl+V
+//! with "no image over SSH" whatever the clipboard holds.
 //!
 //! crossterm cannot parse an OSC from the terminal: it reads `ESC ]` as
 //! Alt+`]` and every byte after it as a keypress. [`Assembler`] sits in the
@@ -302,75 +304,72 @@ fn read_request(pw: &str, loc: Option<&str>, mime: &str) -> String {
     )
 }
 
-/// Put a PNG on the clipboard of the machine ttree runs on, for the program
-/// in the pane to paste. `wl-copy` on Wayland, `xclip` on X11, `pbcopy`
-/// cannot take an image, so macOS is not covered.
+/// How long a pasted image is kept. Long enough for the program to have read
+/// it, short enough that screenshots do not pile up.
+const KEEP_IMAGES: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Where pasted images are saved: the runtime directory when there is one
+/// (per user, private, and gone at logout), else a directory of this user's
+/// own under the temporary directory.
+pub fn image_dir() -> std::path::PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("ttree-paste"),
+        _ => std::env::temp_dir().join(format!("ttree-paste-{}", unsafe { libc::getuid() })),
+    }
+}
+
+/// Save a pasted PNG in `dir` and answer its path, for pasting into the pane.
 ///
-/// Over SSH the session has no `WAYLAND_DISPLAY`, so the first socket in the
-/// runtime directory is used, which is the desktop session's: the clipboard
-/// the program in the pane reads from. Both tools stay behind to serve the
-/// clipboard, which is why their output goes nowhere and nothing waits for
-/// them beyond taking the data.
-pub fn put_image(png: &[u8]) -> Result<(), String> {
+/// The directory is made `0700` and refused unless it is a real directory
+/// (not a link) owned by this user and closed to everyone else, since under
+/// the temporary directory someone else could have made it first. The file
+/// is created new, `0600`. Images older than [`KEEP_IMAGES`] are removed.
+pub fn save_image(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut wayland = std::env::var_os("WAYLAND_DISPLAY");
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).or_else(|| {
-        let uid = std::fs::metadata("/proc/self").ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            m.uid()
-        })?;
-        Some(std::path::PathBuf::from(format!("/run/user/{uid}")))
-    });
-    if wayland.is_none() {
-        wayland = runtime.as_ref().and_then(|dir| {
-            let mut sockets: Vec<String> = std::fs::read_dir(dir)
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
-                .collect();
-            sockets.sort();
-            sockets.into_iter().next().map(Into::into)
-        });
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let shown = dir.display();
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{shown}: {e}")),
     }
-    let mut tries: Vec<Command> = Vec::new();
-    if let Some(display) = &wayland {
-        let mut c = Command::new("wl-copy");
-        c.args(["--type", "image/png"]).env("WAYLAND_DISPLAY", display);
-        if let Some(dir) = &runtime {
-            c.env("XDG_RUNTIME_DIR", dir);
-        }
-        tries.push(c);
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_dir()
+        || meta.uid() != unsafe { libc::getuid() }
+        || meta.permissions().mode() & 0o077 != 0
+    {
+        return Err(format!("{shown} is not a private directory of this user's"));
     }
-    if std::env::var_os("DISPLAY").is_some() {
-        let mut c = Command::new("xclip");
-        c.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
-        tries.push(c);
-    }
-    if tries.is_empty() {
-        return Err("no clipboard here to paste an image into (needs Wayland or X11)".into());
-    }
-    let mut last = String::new();
-    for mut command in tries {
-        let name = command.get_program().to_string_lossy().into_owned();
-        let child =
-            command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(e) => {
-                last = format!("{name}: {e}");
-                continue;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > KEEP_IMAGES);
+            if old {
+                let _ = std::fs::remove_file(entry.path());
             }
-        };
-        let wrote = child.stdin.take().map(|mut stdin| stdin.write_all(png));
-        // Both fork a server and exit once they hold the data.
-        match (wrote, child.wait()) {
-            (Some(Ok(())), Ok(status)) if status.success() => return Ok(()),
-            (_, Ok(status)) => last = format!("{name} failed ({status})"),
-            (_, Err(e)) => last = format!("{name}: {e}"),
         }
     }
-    Err(last)
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for n in 0..100u32 {
+        let path = dir.join(format!("paste-{stamp}-{n}.png"));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
+        match file {
+            Ok(mut file) => {
+                file.write_all(png).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("{shown}: no free file name"))
 }
 
 #[cfg(test)]
@@ -456,38 +455,42 @@ mod tests {
         assert_eq!(a.flush(), vec![key(KeyCode::Char(']'), KeyModifiers::ALT)]);
     }
 
-    /// Run by hand on a Linux desktop, over SSH as well:
-    /// `cargo test -p ttree-tile --lib put_image_reaches_this_desktops_clipboard -- --ignored`.
-    /// Replaces the clipboard with a 1x1 PNG.
     #[test]
-    #[ignore = "writes the desktop clipboard"]
-    fn put_image_reaches_this_desktops_clipboard() {
-        // A 1x1 PNG.
-        let png = base64::decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-        )
-        .unwrap();
-        put_image(&png).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
-            format!(
-                "/run/user/{}",
-                std::fs::metadata("/proc/self")
-                    .map(|m| {
-                        use std::os::unix::fs::MetadataExt;
-                        m.uid()
-                    })
-                    .unwrap()
-            )
-        });
-        let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".into());
-        let back = std::process::Command::new("wl-paste")
-            .args(["--type", "image/png"])
-            .env("XDG_RUNTIME_DIR", runtime)
-            .env("WAYLAND_DISPLAY", display)
-            .output()
-            .unwrap();
-        assert_eq!(back.stdout, png);
+    fn an_image_is_saved_privately_and_old_ones_are_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ttree-paste-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("images");
+        let first = save_image(&dir, b"one").unwrap();
+        let second = save_image(&dir, b"two").unwrap();
+        assert_ne!(first, second, "two pastes in one millisecond keep both");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert!(second.extension().is_some_and(|e| e == "png"));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&second), 0o600);
+        // A day old: removed by the next save.
+        let day_ago =
+            std::time::SystemTime::now() - KEEP_IMAGES - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&first).unwrap().set_modified(day_ago).unwrap();
+        save_image(&dir, b"three").unwrap();
+        // By content: the new image may take the name the old one freed.
+        let mut kept: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, vec![b"three".to_vec(), b"two".to_vec()]);
+        // A directory others can enter is refused, as is a link to one.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(save_image(&dir, b"x").is_err());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(save_image(&link, b"x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn packet(body: &str) -> Packet {

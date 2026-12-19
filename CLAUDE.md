@@ -102,7 +102,7 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
   strips and stacks, and the shared geometry the mouse hit-tests against.
 - **`paste.rs`** - OSC 5522 paste events: reassembling the packets from
   crossterm keys, the offer-and-read state machine, and putting a pasted
-  image on this machine's clipboard.
+  image to a private file whose path is pasted.
 - **`keymap.rs`** - two modes: normal mode
   (the default, plain keys are commands) and interactive mode (`Enter` in,
   `prefix d` out, keys go to the pane). One command table serves both.
@@ -675,11 +675,14 @@ directly by tests without going through a command line at all.
   and off first thing in `restore_terminal`, so a shell or an attached tmux
   gets plain pastes back; a terminal that does not know the mode ignores it.
   Text, preferred whenever it is offered (a page or an editor offers an image
-  of the copy as well), takes the bracketed-paste path. A PNG goes on the
-  clipboard of the machine ttree runs on (`paste::put_image`: `wl-copy`,
-  finding the desktop's Wayland socket when an SSH session has no
-  `WAYLAND_DISPLAY`, else `xclip`) and the focused pane is sent Ctrl+V, in
-  interactive mode only, like any typing. crossterm cannot parse an OSC from
+  of the copy as well), takes the bracketed-paste path. A PNG is saved to a
+  `0600` file in a `0700` directory of the user's own
+  (`paste::save_image`, under `$XDG_RUNTIME_DIR`, kept a day) and its path
+  takes that same path, which Claude Code attaches as the image. It once
+  went on this machine's clipboard (`wl-copy`) with Ctrl+V sent to the pane,
+  which never worked where it mattered: a Claude Code started from an SSH
+  session has no `WAYLAND_DISPLAY`, so it answers Ctrl+V with "no image over
+  SSH" whatever the clipboard holds. crossterm cannot parse an OSC from
   the terminal: it reads `ESC ]` as Alt+`]` and each byte after it as a key,
   so `paste::Assembler` in the input thread reassembles `Alt+] 5522; ...`
   up to `Alt+\` (ST) or Ctrl+G (BEL), passes anything that stops matching
