@@ -338,11 +338,11 @@
     .timeline output {
       position: absolute; bottom: 100%; left: 0; padding: 0.3rem 0.7rem; border-radius: 4px;
       background: var(--overlay); color: var(--text); font-size: 0.95rem; line-height: 1.4;
-      white-space: nowrap; pointer-events: none; visibility: hidden;
+      width: max-content; max-width: 100%; pointer-events: none; visibility: hidden;
     }
     .timeline:hover output, .timeline.held output { visibility: visible; }
     .timeline output:empty { display: none; }
-    .timeline output kbd { margin-right: 0.8ch; }
+    .timeline output kbd { margin-right: 1.2ch; }
     .buttons { display: flex; align-items: center; padding: 0 0.4rem 0.3rem; }
     .buttons button {
       display: grid; place-items: center; width: 2.5rem; height: 2.5rem; padding: 0;
