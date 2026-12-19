@@ -945,12 +945,13 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
       const sources = [...video.querySelectorAll("source")];
       const pick = sources.find((s) => video.canPlayType(s.type)) || sources[0];
       const ready = new Promise((done) => video.addEventListener("loadedmetadata", done, { once: true }));
+      // Firefox keeps to preload="none" even for a file already in memory.
+      video.preload = "auto";
       try {
         const got = await fetch(pick.src);
         if (!got.ok) throw new Error(got.status);
         video.src = URL.createObjectURL(await got.blob());
       } catch (e) {
-        video.preload = "auto";
         video.load();
       }
       await ready;
