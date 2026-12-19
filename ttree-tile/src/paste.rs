@@ -37,6 +37,8 @@
 //! Spec: <https://sw.kovidgoyal.net/kitty/clipboard/> and the paste events
 //! extension at <https://rockorager.dev/misc/bracketed-paste-mime/>.
 
+use std::time::Duration;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ttree_core::base64;
 
@@ -62,66 +64,147 @@ const MAX_BODY: usize = 64 * 1024;
 /// The human name the extension asks a paste event's password to carry.
 const PASTE_EVENT_NAME: &str = "Paste event";
 
+/// How long to wait for what follows a bare Escape. Short, because it delays
+/// every Escape typed; the rest of a sequence split there is already on its
+/// way.
+const AFTER_ESCAPE: Duration = Duration::from_millis(25);
+/// How long to wait after an Alt+`]` that may have been typed by hand.
+const AFTER_INTRO: Duration = Duration::from_millis(200);
+/// How long to wait for the rest of what is certainly a packet, or for the
+/// next packet of a paste under way: as long as a slow link may pause.
+const INSIDE_PACKET: Duration = Duration::from_secs(5);
+
 /// Reassembles OSC 5522 packets from the keypresses crossterm made of them.
+///
+/// The bytes arrive in pieces, and a piece can end anywhere. crossterm
+/// reports an `ESC` at the end of a piece as the Escape key, with the `]` or
+/// `\` after it as a plain character, so both spellings of each are taken:
+/// an image over SSH is hundreds of pieces, and some always end there.
 #[derive(Default)]
 pub struct Assembler {
-    /// The keys taken since `Alt+]`, handed back if they turn out to be
-    /// typing rather than a packet.
+    /// The keys taken so far, handed back if they turn out to be typing
+    /// rather than a packet.
     held: Vec<Event>,
     /// Their characters, `5522;...` once it is a packet.
     body: String,
-    capturing: bool,
+    stage: Stage,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Idle,
+    /// A bare Escape: the first half of `ESC ]`, or the key.
+    Escape,
+    /// After `ESC ]`.
+    Body,
+    /// A bare Escape inside a body: the first half of `ESC \`.
+    BodyEscape,
 }
 
 impl Assembler {
-    /// Whether keys are being held. The input thread waits for more only so
-    /// long while it is, then gives them back with [`Assembler::flush`], so
-    /// an Alt+`]` typed by hand is never stuck.
-    pub fn capturing(&self) -> bool {
-        self.capturing
+    /// How long the input thread may wait for the next key before calling
+    /// [`Assembler::flush`], or None when nothing is held.
+    pub fn patience(&self) -> Option<Duration> {
+        match self.stage {
+            Stage::Idle => None,
+            _ if self.is_packet() => Some(INSIDE_PACKET),
+            Stage::Escape => Some(AFTER_ESCAPE),
+            Stage::Body | Stage::BodyEscape => Some(AFTER_INTRO),
+        }
+    }
+
+    /// Whether what is held can only be a packet. Nobody types
+    /// Alt+`]` `5522;` and means it, so from here on it is never given back
+    /// as typing: a broken packet is dropped, not spilled into a pane.
+    fn is_packet(&self) -> bool {
+        self.body.starts_with(PREFIX)
     }
 
     /// Take one event; return what goes on to the loop, in order.
     pub fn feed(&mut self, event: Event) -> Vec<Event> {
-        if !self.capturing {
-            if is_key(&event, KeyCode::Char(']'), KeyModifiers::ALT) {
-                self.capturing = true;
+        let escape = is_key(&event, KeyCode::Esc, KeyModifiers::NONE);
+        match self.stage {
+            Stage::Idle => {
+                self.stage = if is_key(&event, KeyCode::Char(']'), KeyModifiers::ALT) {
+                    Stage::Body
+                } else if escape {
+                    Stage::Escape
+                } else {
+                    return vec![event];
+                };
                 self.held.push(event);
                 return Vec::new();
             }
+            Stage::Escape => {
+                if plain_char(&event) == Some(']') {
+                    self.stage = Stage::Body;
+                    self.held.push(event);
+                    return Vec::new();
+                }
+                return self.give_up(event);
+            }
+            Stage::Body | Stage::BodyEscape => {}
+        }
+        // A resize or a focus change can land between two pieces of a packet
+        // and is no part of it.
+        if !matches!(event, Event::Key(_)) && self.is_packet() {
             return vec![event];
         }
-        let terminator = is_key(&event, KeyCode::Char('\\'), KeyModifiers::ALT)
+        let split_end = self.stage == Stage::BodyEscape && plain_char(&event) == Some('\\');
+        let terminator = split_end
+            || is_key(&event, KeyCode::Char('\\'), KeyModifiers::ALT)
             || is_key(&event, KeyCode::Char('g'), KeyModifiers::CONTROL);
-        if terminator && self.body.starts_with(PREFIX) {
+        if terminator && self.is_packet() {
             let body = std::mem::take(&mut self.body);
             self.held.clear();
-            self.capturing = false;
+            self.stage = Stage::Idle;
             return vec![Event::Paste(format!("{MARK}{}", &body[PREFIX.len()..]))];
         }
-        if let Some(c) = plain_char(&event) {
-            self.body.push(c);
-            self.held.push(event);
-            let packet_so_far = if self.body.len() < PREFIX.len() {
-                PREFIX.starts_with(self.body.as_str())
-            } else {
-                self.body.starts_with(PREFIX)
-            };
-            if packet_so_far && self.body.len() <= MAX_BODY {
+        if self.stage == Stage::Body {
+            if escape && self.is_packet() {
+                self.stage = Stage::BodyEscape;
                 return Vec::new();
             }
-            return self.flush();
+            if let Some(c) = plain_char(&event) {
+                self.body.push(c);
+                if self.is_packet() {
+                    // Certain now, so the keys are not needed back.
+                    self.held.clear();
+                    if self.body.len() <= MAX_BODY {
+                        return Vec::new();
+                    }
+                    return self.flush();
+                }
+                self.held.push(event);
+                if PREFIX.starts_with(self.body.as_str()) {
+                    return Vec::new();
+                }
+                return self.flush();
+            }
         }
-        // Anything else ends the run: it was typing after all. The event
-        // itself may start a run of its own.
+        self.give_up(event)
+    }
+
+    /// What was held was no packet, or a broken one. The event that showed
+    /// it may start a run of its own.
+    fn give_up(&mut self, event: Event) -> Vec<Event> {
+        // The Escape that broke off a packet may open the next one, when the
+        // end of this one was lost.
+        let reopened = self.stage == Stage::BodyEscape && plain_char(&event) == Some(']');
         let mut out = self.flush();
+        if reopened {
+            self.stage = Stage::Body;
+            return out;
+        }
         out.extend(self.feed(event));
         out
     }
 
-    /// Give back whatever is held, as it arrived.
+    /// Give back whatever is held, as it arrived, or drop it if it was part
+    /// of a packet.
     pub fn flush(&mut self) -> Vec<Event> {
-        self.capturing = false;
+        self.stage = Stage::Idle;
         self.body.clear();
         std::mem::take(&mut self.held)
     }
@@ -264,7 +347,11 @@ impl Session {
                     return Step::Wait;
                 };
                 if mime == "image/png" {
-                    Step::Image(data)
+                    if is_whole_png(&data) {
+                        Step::Image(data)
+                    } else {
+                        Step::Failed("the image arrived incomplete; paste it again".into())
+                    }
                 } else {
                     Step::Text(String::from_utf8_lossy(&data).into_owned())
                 }
@@ -280,6 +367,23 @@ impl Session {
             _ => Step::Wait,
         }
     }
+}
+
+/// Whether every chunk of a PNG is there, through the closing `IEND`. A lost
+/// packet leaves a file that starts like an image and fails to open, which is
+/// better said here than by the program it is pasted into.
+fn is_whole_png(data: &[u8]) -> bool {
+    let Some(mut rest) = data.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return false };
+    // Each chunk: length, type, that much data, checksum.
+    while let Some((head, tail)) = rest.split_first_chunk::<8>() {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let Some(next) = len.checked_add(4).and_then(|n| tail.get(n..)) else { return false };
+        if &head[4..] == b"IEND" {
+            return true;
+        }
+        rest = next;
+    }
+    false
 }
 
 /// Which of the offered types to ask for: text when there is any, since a
@@ -447,12 +551,114 @@ mod tests {
         let mut want = crossterm_keys("\x1b]55");
         want.push(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(out, want);
-        assert!(!a.capturing());
+        assert_eq!(a.patience(), None);
         // A lone Alt+] is held only until flushed.
         let mut a = Assembler::default();
         assert!(a.feed(key(KeyCode::Char(']'), KeyModifiers::ALT)).is_empty());
-        assert!(a.capturing());
+        assert_eq!(a.patience(), Some(AFTER_INTRO));
         assert_eq!(a.flush(), vec![key(KeyCode::Char(']'), KeyModifiers::ALT)]);
+    }
+
+    /// The keys crossterm makes of `bytes` arriving in two pieces: an ESC
+    /// that ends the first piece is the Escape key.
+    fn in_two_pieces(bytes: &str, at: usize) -> Vec<Event> {
+        let (first, second) = bytes.split_at(at);
+        let mut keys = match first.strip_suffix('\x1b') {
+            Some(start) => {
+                let mut keys = crossterm_keys(start);
+                keys.push(key(KeyCode::Esc, KeyModifiers::NONE));
+                keys
+            }
+            None => crossterm_keys(first),
+        };
+        keys.extend(crossterm_keys(second));
+        keys
+    }
+
+    #[test]
+    fn a_packet_cut_anywhere_is_still_one_packet() {
+        // Every chunk of an image whose piece ended on an ESC was typed into
+        // the pane as base64, and was missing from the image.
+        let bytes =
+            "\x1b]5522;type=read:status=DATA;AAAA\x1b\\\x1b]5522;type=read:status=DONE\x1b\\";
+        for at in 1..bytes.len() {
+            let mut a = Assembler::default();
+            let out: Vec<Event> =
+                in_two_pieces(bytes, at).into_iter().flat_map(|e| a.feed(e)).collect();
+            assert_eq!(
+                out.iter().map(body_of).collect::<Vec<_>>(),
+                [Some("type=read:status=DATA;AAAA"), Some("type=read:status=DONE")],
+                "cut at {at}"
+            );
+            assert_eq!(a.patience(), None, "cut at {at}");
+        }
+    }
+
+    #[test]
+    fn a_broken_packet_is_dropped_and_never_typed() {
+        // The rest never comes.
+        let mut a = Assembler::default();
+        for e in crossterm_keys("\x1b]5522;type=read:status=DATA;AAAA") {
+            assert!(a.feed(e).is_empty());
+        }
+        assert_eq!(a.patience(), Some(INSIDE_PACKET), "a slow link is waited for");
+        assert!(a.flush().is_empty());
+        // Its end is lost and the next one opens, the ESC split off or not.
+        let lost = "\x1b]5522;type=read:status=DATA;AAAA";
+        let next = "\x1b]5522;type=read:status=DONE\x1b\\";
+        for at in [lost.len(), lost.len() + 1] {
+            let mut a = Assembler::default();
+            let out: Vec<Event> = in_two_pieces(&format!("{lost}{next}"), at)
+                .into_iter()
+                .flat_map(|e| a.feed(e))
+                .collect();
+            let bodies: Vec<_> = out.iter().map(body_of).collect();
+            assert_eq!(bodies, [Some("type=read:status=DONE")], "cut at {at}");
+        }
+        // A resize between two pieces goes through and breaks nothing.
+        let mut a = Assembler::default();
+        let mut out = Vec::new();
+        for e in crossterm_keys("\x1b]5522;type=read:st") {
+            out.extend(a.feed(e));
+        }
+        out.extend(a.feed(Event::Resize(80, 24)));
+        for e in crossterm_keys("atus=DONE\x1b\\") {
+            out.extend(a.feed(e));
+        }
+        assert_eq!(out[0], Event::Resize(80, 24));
+        assert_eq!(body_of(&out[1]), Some("type=read:status=DONE"));
+    }
+
+    #[test]
+    fn an_escape_is_held_only_a_moment_and_then_goes_through() {
+        let esc = || key(KeyCode::Esc, KeyModifiers::NONE);
+        let mut a = Assembler::default();
+        assert!(a.feed(esc()).is_empty());
+        assert_eq!(a.patience(), Some(AFTER_ESCAPE));
+        assert_eq!(a.flush(), vec![esc()]);
+        // Followed straight away by other keys, in order.
+        let j = key(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(a.feed(esc()).is_empty());
+        assert_eq!(a.feed(j.clone()), vec![esc(), j]);
+        // Twice: the second is held in its turn.
+        assert!(a.feed(esc()).is_empty());
+        assert_eq!(a.feed(esc()), vec![esc()]);
+        assert_eq!(a.flush(), vec![esc()]);
+    }
+
+    #[test]
+    fn a_png_missing_its_end_is_not_whole() {
+        let png = base64::decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        assert!(is_whole_png(&png));
+        for cut in 0..png.len() - 4 {
+            assert!(!is_whole_png(&png[..cut]), "cut to {cut}");
+        }
+        // A piece gone from the middle, the end still there.
+        let holed: Vec<u8> = png[..45].iter().chain(&png[50..]).copied().collect();
+        assert!(!is_whole_png(&holed));
     }
 
     #[test]
@@ -542,7 +748,14 @@ mod tests {
             request.ends_with(&format!(";{}\x1b\\", base64::encode(b"image/png"))),
             "{request:?}"
         );
-        let png = (0..10_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        // A PNG in outline, its one data chunk longer than a packet carries.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, len) in [(b"IDAT", 10_000u32), (b"IEND", 0)] {
+            png.extend(len.to_be_bytes());
+            png.extend(kind);
+            png.extend((0..len).map(|i| (i % 251) as u8));
+            png.extend([0; 4]);
+        }
         s.on_packet(&packet("type=read:status=OK"));
         let mime = base64::encode(b"image/png");
         for chunk in png.chunks(4096) {

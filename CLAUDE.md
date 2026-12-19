@@ -101,7 +101,7 @@ outlive ttree-tile, and any plain tmux client can still attach to one.
 - **`render.rs`** / **`hit.rs`** - the custom tree walk that draws splits, tab
   strips and stacks, and the shared geometry the mouse hit-tests against.
 - **`paste.rs`** - OSC 5522 paste events: reassembling the packets from
-  crossterm keys, the offer-and-read state machine, and putting a pasted
+  crossterm keys, the offer-and-read state machine, and saving a pasted
   image to a private file whose path is pasted.
 - **`keymap.rs`** - two modes: normal mode
   (the default, plain keys are commands) and interactive mode (`Enter` in,
@@ -641,6 +641,12 @@ directly by tests without going through a command line at all.
   it paints a reversed cell at every pane's cursor, and under the terminal's
   block cursor that cell inverts back, so the cursor being typed at vanishes.
   The real cursor is placed only for the focused pane in interactive mode.
+- **A frame is one synchronized update.** `app::draw` writes `?2026h` and hides
+  the cursor before ratatui's writes and closes the update after them, drawn
+  or not. ratatui leaves the cursor showing while it writes the changed cells
+  and places it last, so a terminal that painted in between showed it beside
+  whatever cell changed last: it flickered from the prompt up to Claude Code's
+  spinner.
 - **Never the window it runs in.** Inside tmux on the same server (`$TMUX_PANE`
   believed only when the server's own `#{socket_path}` matches `$TMUX`, since
   pane ids repeat across servers), the sessions view and `Action::Import`
@@ -686,7 +692,13 @@ directly by tests without going through a command line at all.
   the terminal: it reads `ESC ]` as Alt+`]` and each byte after it as a key,
   so `paste::Assembler` in the input thread reassembles `Alt+] 5522; ...`
   up to `Alt+\` (ST) or Ctrl+G (BEL), passes anything that stops matching
-  through in order, and gives a held Alt+`]` back after 200 ms. The packet
+  through in order, and gives a held Alt+`]` back after 200 ms. **A piece can
+  end on any byte**, and crossterm reports an `ESC` at the end of a read as
+  the Escape key, so the assembler also takes Escape then `]` or `\`: over SSH
+  an image's chunks were cut there every time, and those chunks were typed
+  into the pane as base64 and missing from the file. An Escape is therefore
+  held 25 ms. Once `5522;` has matched, what is held is dropped when it breaks
+  and never typed, and a PNG without its `IEND` is refused. The packet
   rides the input channel as an `Event::Paste` behind `paste::MARK`, so
   nothing between the thread and the handler changed. The read request is
   queued in `UiState::to_terminal` and written by the loop after input,

@@ -3,16 +3,17 @@
 
 use anyhow::{Context, Result};
 use crossterm::{
+    cursor::Hide,
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
         EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
         KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
-    execute,
+    execute, queue,
     terminal::{
-        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-        LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType,
+        EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
@@ -223,6 +224,8 @@ fn restore_terminal() {
     // First, so a shell (or tmux, when attaching) gets plain bracketed
     // pastes back.
     let _ = write_terminal(crate::paste::DISABLE);
+    // A panic can land inside a frame.
+    let _ = execute!(io::stdout(), EndSynchronizedUpdate);
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
@@ -264,9 +267,8 @@ fn spawn_input_thread(wake: Arc<Wake>, gate: Arc<InputGate>) -> mpsc::UnboundedR
             loop {
                 gate.hold();
                 // While keys that may be a packet are held, wait only so long
-                // for the rest: an Alt+] typed by hand goes on after that.
-                if packets.capturing() && !event::poll(Duration::from_millis(200)).unwrap_or(false)
-                {
+                // for the rest: an Escape or Alt+] typed by hand goes on after.
+                if packets.patience().is_some_and(|wait| !event::poll(wait).unwrap_or(false)) {
                     let held = packets.flush();
                     if held.into_iter().any(|ev| tx.send(ev).is_err()) {
                         break;
@@ -2031,34 +2033,47 @@ fn draw<W: Workspace>(
         ..
     } = ui;
 
-    terminal.draw(|frame| {
-        let ctx = RenderCtx {
-            tree,
-            rects,
-            terms,
-            theme,
-            status: &status,
-            mode: *mode,
-            drag: *drag,
-            message: message.as_deref(),
-            show_help: *show_help,
-            prompt: prompt.as_ref(),
-            followers: *followers,
-            session: &session,
-            sidebar: SidebarCtx {
-                prefs: &*prefs,
-                rows: &rows,
-                selected,
-                offset: *sidebar_offset,
-                filter: filter.as_deref(),
-                filter_typing: *filter_typing,
-            },
-            prefix_label,
-            confirm: confirm.as_ref().map(|(q, _)| q.as_str()),
-            selection: *selection,
-        };
-        crate::render::render(frame, &ctx, fx);
-    })?;
+    // One frame, shown whole. ratatui writes the changed cells with the cursor
+    // wherever the last frame left it, visible, and places it only at the end,
+    // in several writes; a terminal that painted in between showed the cursor
+    // beside whatever cell changed last, such as a spinner above the prompt.
+    // Hidden as well, for a terminal that does not know the mode.
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate, Hide)?;
+    let drawn = terminal
+        .draw(|frame| {
+            let ctx = RenderCtx {
+                tree,
+                rects,
+                terms,
+                theme,
+                status: &status,
+                mode: *mode,
+                drag: *drag,
+                message: message.as_deref(),
+                show_help: *show_help,
+                prompt: prompt.as_ref(),
+                followers: *followers,
+                session: &session,
+                sidebar: SidebarCtx {
+                    prefs: &*prefs,
+                    rows: &rows,
+                    selected,
+                    offset: *sidebar_offset,
+                    filter: filter.as_deref(),
+                    filter_typing: *filter_typing,
+                },
+                prefix_label,
+                confirm: confirm.as_ref().map(|(q, _)| q.as_str()),
+                selection: *selection,
+            };
+            crate::render::render(frame, &ctx, fx);
+        })
+        .map(|_| ());
+    // Closed whether or not the frame was drawn: a terminal left inside an
+    // update shows nothing more.
+    let closed = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    drawn?;
+    closed?;
     Ok(())
 }
 

@@ -1825,6 +1825,40 @@ fn page_keys_reach_the_pane_from_normal_mode() {
 }
 
 #[test]
+fn every_frame_is_one_synchronized_update_with_the_cursor_hidden() {
+    // Written bare, a frame showed the cursor beside the last cell it changed
+    // until the frame's end moved it back: it flickered up to a spinner.
+    let (tmux, mut tile) = two_panes("frames");
+    let window = newest_window(&tmux, "e2e");
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+    let from = tile.raw.lock().unwrap().len();
+    run_in_window(
+        &tmux,
+        &window,
+        "sh -c 'for i in 1 2 3 4 5; do echo TICK$i; sleep 0.1; done; cat'",
+    );
+    assert!(tile.wait_for("TICK5", Duration::from_secs(20)), "{}", tile.contents());
+    let raw = tile.raw.lock().unwrap()[from..].to_vec();
+    let text = String::from_utf8_lossy(&raw);
+    let mut outside = String::new();
+    let mut rest: &str = &text;
+    let mut frames = 0;
+    while let Some((before, after)) = rest.split_once("\x1b[?2026h") {
+        outside.push_str(before);
+        // The last one may still be arriving.
+        let Some((frame, after)) = after.split_once("\x1b[?2026l") else { break };
+        assert!(frame.starts_with("\x1b[?25l"), "a frame drew with the cursor showing: {frame:?}");
+        frames += 1;
+        rest = after;
+    }
+    assert!(frames >= 2, "expected several frames, saw {frames}");
+    assert!(!outside.contains("TICK") && !outside.contains("\x1b[?25h"), "drawn bare: {outside:?}");
+    tile.send(&[0x03]);
+    tile.quit();
+}
+
+#[test]
 fn a_paste_event_is_read_back_from_the_terminal_and_typed_into_the_pane() {
     // The terminal side of OSC 5522, byte for byte as Ghostty or kitty sends
     // it, through crossterm's real parser: an offer, ttree's request for the
@@ -1854,7 +1888,17 @@ fn a_paste_event_is_read_back_from_the_terminal_and_typed_into_the_pane() {
     assert!(tile.wrote(request), "ttree did not ask for the text");
     // The terminal's reply: "VIA-OSC-5522".
     tile.send(b"\x1b]5522;type=read:status=OK\x1b\\");
-    tile.send(b"\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;VklBLU9TQy01NTIy\x1b\\");
+    // In pieces that end on each ESC, as SSH may cut it: crossterm reads that
+    // ESC as the Escape key.
+    for piece in [
+        b"\x1b".as_slice(),
+        b"]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;VklBLU9T",
+        b"Qy01NTIy\x1b",
+        b"\\",
+    ] {
+        tile.send(piece);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     tile.send(b"\x1b]5522;type=read:status=DONE\x07");
     assert!(tile.wait_for("VIA-OSC-5522", Duration::from_secs(10)), "{}", tile.contents());
     assert!(
