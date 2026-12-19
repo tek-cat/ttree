@@ -22,8 +22,8 @@ PACE = 1.65
 # comes after, so nothing is typed into a pane before the two are told apart.
 STEPS = [
     ("", "ttree tiles the windows of a tmux session", [("sleep", 1.8)]),
-    ("", "it starts in normal mode: every key is a command", [("sleep", 2.2)]),
-    ("i", "import windows already running elsewhere on the server", [
+    ("", "ttree starts in normal mode, where keys run commands", [("sleep", 2.2)]),
+    ("i", "import running windows from another tmux session", [
         ("key", "i"), ("sleep", 0.5), ("type", "agent"), ("sleep", 0.3), ("key", "Enter"), ("sleep", 1.2),
         ("key", "i"), ("sleep", 0.2), ("type", "tests"), ("key", "Enter"), ("sleep", 0.6),
         ("key", "i"), ("sleep", 0.2), ("type", "git"), ("key", "Enter"), ("sleep", 1.4),
@@ -31,33 +31,33 @@ STEPS = [
         # something in it rather than an empty prompt.
         ("key", "h"), ("sleep", 0.6),
     ]),
-    ("w", "turn the row into tabs", [("key", "w"), ("sleep", 2.4)]),
-    ("s", "or a stack", [("key", "s"), ("sleep", 2.4)]),
-    ("H", "move the editor out of the group, beside it", [
+    ("w", "turn the row of panes into tabs", [("key", "w"), ("sleep", 2.4)]),
+    ("s", "turn the tabs into a stack, with titles in a list", [("key", "s"), ("sleep", 2.4)]),
+    ("H", "move the editor out to sit beside the stack", [
         ("key", "k"), ("key", "k"), ("key", "k"), ("key", "k"), ("sleep", 0.8),
         ("key", "H"), ("sleep", 2.6),
     ]),
     ("h j k l", "move focus; the stack opens the pane you pick", [
         ("key", "l"), ("sleep", 1.0), ("key", "j"), ("sleep", 1.0), ("key", "j"), ("sleep", 1.4),
     ]),
-    ("a  ,", "select the whole stack, and name it", [
+    ("a  ,", "select the whole stack and name it", [
         ("key", "a"), ("sleep", 1.0), ("type", ","), ("sleep", 0.4), ("type", "agents"), ("sleep", 0.3),
         ("key", "Enter"), ("sleep", 1.8),
     ]),
-    ('"', "open a new shell below the selection", [
+    ('"', "open a new shell below the editor", [
         ("key", "d"), ("sleep", 0.4), ("key", "h"), ("sleep", 0.6), ("type", '"'), ("sleep", 2.2),
     ]),
-    ("x", "close it; ttree asks first", [
+    ("x", "close the new shell; ttree asks first", [
         ("key", "x"), ("sleep", 1.4), ("key", "y"), ("sleep", 1.2), ("key", "l"), ("sleep", 0.8),
     ]),
-    ("Enter", "interactive mode: keys go to the pane", [
+    ("Enter", "interactive mode: type into the pane", [
         ("key", "Enter"), ("sleep", 1.6),
         ("type", "git log --oneline --no-decorate -8"), ("sleep", 0.4), ("key", "Enter"), ("sleep", 1.8),
     ]),
-    ("Ctrl+B d", "back to normal mode", [
+    ("Ctrl+B d", "your tmux prefix, then d: back to normal mode", [
         ("key", "Ctrl+B"), ("key", "d"), ("sleep", 2.0),
     ]),
-    ("q", "quit; every pane keeps running in tmux", [
+    ("q", "quit ttree; the panes keep running in tmux", [
         ("key", "q"), ("sleep", 0.8), ("type", "tmux ls"), ("key", "Enter"), ("sleep", 1.6),
     ]),
     ("", "start ttree again and the layout comes back", [
@@ -66,7 +66,7 @@ STEPS = [
 ]
 
 # The poster: the end of this step (by its caption), a moment before the next.
-POSTER_AFTER = "interactive mode: keys go to the pane"
+POSTER_AFTER = "interactive mode: type into the pane"
 
 
 def vhs_string(text):

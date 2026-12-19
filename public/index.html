@@ -550,10 +550,10 @@
 
       <section class="pane" id="demo" data-sec aria-labelledby="demo-h">
         <h2 id="demo-h">see it run</h2>
-        <p>A short tour of ttree in a real terminal. In normal mode every key is a command: windows already running elsewhere are pulled into one workspace, turned into tabs and a stack, rearranged and named. Then interactive mode, for typing into a pane. The panes are still running in tmux after ttree quits and back in their places when it starts again.</p>
+        <p>A short tour of ttree in a real terminal. It starts in normal mode, where keys run commands: windows already running in another tmux session are pulled into one workspace, turned into tabs and then a stack, rearranged and named. Interactive mode comes next, for typing into a pane. When ttree quits, the panes keep running in tmux, and when it starts again they are back in their places.</p>
         <figure class="demo">
           <video id="demo-video" controls muted loop playsinline preload="none" poster="demo-poster.webp" width="1440" height="968"
-                 aria-label="Recorded demo of ttree. It imports an agent, a test run and a git shell into a workspace beside an editor, turns them into tabs and then a stack, moves the editor out beside the stack, names the stack agents, opens and closes a shell, enters interactive mode to type a git command in one pane, goes back to normal mode, and quits, after which tmux still lists the sessions, and starting ttree again brings the same layout back.">
+                 aria-label="Recorded demo of ttree. In normal mode, it imports an agent, a test run and a git shell into a workspace beside an editor, turns all four panes into tabs and then a stack, moves the editor out to sit beside the stack, and names the stack agents. It opens a shell below the editor and closes it again, enters interactive mode to type a git command in one pane, and goes back to normal mode. It then quits, tmux still lists the session with its four windows, and starting ttree again brings the same layout back.">
             <source src="demo.webm" type="video/webm">
             <source src="demo.mp4" type="video/mp4">
           </video>
@@ -592,7 +592,7 @@
               <li><b>Panes are real tmux windows</b><p>They survive ttree exiting, and any plain tmux client can attach to one. <kbd>q</kbd> quits and leaves everything running.</p></li>
               <li><b>Import what is already running</b><p>ttree runs on your normal tmux server. <kbd>i</kbd> and a window's name pulls it in from any session with its process intact, or <kbd>Tab</kbd> lists every session and window to pick from. Or start with <code>--import @4</code>.</p></li>
               <li><b>Convert a session in place</b><p><code>ttree --session work --unpack</code> adopts every window and turns tmux pane splits into tiles, proportions included, without touching a process.</p></li>
-              <li><b>Your prefix, your commands</b><p><kbd>Enter</kbd> goes into a pane and every key reaches the program. Your tmux prefix still works: <kbd>prefix d</kbd> comes back out. <kbd>:</kbd> runs a tmux command and asks before one that would kill something.</p></li>
+              <li><b>Your prefix, your commands</b><p><kbd>Enter</kbd> goes into a pane, and every key but your tmux prefix reaches the program. <kbd>prefix d</kbd> comes back out. <kbd>:</kbd> runs a tmux command and asks before one that would kill something.</p></li>
               <li><b>Your colors, your tmux</b><p>The frames and the bar take your tmux status colors, so ttree matches your theme with no config of its own. Tested against every tmux from 3.2a to 3.8a.</p></li>
             </ul>
           </div>
@@ -670,7 +670,7 @@
                 <tr><th scope="row"><kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd></th><td>Focus left, down, up, right</td></tr>
                 <tr><th scope="row"><kbd>H</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd></th><td>Move the pane or selected container; at a group's end, out of the group</td></tr>
                 <tr><th scope="row"><kbd>a</kbd> <kbd>d</kbd></th><td>Select the parent container, then back down towards the pane</td></tr>
-                <tr><th scope="row"><kbd>Enter</kbd></th><td>Interact mode: your keys go to the focused pane</td></tr>
+                <tr><th scope="row"><kbd>Enter</kbd></th><td>Interactive mode: your keys go to the focused pane</td></tr>
                 <tr><th scope="row"><kbd>PgUp</kbd> <kbd>PgDn</kbd></th><td>Sent straight to the focused pane</td></tr>
                 <tr><th scope="row"><kbd>%</kbd> <kbd>"</kbd></th><td>New pane beside or below the selection (also <kbd>b</kbd> <kbd>v</kbd>)</td></tr>
                 <tr><th scope="row"><kbd>w</kbd> <kbd>s</kbd> <kbd>e</kbd></th><td>Tabbed, stacked, toggle split orientation</td></tr>
@@ -692,11 +692,11 @@
             </table>
           </div>
           <div>
-            <h3>Interact mode</h3>
+            <h3>Interactive mode</h3>
             <table class="kt">
               <tbody>
                 <tr><th scope="row"><kbd>prefix d</kbd></th><td>Back to normal mode (the prefix is your tmux prefix)</td></tr>
-                <tr><th scope="row"><kbd>prefix</kbd> key</th><td>Any normal-mode command</td></tr>
+                <tr><th scope="row"><kbd>prefix</kbd> key</th><td>Run a normal-mode command (not <kbd>a</kbd>, <kbd>d</kbd> or <kbd>Enter</kbd>)</td></tr>
                 <tr><th scope="row"><kbd>prefix prefix</kbd></th><td>Send one prefix through, for a nested tmux</td></tr>
               </tbody>
             </table>
@@ -799,7 +799,7 @@ run = <span class="s">"nvim {args}"</span>         <span class="c"># {args}: the
 <span class="f">ttree</span> --session old --unpack  <span class="c"># turn a plain tmux session into tiles</span>
 <span class="f">ttree</span> --fresh                 <span class="c"># ignore the saved layout, start from one pane</span>
 <span class="f">ttree</span> --no-animations         <span class="c"># skip the transitions</span></pre>
-        <p>Run it inside or outside tmux. <code>ttree --help</code> lists every flag, and <kbd>?</kbd> inside lists every key.</p>
+        <p>Run it inside or outside tmux. <code>ttree --help</code> lists every flag, and <kbd>?</kbd> inside lists the keys.</p>
       </section>
 
       <footer>

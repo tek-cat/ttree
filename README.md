@@ -68,11 +68,11 @@ ttree --fresh          # ignore the saved layout and start from one pane
   down. With a container selected, `H`/`J`/`K`/`L` move all of it, `w`/`s`/`e`
   retype it, `r` resizes it, the split keys put the new pane beside it, and `x`
   closes every pane in it after saying how many. `Enter` goes into its pane,
-  and `h`/`j`/`k`/`l` or a click go back to focusing panes. Renaming and
-  unpacking are for panes only.
-- **`Enter` goes into the focused pane**, where every key reaches the program
-  running there. Your tmux prefix is reserved: `prefix d` comes back out, `prefix <key>` runs a command, and
-  `prefix prefix` sends one prefix through. A key the prefix has no command for
+  and `h`/`j`/`k`/`l` or a click go back to focusing panes. Unpacking is for
+  panes only.
+- **`Enter` goes into the focused pane**, where every key but your tmux
+  prefix reaches the program running there. `prefix d` comes back out,
+  `prefix <key>` runs a command, and `prefix prefix` sends one prefix through. A key the prefix has no command for
   reaches the pane as prefix then key, and every `Alt` chord goes to the pane,
   so shell word motions like `Alt+b` keep working. A paste into a program that
   enabled bracketed paste (nvim, most shells) arrives bracketed, so an editor
@@ -262,9 +262,9 @@ Full rationale, toolchain details, and the approaches that don't work (notably s
 
 ## Usage
 
-Run `ttree` from any terminal, inside or outside tmux. There is one mode, so
-every flag is a tiling flag: `ttree --help` lists them, and `?` inside lists
-every key. The keys themselves are in the tiling section above.
+Run `ttree` from any terminal, inside or outside tmux. Tiling is all it
+does, so every flag is a tiling flag: `ttree --help` lists them, and `?` inside
+lists the keys. The keys themselves are in the tiling section above.
 
 ### tmux options ttree changes
 

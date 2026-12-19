@@ -9,31 +9,31 @@
   "start": 2.97,
   "end": 6.6,
   "key": "",
-  "text": "it starts in normal mode: every key is a command"
+  "text": "ttree starts in normal mode, where keys run commands"
  },
  {
   "start": 6.6,
   "end": 16.64,
   "key": "i",
-  "text": "import windows already running elsewhere on the server"
+  "text": "import running windows from another tmux session"
  },
  {
   "start": 16.64,
   "end": 20.69,
   "key": "w",
-  "text": "turn the row into tabs"
+  "text": "turn the row of panes into tabs"
  },
  {
   "start": 20.69,
   "end": 24.74,
   "key": "s",
-  "text": "or a stack"
+  "text": "turn the tabs into a stack, with titles in a list"
  },
  {
   "start": 24.74,
   "end": 30.8,
   "key": "H",
-  "text": "move the editor out of the group, beside it"
+  "text": "move the editor out to sit beside the stack"
  },
  {
   "start": 30.8,
@@ -45,37 +45,37 @@
   "start": 36.68,
   "end": 43.26,
   "key": "a  ,",
-  "text": "select the whole stack, and name it"
+  "text": "select the whole stack and name it"
  },
  {
   "start": 43.26,
   "end": 48.81,
   "key": "\"",
-  "text": "open a new shell below the selection"
+  "text": "open a new shell below the editor"
  },
  {
   "start": 48.81,
   "end": 54.69,
   "key": "x",
-  "text": "close it; ttree asks first"
+  "text": "close the new shell; ttree asks first"
  },
  {
   "start": 54.69,
   "end": 64.2,
   "key": "Enter",
-  "text": "interactive mode: keys go to the pane"
+  "text": "interactive mode: type into the pane"
  },
  {
   "start": 64.2,
   "end": 67.68,
   "key": "Ctrl+B d",
-  "text": "back to normal mode"
+  "text": "your tmux prefix, then d: back to normal mode"
  },
  {
   "start": 67.68,
   "end": 72.45,
   "key": "q",
-  "text": "quit; every pane keeps running in tmux"
+  "text": "quit ttree; the panes keep running in tmux"
  },
  {
   "start": 72.45,
