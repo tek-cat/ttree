@@ -419,7 +419,10 @@ directly by tests without going through a command line at all.
   and the box is what says where the keys are, taking the active color for
   its whole length (header rows included) whenever focus is
   anywhere inside the group. Names
-  stay at full strength; structure does not.
+  stay at full strength; structure does not. When the last row is also the
+  pane's top edge, that row is the box's and carries no background
+  (`render::clear_edge_row`): painted, it stopped one cell short of the
+  box's corner, a notch with the block standing a column proud of the box.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
   width of its own name (a space, then the name) with the five columns
   of `TAB_SEPARATOR` between, rather than an equal share of the strip. The

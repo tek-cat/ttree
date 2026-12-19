@@ -334,6 +334,9 @@ fn draw_loop(
     let open = open_line(ctx.tree, id, lines);
     if let Some(line) = open {
         draw_open_line(frame, ctx, line, right);
+        if merged && line.rect.y == body_top {
+            clear_edge_row(frame, rect.x, rect.right(), body_top);
+        }
         let end = if merged { bottom } else { body_top };
         let top = line.rect.y;
         if top < end {
@@ -356,6 +359,20 @@ fn draw_loop(
         put(frame, x, bottom, "\u{2500}", style);
     }
     join(frame, right, bottom, UP | LEFT, style);
+}
+
+/// Take the header's background off the row that is also the pane's top
+/// edge. That row belongs to the pane's box: painted, it stopped one cell
+/// short of the box's corner, so the header block had a notch there and
+/// stood a column proud of the box's side. The block now sits on the rows
+/// above it, a clean rectangle on top of the box.
+fn clear_edge_row(frame: &mut Frame, from: u16, to: u16, y: u16) {
+    let buffer = frame.buffer_mut();
+    for x in from..to {
+        if let Some(cell) = buffer.cell_mut((x, y)) {
+            cell.set_bg(Color::Reset);
+        }
+    }
 }
 
 /// The row the loop turns into: the open row of the deepest group this one
@@ -1584,6 +1601,25 @@ mod tests {
         assert_eq!(name_column("stacked (2)"), 3, "{out}");
         assert_eq!(name_column("right"), 5, "{out}");
         assert_eq!(name_column("deep"), 5, "{out}");
+    }
+
+    #[test]
+    fn the_header_block_stops_above_the_pane_top_edge() {
+        // A stack of two: the second row is open and is also the pane's top
+        // edge. The header's background covers the row above it, edge to
+        // edge, and none of the edge row, so the block is a rectangle sitting
+        // on the box: it used to stop one cell short of the box's corner.
+        let (mut h, a, _b) = harness();
+        h.tree.retype(a, Layout::Stacked);
+        let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
+        let area = Rect::new(0, 0, 40, 8);
+        let terminal = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
+        let buffer = terminal.backend().buffer();
+        let bar = theme().bar_bg;
+        let row = |y: u16| (0..area.width).map(|x| buffer[(x, y)].bg).collect::<Vec<_>>();
+        assert!(row(0).iter().all(|bg| *bg == bar), "the list row is the header's: {:?}", row(0));
+        assert!(row(1).iter().all(|bg| *bg != bar), "the top edge is the box's: {:?}", row(1));
+        assert_eq!(buffer[(area.width - 1, 1)].symbol(), "\u{2510}");
     }
 
     #[test]
