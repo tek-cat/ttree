@@ -58,9 +58,21 @@ pub fn resize_window_cmd(window: &str, cols: u16, rows: u16) -> String {
     format!("resize-window -t {} -x {} -y {}", quote(window), cols.max(1), rows.max(1))
 }
 
+/// The most bytes one `send-keys` carries. Each is an argument of its own, and
+/// tmux's parser gives up somewhere between 5000 and 10000 of them ("memory
+/// exhausted"), which lost a long paste whole. Small is also faster: tmux
+/// takes 60 kB in pieces of 256 in a third of the time it does in 4096.
+const KEYS_PER_COMMAND: usize = 256;
+
+/// Input for a pane, in as many commands as tmux needs. They run in order, so
+/// a piece may end anywhere, inside a character included.
+pub fn send_keys_cmds<'a>(pane: &'a str, bytes: &'a [u8]) -> impl Iterator<Item = String> + 'a {
+    bytes.chunks(KEYS_PER_COMMAND).map(move |piece| send_keys_cmd(pane, piece))
+}
+
 /// `send-keys -H`, which takes each byte as a hex literal, so arbitrary input
 /// (including escape sequences and UTF-8) goes through untouched.
-pub fn send_keys_cmd(pane: &str, bytes: &[u8]) -> String {
+fn send_keys_cmd(pane: &str, bytes: &[u8]) -> String {
     let mut cmd = String::with_capacity(24 + bytes.len() * 3);
     cmd.push_str("send-keys -t ");
     cmd.push_str(&quote(pane));

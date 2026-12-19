@@ -748,6 +748,11 @@ directly by tests without going through a command line at all.
   paste cannot close the bracket and inject keys; nvim autoindented every
   pasted line without them. Other panes get `\r\n` and `\r` as `\n`, because
   Claude Code submits on `\r`.
+- **Input goes to tmux in small commands.** `send-keys -H` takes each byte as
+  an argument, and tmux's parser refuses a command somewhere between 5000 and
+  10000 of them, so a long paste in one command vanished without a word.
+  `send_keys_cmds` sends 256 bytes at a time; commands on one connection run
+  in order, so a piece can end anywhere.
 - **Synchronized updates are honored.** vt100 ignores `?2026h`/`?2026l`, and
   tmux passes them through `%output` untouched, so `terms.rs` holds a pane's
   bytes between the markers and parses them together (drawn anyway after

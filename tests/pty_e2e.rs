@@ -2021,6 +2021,34 @@ fn a_burst_of_input_is_read_to_its_end_without_another_key() {
 }
 
 #[test]
+fn a_hundred_paragraphs_paste_whole() {
+    // As one `send-keys` this was more arguments than tmux will parse, and
+    // all of it was lost.
+    let (tmux, mut tile) = two_panes("longpaste");
+    let got = isolate_config().join("got");
+    let window = newest_window(&tmux, "e2e");
+    run_in_window(&tmux, &window, &format!("sh -c 'stty raw -echo; exec cat > {}'", got.display()));
+    assert!(wait_tmux(&tmux, &window, "#{pane_current_command}", "cat", Duration::from_secs(20)));
+    tile.send(ENTER);
+    assert!(tile.wait_for("INTERACT", Duration::from_secs(10)), "{}", tile.contents());
+    let text: String = (0..100)
+        .map(|i| format!("{i} {}\n\n", "Lorem ipsum dolor sit am\u{e9}t. ".repeat(22)))
+        .collect();
+    tile.send(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+    // The shell before `cat` may have left bracketed paste on.
+    let read = || {
+        let got = std::fs::read_to_string(&got).unwrap_or_default();
+        got.replace("\x1b[200~", "").replace("\x1b[201~", "")
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while read().len() < text.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(read() == text, "{} of {} bytes arrived", read().len(), text.len());
+    tile.quit();
+}
+
+#[test]
 fn a_paste_reaches_a_program_that_enabled_bracketed_paste_inside_the_markers() {
     // Pasting into nvim without the markers autoindented every line, because
     // to nvim the paste looked typed.

@@ -1136,7 +1136,9 @@ impl Engine {
         // into its history shows that again.
         self.terms.close_history(&leaf.pane);
         if let Some(ctl) = &self.ctl {
-            let _ = ctl.send(tmux_tile::send_keys_cmd(&leaf.pane, bytes));
+            for cmd in tmux_tile::send_keys_cmds(&leaf.pane, bytes) {
+                let _ = ctl.send(cmd);
+            }
         }
     }
 
