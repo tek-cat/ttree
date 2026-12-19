@@ -114,6 +114,9 @@ ttree --fresh          # ignore the saved layout and start from one pane
   (which works over SSH and through tmux). The selection stays highlighted
   until the next click or key, and copies from history when the pane is
   scrolled back.
+- **Claude Code panes are named after their session.** `/rename` a session and
+  its pane takes the name, in ttree and in plain tmux. A name you give a pane
+  yourself with `,` stays; an empty one makes it automatic again.
 - **Paste images over SSH.** In Ghostty 1.4 or kitty, which implement the kitty
   clipboard protocol's paste events (OSC 5522), a paste (`Ctrl+Shift+V`)
   reaches ttree as an offer of what is on your terminal's clipboard. Text is

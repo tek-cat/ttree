@@ -215,6 +215,18 @@ directly by tests without going through a command line at all.
   window, and the `%window-renamed` notification keeps the leaf title in step.
   A ttree-tile-only label would be overwritten the next time tmux auto-renamed
   the window. An empty name sets `automatic-rename on` again.
+- **A Claude Code window is named after its session.** Every window adopted or
+  created gets an `automatic-rename-format` (`tmux_tile::name_format`) that
+  takes the session's name out of the title Claude Code sets (`✳ waymux`),
+  and otherwise is the user's own global format. tmux does the renaming, so
+  it is the window's real name everywhere, `/rename` is followed, a name given
+  with `,` (which turns `automatic-rename` off) wins, and nothing here has to
+  watch titles. `set-option -o` leaves a window's own format alone, and it
+  stays on the window at exit, like its key. Setting `automatic-rename` to
+  what it already is makes tmux name an idle window at once. Never `if-shell`
+  (or anything else that runs a second command) over the control connection:
+  the inner command answers with a reply of its own, and every reply after it
+  is matched to the wrong request, which showed as blank panes.
 - **Reattaching is automatic, restoring is manual.** The layout file
   (`tile-layout-*.toml`) is saved automatically and holds only the
   arrangement and each pane's key, so quitting and starting again reattaches

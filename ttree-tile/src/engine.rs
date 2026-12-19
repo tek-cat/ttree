@@ -262,6 +262,9 @@ pub struct Engine {
     starter: Option<String>,
     /// Where named snapshots are kept.
     snapshot_dir: Option<std::path::PathBuf>,
+    /// The `automatic-rename-format` each window gets: the user's, behind one
+    /// that names a window after the Claude Code session in it.
+    name_format: String,
     /// The tmux pane ttree-tile itself is running in, when that pane is on
     /// this server. Its window is never imported.
     pub own_pane: Option<String>,
@@ -317,6 +320,7 @@ impl Engine {
             rules,
             starter: None,
             snapshot_dir: persist::snapshot_dir(),
+            name_format: tmux_tile::name_format(tmux_tile::AUTOMATIC_NAME),
             own_pane: None,
         };
         if let Some(e) = rules_error {
@@ -340,6 +344,14 @@ impl Engine {
     /// workspace gets one shell.
     async fn load_workspace(&mut self, live: &[WindowInfo], restore: bool) -> Result<Arrival> {
         self.layout_file = persist::layout_path(&self.session.name, &self.socket.slug());
+        if let Some(ctl) = &self.ctl {
+            let theirs = ctl.command("show-options -gwv automatic-rename-format").await;
+            if let Some(format) =
+                theirs.ok().filter(|r| !r.error).map(|r| r.first_line()).filter(|f| !f.is_empty())
+            {
+                self.name_format = tmux_tile::name_format(&format);
+            }
+        }
         let saved = if restore {
             self.layout_file.as_deref().and_then(|p| persist::load(p).ok().flatten())
         } else {
@@ -619,6 +631,16 @@ impl Engine {
         let cols = if info.width > 0 { info.width } else { content.width.max(1) };
         self.open_screen(&info.pane, rows, cols);
         self.terms.resize(&info.pane, rows, cols);
+        self.name_after_program(&info.window);
+    }
+
+    /// Have tmux name a window after the Claude Code session in it.
+    fn name_after_program(&self, window: &str) {
+        if let Some(ctl) = self.ctl.as_ref().filter(|_| !window.is_empty()) {
+            for command in tmux_tile::name_after_program_cmds(window, &self.name_format) {
+                let _ = ctl.send(command);
+            }
+        }
     }
 
     /// Give a pane a screen if it has none, filled from what tmux shows.
@@ -1459,6 +1481,7 @@ impl Engine {
         if let Some(ctl) = &self.ctl {
             let _ = ctl.send(tmux_tile::tag_window_cmd(window, key));
         }
+        self.name_after_program(window);
     }
 
     /// Save a named snapshot: every pane's directory and program, read now.

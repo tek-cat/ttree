@@ -1362,18 +1362,79 @@ async fn renaming_a_pane_renames_its_tmux_window_and_the_name_sticks() {
     assert_ne!(tmux_name(&tmux, &window).await, tricky);
 }
 
+#[tokio::test]
+async fn a_window_is_named_after_the_claude_session_in_it() {
+    let tmux = TestTmux::new("claudename");
+    let area = Rect::new(0, 0, 100, 30);
+    // A `claude` that sets a title and then says nothing more, as one waiting
+    // for its user does: this binary under that name, run as `probe_sleeps`.
+    let dir = std::env::temp_dir().join(format!("ttree-claude-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = dir.join("claude");
+    std::fs::copy(std::env::current_exe().unwrap(), &claude).unwrap();
+    let titled = |title: &str| {
+        format!(
+            "printf '\\033]0;%s\\007' '{title}'; exec {} {}",
+            claude.display(),
+            PROBE_ARGS.join(" ")
+        )
+    };
+    // Already running, and quiet, before ttree-tile starts.
+    let first = titled("\u{2733} waymux");
+    tmux.run(&["new-session", "-d", "-s", "tile", "-x", "100", "-y", "30", &first]).await;
+    for title in ["\u{2733} Claude Code", "\u{2802} fix, the #{pane_id} bug", "no-mark"] {
+        tmux.run(&["new-window", "-d", "-t", "tile:", &titled(title)]).await;
+    }
+    let by_hand = titled("\u{2733} other");
+    tmux.run(&["new-window", "-d", "-t", "tile:", "-n", "mine", &by_hand]).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let running =
+            tmux.run(&["list-windows", "-t", "tile", "-F", "#{pane_current_command}"]).await;
+        if running.lines().filter(|c| *c == "claude").count() == 5 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the stand-ins never started: {running}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (mut engine, _terms) = start(&tmux, "tile", area, false).await;
+    let titles = |e: &Engine| {
+        let leaves = e.tree.leaves();
+        leaves.iter().map(|id| e.tree.leaf(*id).unwrap().title.clone()).collect::<Vec<_>>()
+    };
+    let want = ["waymux", "claude", "fix, the #{pane_id} bug", "claude", "mine"];
+    let named = eventually(&mut engine, Duration::from_secs(10), |e| titles(e) == want).await;
+    assert!(named, "{:?}", titles(&engine));
+
+    // A new pane too, and a renamed session is followed: the program sets
+    // another title.
+    let renamed = format!(
+        "printf '\\033]0;\u{2733} one\\007'; (sleep 1; printf '\\033]0;\u{2733} two\\007') & exec {} {}",
+        claude.display(),
+        PROBE_ARGS.join(" ")
+    );
+    tmux.run(&["new-window", "-d", "-t", "tile:", &renamed]).await;
+    let last = |e: &Engine| titles(e).last().cloned().unwrap_or_default();
+    let followed = eventually(&mut engine, Duration::from_secs(10), |e| last(e) == "two").await;
+    assert!(followed, "{:?}", titles(&engine));
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// How the restore test runs its probe: this binary, told to run only
 /// [`probe_sleeps`].
 const PROBE_ARGS: [&str; 3] = ["probe_sleeps", "--exact", "--ignored"];
 
 /// The restore test's probe program. Ignored, so a normal run skips it, and
-/// it sleeps only when this binary was started as `ttree-probe`, so asking
-/// for ignored tests does not hang either.
+/// it sleeps only when this binary was started as `ttree-probe` (or as the
+/// `claude` of the naming test), so asking for ignored tests does not hang
+/// either.
 #[test]
 #[ignore = "run only as the restore test's probe"]
 fn probe_sleeps() {
     let me = std::env::args().next().unwrap_or_default();
-    if me.ends_with("/ttree-probe") {
+    if me.ends_with("/ttree-probe") || me.ends_with("/claude") {
         std::thread::sleep(Duration::from_secs(600));
     }
 }

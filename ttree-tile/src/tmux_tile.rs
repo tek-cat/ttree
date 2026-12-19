@@ -133,6 +133,44 @@ pub fn tag_window_cmd(window: &str, key: &str) -> String {
     format!("set-option -w -t {} @ttree_tile_key {}", quote(window), quote(key))
 }
 
+/// tmux's own `automatic-rename-format`, for when it cannot be read.
+pub const AUTOMATIC_NAME: &str =
+    "#{?pane_in_mode,[tmux],#{pane_current_command}}#{?pane_dead,[dead],}";
+
+/// An `automatic-rename-format` that names a window after the Claude Code
+/// session in it, and by `otherwise`, the format it replaces, in every other
+/// case.
+///
+/// Claude Code sets its terminal title to a mark, a space and the session's
+/// name (`/rename`, or the name it gives a session itself), and to `Claude
+/// Code` while there is none. The mark turns with its spinner, so any one
+/// word without a letter or digit counts as one. The program is `claude`, or
+/// its version number where the binary is called that. The title is a value
+/// to tmux, never expanded again, so a `#{...}` or a comma in one is text.
+pub fn name_format(otherwise: &str) -> String {
+    let name = "#{s/^[^ ]* //:pane_title}";
+    let is_claude = "#{m/r:^(claude|[0-9]+[.][0-9]+[.][0-9]+)$,#{pane_current_command}}";
+    let is_marked = "#{m/r:^[^ a-zA-Z0-9]+ .,#{pane_title}}";
+    let is_named = format!("#{{!=:{name},Claude Code}}");
+    format!("#{{?#{{&&:{is_claude},#{{&&:{is_marked},{is_named}}}}},#{{=32:{name}}},{otherwise}}}")
+}
+
+/// Give a window [`name_format`]. `-o` leaves a format somebody set on this
+/// window alone, and makes doing it again free.
+///
+/// Then `automatic-rename` is set to what it already is, which is what makes
+/// tmux work the name out now where it is on: otherwise it waits for output,
+/// and a Claude Code sitting idle writes none. A window named by hand has it
+/// off and keeps its name. Not `if-shell`: the command it runs answers with a
+/// reply of its own, and every reply after it would go to the wrong request.
+pub fn name_after_program_cmds(window: &str, format: &str) -> [String; 2] {
+    let window = quote(window);
+    [
+        format!("set-option -w -o -q -t {window} automatic-rename-format {}", quote(format)),
+        format!("set-option -w -F -t {window} automatic-rename '#{{?automatic-rename,on,off}}'"),
+    ]
+}
+
 pub fn kill_window_cmd(window: &str) -> String {
     format!("kill-window -t {}", quote(window))
 }
