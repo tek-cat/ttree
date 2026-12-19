@@ -2,7 +2,6 @@
 #   test    - test:fmt         : cargo fmt --check (formatting gate)
 #           - test:clippy      : cargo clippy -D warnings (lint gate)
 #           - test:cargo       : cargo test (compiles + runs the unit tests)
-#           - test:tmux        : the same suite against tmux 3.2a to 3.8a, built from source
 #   build   - build:linux      : native x86_64-unknown-linux-gnu (glibc) release binary
 #           - build:musl       : x86_64-unknown-linux-musl, statically linked, runs on any distro
 #           - build:linux-arm64: aarch64-unknown-linux-gnu, cross-compiled release binary
@@ -11,9 +10,13 @@
 #   deploy  - pages            : publish the static landing site (main only)
 #           - release          : on a version tag, publish all binaries as a GitLab Release
 #
-# macOS is not built here: GitLab's shared runners do not offer macOS to free-tier
-# projects. Shipping a macOS binary would need either a self-hosted macOS runner or a
-# separate GitHub Actions workflow, neither of which is set up yet.
+# Everything but `pages` runs on version tags only. GitLab's free tier has a monthly
+# compute quota, so the tests that run on every push to main (fmt, clippy, the suite,
+# and the suite against tmux 3.2a to 3.8a) are in .github/workflows/ci.yml on the
+# GitHub mirror, where public repos run free. Here they gate the release.
+#
+# macOS is not built here either: GitLab's shared runners do not offer macOS to
+# free-tier projects, so .github/workflows/release-macos.yml builds it on tags.
 #
 # The android build needs no special dependency handling: portable-pty 0.9 uses
 # serial2, which compiles for aarch64-linux-android out of the box (see
@@ -51,9 +54,8 @@ test:fmt:
   stage: test
   image: rust:1.94
   rules:
-    # Every branch, not just main: a dev branch nobody lints is a dev
-    # branch that fails the moment it is merged.
-    - if: '$CI_COMMIT_BRANCH'
+    # Tags only: GitHub Actions tests every push (see the header), and this
+    # run is the gate in front of the release built from the same commit.
     - if: '$CI_COMMIT_TAG'
   script:
     - rustup component add rustfmt
@@ -64,9 +66,8 @@ test:clippy:
   image: rust:1.94
   cache: *cargo_cache
   rules:
-    # Every branch, not just main: a dev branch nobody lints is a dev
-    # branch that fails the moment it is merged.
-    - if: '$CI_COMMIT_BRANCH'
+    # Tags only: GitHub Actions tests every push (see the header), and this
+    # run is the gate in front of the release built from the same commit.
     - if: '$CI_COMMIT_TAG'
   script:
     - rustup component add clippy
@@ -77,9 +78,8 @@ test:cargo:
   image: rust:1.94
   cache: *cargo_cache
   rules:
-    # Every branch, not just main: a dev branch nobody lints is a dev
-    # branch that fails the moment it is merged.
-    - if: '$CI_COMMIT_BRANCH'
+    # Tags only: GitHub Actions tests every push (see the header), and this
+    # run is the gate in front of the release built from the same commit.
     - if: '$CI_COMMIT_TAG'
   script:
     # The live-tmux and pty tests start their own private tmux server, so
@@ -87,34 +87,11 @@ test:cargo:
     - apt-get update && apt-get install -y --no-install-recommends tmux
     - cargo test --workspace --locked
 
-# The whole suite against tmux releases built from source, oldest supported
-# (Ubuntu 22.04's 3.2a) to newest. tmux's output changes between releases
-# (3.5 escaped the field separator, older ones lack format variables), and
-# CI's image has no UTF-8 locale, which is how 3.2a to 3.8a were found to turn
-# it into `_`. A failure here holds back the build and release jobs.
-test:tmux:
-  stage: test
-  image: rust:1.94
-  cache: *cargo_cache
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
-    - if: '$CI_COMMIT_TAG'
-  parallel:
-    matrix:
-      - TMUX_VERSION: ["3.2a", "3.3a", "3.4", "3.5a", "3.6b", "3.7c", "3.8a"]
-  script:
-    - apt-get update && apt-get install -y --no-install-recommends libevent-dev libncurses-dev bison pkg-config
-    - curl -sSL "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz" | tar xz -C /tmp
-    - (cd "/tmp/tmux-${TMUX_VERSION}" && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install) > /tmp/tmux-build.log 2>&1 || (tail -40 /tmp/tmux-build.log; exit 1)
-    - tmux -V
-    - cargo test --workspace --locked
-
 build:linux:
   stage: build
   image: rust:1.94
   cache: *cargo_cache
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
     - if: '$CI_COMMIT_TAG'
   script:
     - cargo build --release --locked
@@ -138,7 +115,6 @@ build:musl:
   image: rust:1.94
   cache: *cargo_cache
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
     - if: '$CI_COMMIT_TAG'
   before_script:
     - apt-get update && apt-get install -y musl-tools
@@ -165,7 +141,6 @@ build:deb:
   image: rust:1.94
   cache: *cargo_cache
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
     - if: '$CI_COMMIT_TAG'
   script:
     # The static musl binary, packaged: installs on any Debian or Ubuntu
@@ -195,7 +170,6 @@ build:linux-arm64:
   variables:
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
     - if: '$CI_COMMIT_TAG'
   before_script:
     - apt-get update && apt-get install -y gcc-aarch64-linux-gnu
@@ -230,7 +204,6 @@ build:android:
   variables:
     NDK_VERSION: "r28c"
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
     - if: '$CI_COMMIT_TAG'
   # Two caches: the ~700 MB NDK zip (keyed on version) and the shared cargo cache.
   cache:

@@ -1,0 +1,65 @@
+# Tests on every push to main: fmt, clippy, the whole suite, and the suite
+# again against every supported tmux, each built from source.
+#
+# Why this lives here instead of in .gitlab-ci.yml: GitHub's runners are free
+# for public repos, and GitLab's free tier has a monthly compute quota that
+# eight tmux builds and test runs per push would use up. GitLab CI now runs
+# only for releases (tags) and to publish the site. This repo is mirrored to
+# GitHub at git@github.com:tek-cat/ttree.git, so a push there runs this.
+
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The whole suite against tmux releases built from source, oldest supported
+  # (Ubuntu 22.04's 3.2a) to newest. tmux's output changes between releases
+  # (3.5 escaped the field separator, older ones lack format variables), and
+  # LANG is unset here, as it is in some SSH sessions and containers, which
+  # is how every release from 3.2a on was found to print the separator as `_`
+  # without `-u`.
+  test:
+    name: test (tmux ${{ matrix.tmux }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tmux: ["3.2a", "3.3a", "3.4", "3.5a", "3.6b", "3.7c", "3.8a"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tmux ${{ matrix.tmux }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libevent-dev libncurses-dev bison pkg-config
+          sudo apt-get remove -y -qq tmux || true
+          curl -sSL "https://github.com/tmux/tmux/releases/download/${{ matrix.tmux }}/tmux-${{ matrix.tmux }}.tar.gz" | tar xz -C /tmp
+          cd "/tmp/tmux-${{ matrix.tmux }}"
+          ./configure --prefix=/usr/local > /dev/null
+          make -j"$(nproc)" > /dev/null
+          sudo make install > /dev/null
+          tmux -V
+      - name: Test
+        env:
+          LANG: ""
+          LC_ALL: ""
+        run: cargo test --workspace --locked

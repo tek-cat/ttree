@@ -33,8 +33,12 @@ fake workspace, so clicks and keys are tested without a terminal).
 against a real tmux server.
 
 CI also runs the whole suite against tmux 3.2a through 3.8a, each built from
-source (`test:tmux` in `.gitlab-ci.yml`), with no UTF-8 locale. New tmux
-formats or output parsing should hold on the oldest of them.
+source, with no UTF-8 locale. New tmux formats or output parsing should hold
+on the oldest of them. Testing on every push lives in GitHub Actions
+(`.github/workflows/ci.yml`, on the GitHub mirror), which is free for public
+repos; GitLab's free tier has a monthly compute quota, so `.gitlab-ci.yml`
+runs only on version tags (tests as the release gate, then the builds) plus
+`pages` on main. Push main to both remotes.
 
 **PTY tests** in `tests/pty_e2e.rs`, which run the real binary inside a
 `portable-pty` pair and read its screen back through a vt100 parser. This is
