@@ -1404,8 +1404,15 @@ async fn a_window_is_named_after_the_claude_session_in_it() {
         leaves.iter().map(|id| e.tree.leaf(*id).unwrap().title.clone()).collect::<Vec<_>>()
     };
     let want = ["waymux", "claude", "fix, the #{pane_id} bug", "claude", "mine"];
-    let named = eventually(&mut engine, Duration::from_secs(10), |e| titles(e) == want).await;
-    assert!(named, "{:?}", titles(&engine));
+    // tmux 3.7 can sit on a rename that is due until something wakes its event
+    // loop. Any key or output does, but these programs are silent, so the test
+    // asks it something each time round.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while titles(&engine) != want && Instant::now() < deadline {
+        tmux.run(&["display-message", "-p", "awake"]).await;
+        eventually(&mut engine, Duration::from_millis(100), |e| titles(e) == want).await;
+    }
+    assert_eq!(titles(&engine), want);
 
     // A new pane too, and a renamed session is followed: the program sets
     // another title.
@@ -1416,8 +1423,12 @@ async fn a_window_is_named_after_the_claude_session_in_it() {
     );
     tmux.run(&["new-window", "-d", "-t", "tile:", &renamed]).await;
     let last = |e: &Engine| titles(e).last().cloned().unwrap_or_default();
-    let followed = eventually(&mut engine, Duration::from_secs(10), |e| last(e) == "two").await;
-    assert!(followed, "{:?}", titles(&engine));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while last(&engine) != "two" && Instant::now() < deadline {
+        tmux.run(&["display-message", "-p", "awake"]).await;
+        eventually(&mut engine, Duration::from_millis(100), |e| last(e) == "two").await;
+    }
+    assert_eq!(last(&engine), "two");
     engine.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
