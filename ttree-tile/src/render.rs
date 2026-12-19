@@ -334,9 +334,6 @@ fn draw_loop(
     let open = open_line(ctx.tree, id, lines);
     if let Some(line) = open {
         draw_open_line(frame, ctx, line, right);
-        if merged && line.rect.y == body_top {
-            clear_edge_row(frame, rect.x, rect.right(), body_top);
-        }
         let end = if merged { bottom } else { body_top };
         let top = line.rect.y;
         if top < end {
@@ -359,20 +356,6 @@ fn draw_loop(
         put(frame, x, bottom, "\u{2500}", style);
     }
     join(frame, right, bottom, UP | LEFT, style);
-}
-
-/// Take the header's background off the row that is also the pane's top
-/// edge. That row belongs to the pane's box: painted, it stopped one cell
-/// short of the box's corner, so the header block had a notch there and
-/// stood a column proud of the box's side. The block now sits on the rows
-/// above it, a clean rectangle on top of the box.
-fn clear_edge_row(frame: &mut Frame, from: u16, to: u16, y: u16) {
-    let buffer = frame.buffer_mut();
-    for x in from..to {
-        if let Some(cell) = buffer.cell_mut((x, y)) {
-            cell.set_bg(Color::Reset);
-        }
-    }
 }
 
 /// The row the loop turns into: the open row of the deepest group this one
@@ -466,7 +449,7 @@ fn outline_selection(frame: &mut Frame, ctx: &RenderCtx, id: NodeId, rect: Rect)
 /// A tab or stack title's style. A selected group shows its other titles the
 /// way the sidebar shows a selected row, beside its outline.
 fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool) -> Style {
-    let base = Style::default().bg(ctx.theme.bar_bg);
+    let base = Style::default();
     // No bold anywhere in a header: the open row is the one at full
     // strength, and a bold name on every open row, focused or not, made each
     // level of nesting shout.
@@ -487,7 +470,7 @@ fn title_style(ctx: &RenderCtx, group: NodeId, shown: bool, focused_group: bool)
 /// The header's quiet tone, for the structure that is not the stroke itself:
 /// the line joining two tabs.
 fn faint(ctx: &RenderCtx) -> Style {
-    Style::default().bg(ctx.theme.bar_bg).fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
+    Style::default().fg(ctx.theme.bar_fg).add_modifier(Modifier::DIM)
 }
 
 /// Whether this node holds the focus, directly or through its children.
@@ -579,7 +562,8 @@ fn draw_leaf(
                 let extra = title.trim().strip_prefix(leaf_name(leaf)).unwrap_or("").trim();
                 draw_merged_note(frame, rect, extra, label_style);
             }
-            draw_body_frame(frame, rect, merged, border_style, &label, label_style);
+            let title_x = body.map_or(rect.x + 1, |b| nested_title_x(ctx, b.group, rect));
+            draw_body_frame(frame, rect, merged, border_style, &label, label_style, title_x);
         }
     }
 
@@ -673,6 +657,29 @@ fn draw_merged_note(frame: &mut Frame, rect: Rect, extra: &str, style: Style) {
 /// takes the box's sides into its top edge (`\u{251c}`, `\u{2524}`). A pane
 /// whose top is the header's open row draws no top edge at all, since that
 /// row already names it, and its left side and bottom are the box's.
+/// Where the title of a pane inside `group` starts: one level in, so a pane
+/// reads as inside the row that names its group. At the box's own corner, a
+/// pane at the group's left edge was titled left of that name, a level up
+/// from where it belongs.
+///
+/// Every pane in a group takes the same indent from its own corner, so two
+/// side by side read alike, and a pane at the group's left edge is also kept
+/// one indent in from the name on the group's open row, however deep that
+/// row is nested.
+fn nested_title_x(ctx: &RenderCtx, group: NodeId, rect: Rect) -> u16 {
+    let corner = rect.x + 1;
+    let own = corner + 1 + tree::HEADER_INDENT;
+    let Some(grect) = ctx.rects.get(group).copied() else { return own };
+    let lines = ctx.tree.header_lines(group, grect);
+    let Some(open) = open_line(ctx.tree, group, &lines) else { return own };
+    // The row's text is a space and then the name; a title is a space and
+    // then the name too, so the two spaces line up one indent apart.
+    let wanted = open.rect.x.saturating_add(tree::HEADER_INDENT).max(own);
+    // Never so far in that the name has no room left.
+    let limit = rect.right().saturating_sub(rect.width / 2);
+    wanted.min(limit).max(corner)
+}
+
 fn draw_body_frame(
     frame: &mut Frame,
     rect: Rect,
@@ -680,6 +687,7 @@ fn draw_body_frame(
     edge: Style,
     title: &str,
     title_style: Style,
+    title_x: u16,
 ) {
     if rect.width < 2 || rect.height < 2 {
         return;
@@ -695,13 +703,14 @@ fn draw_body_frame(
         }
         let right_up = up(frame, right);
         join(frame, right, rect.y, LEFT | DOWN | right_up, edge);
-        // The title starts where the content under it starts, so a name and
-        // its pane line up whatever the frame is doing around them.
-        let room = usize::from(right.saturating_sub(rect.x).saturating_sub(1));
+        // A title at the corner starts where the content under it starts;
+        // inside a group it starts one level in from its group's name
+        // (`nested_title_x`), with the edge running on up to it.
+        let room = usize::from(right.saturating_sub(title_x));
         let shown = truncate(title, room);
         let width = u16::try_from(columns(&shown)).unwrap_or(u16::MAX);
         if width > 0 {
-            let at = Rect::new(rect.x + 1, rect.y, width, 1);
+            let at = Rect::new(title_x, rect.y, width, 1);
             frame.render_widget(Paragraph::new(shown).style(title_style), at);
         }
     }
@@ -746,7 +755,6 @@ fn draw_header(
     }
     let stroke = rect.x;
     let header = Rect::new(stroke, rect.y, rect.right().saturating_sub(stroke), height);
-    frame.render_widget(Paragraph::new("").style(Style::default().bg(ctx.theme.bar_bg)), header);
     let lines: Vec<tree::HeaderLine> = ctx
         .tree
         .header_lines(id, rect)
@@ -839,9 +847,9 @@ fn draw_row_stroke(frame: &mut Frame, ctx: &RenderCtx, line: tree::HeaderLine) {
 }
 
 /// The stroke where it passes through the header: the same rule as everywhere
-/// else, on the header's own background.
+/// else.
 fn header_stroke_style(ctx: &RenderCtx, group: NodeId) -> Style {
-    let base = Style::default().bg(ctx.theme.bar_bg);
+    let base = Style::default();
     if on_focus_path(ctx.tree, group) {
         base.fg(ctx.theme.active)
     } else {
@@ -1604,22 +1612,45 @@ mod tests {
     }
 
     #[test]
-    fn the_header_block_stops_above_the_pane_top_edge() {
-        // A stack of two: the second row is open and is also the pane's top
-        // edge. The header's background covers the row above it, edge to
-        // edge, and none of the edge row, so the block is a rectangle sitting
-        // on the box: it used to stop one cell short of the box's corner.
+    fn a_header_has_no_background_of_its_own() {
+        // The header is lines and names on the terminal's own background: a
+        // filled band stood apart from the box under it, and ended a cell
+        // short of the box's corner.
         let (mut h, a, _b) = harness();
         h.tree.retype(a, Layout::Stacked);
         let hidden = sidebar::Prefs { visible: false, ..sidebar::Prefs::default() };
         let area = Rect::new(0, 0, 40, 8);
         let terminal = render_to(&h, area, Mode::Normal, None, false, hidden, &[], None, None);
         let buffer = terminal.backend().buffer();
-        let bar = theme().bar_bg;
-        let row = |y: u16| (0..area.width).map(|x| buffer[(x, y)].bg).collect::<Vec<_>>();
-        assert!(row(0).iter().all(|bg| *bg == bar), "the list row is the header's: {:?}", row(0));
-        assert!(row(1).iter().all(|bg| *bg != bar), "the top edge is the box's: {:?}", row(1));
-        assert_eq!(buffer[(area.width - 1, 1)].symbol(), "\u{2510}");
+        for y in 0..2 {
+            for x in 0..area.width {
+                assert_eq!(buffer[(x, y)].bg, Color::Reset, "cell {x},{y} has a background");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_in_a_group_is_titled_inside_the_row_that_names_the_group() {
+        // A stack holding a pane and a vertical split. Both panes in the
+        // split are titled one indent in from `splitv (2)`, the row that
+        // names their group: at their box's corner they sat left of it,
+        // reading as a level up.
+        let (mut h, a, b) = harness();
+        h.tree.retype(a, Layout::Stacked);
+        let c = h.tree.split(b, Layout::SplitV, Leaf::new("@3", "%3").with_title("fish")).unwrap();
+        h.terms.ensure("%3", 5, 20);
+        h.tree.focus(c);
+        let out = picture(&h, 60, 16);
+        let col = |name: &str| {
+            out.lines().find_map(|l| l.find(name).map(|i| l[..i].chars().count())).unwrap()
+        };
+        let group = col("splitv (2)");
+        assert_eq!(col("right"), group + usize::from(tree::HEADER_INDENT), "{out}");
+        assert_eq!(col("fish"), group + usize::from(tree::HEADER_INDENT), "{out}");
+        assert!(
+            out.lines().any(|l| l.starts_with("┌─── fish ─")),
+            "the edge runs up to it:\n{out}"
+        );
     }
 
     #[test]
@@ -2210,7 +2241,7 @@ mod tests {
             [
                 "┌─ ttree (2) ────────────────────────────────────────────┐",
                 "├─ fish                                                  │",
-                "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
+                "├─── nvim ──────────────────┐┌─── claude ────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "└───────────────────────────┘└───────────────────────────┘",
@@ -2230,7 +2261,7 @@ mod tests {
             [
                 "┌─ claude (2) ──── htop ──── wide ───────────────────────┐",
                 "├─ fish                                                  │",
-                "├ claude ───────────────────┐┌ cargo ────────────────────┤",
+                "├─── claude ────────────────┐┌─── cargo ─────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2252,7 +2283,7 @@ mod tests {
             [
                 "┌─ ttree (2) ────────────────────────────────────────────┐",
                 "├─ fish                                                  │",
-                "├ nvim ─────────────────────┐┌─ claude ──────────────────┤",
+                "├─── nvim ──────────────────┐┌─ claude ──────────────────┤",
                 "│                           │├─ cargo                    │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2283,7 +2314,7 @@ mod tests {
             [
                 "┌─ splith (2) ───────────────────────────────────────────┐",
                 "├─ fish                                                  │",
-                "├─ claude                    ┌ nvim ─────────────────────┤",
+                "├─ claude                    ┌─── nvim ──────────────────┤",
                 "├─ cargo ───────────────────┐│                           │",
                 "│                           ││                           │",
                 "│                           ││                           │",
@@ -2313,11 +2344,11 @@ mod tests {
             [
                 "┌─ splith (2) ───────────────────────────────────────────┐",
                 "├─ fish                                                  │",
-                "├ nvim ─────────────────────┐┌ claude ───────────────────┤",
+                "├─── nvim ──────────────────┐┌─── claude ────────────────┤",
                 "│                           ││                           │",
                 "│                           ││                           │",
                 "│                           │└───────────────────────────┘",
-                "│                           │┌ logs ─────────────────────┐",
+                "│                           │┌─── logs ──────────────────┐",
                 "│                           ││                           │",
                 "└───────────────────────────┘└───────────────────────────┘",
             ]

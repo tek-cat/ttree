@@ -411,7 +411,10 @@ directly by tests without going through a command line at all.
   A pane with no group
   over it is untouched, its own `┌ title ───┐` box and all.
 - **The header marks, it does not fill.** Nothing in a header carries a
-  background of its own: the block is one flat `bar_bg`, the row on screen is
+  background at all, not even one flat block: it is lines and names on the
+  terminal's own background, the same as the box under it. A `bar_bg` block
+  stood apart from that box, and where the last row doubled as the box's top
+  edge it ended a cell short of the corner. The row on screen is
   marked by its name's strength alone (never bold and never a heavy branch: a bold name,
   or a `━` in front of it, on every open row made each level of nesting
   shout), and everything else is the theme's own foreground
@@ -423,10 +426,16 @@ directly by tests without going through a command line at all.
   and the box is what says where the keys are, taking the active color for
   its whole length (header rows included) whenever focus is
   anywhere inside the group. Names
-  stay at full strength; structure does not. When the last row is also the
-  pane's top edge, that row is the box's and carries no background
-  (`render::clear_edge_row`): painted, it stopped one cell short of the
-  box's corner, a notch with the block standing a column proud of the box.
+  stay at full strength; structure does not.
+- **A pane in a group is titled one level in.** At its box's corner, a pane
+  at a group's left edge was titled left of the row naming its group
+  (`├─ splitv (2)` over `┌ claude`), reading as a level up.
+  `render::nested_title_x` starts every pane title in a group
+  `HEADER_INDENT` further in from its corner, with the edge running up to it
+  (`┌─── claude`), so two panes side by side read alike, and keeps a pane at
+  the group's left edge one indent in from the open row's name however deeply
+  that row is nested. It costs no content columns, which insetting the boxes
+  themselves would, at every level, on a phone.
 - **Tabs are packed, not stretched.** `Tree::tab_spans` gives each tab the
   width of its own name (a space, then the name) with the five columns
   of `TAB_SEPARATOR` between, rather than an equal share of the strip. The
